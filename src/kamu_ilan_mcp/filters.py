@@ -27,9 +27,11 @@ from functools import cached_property, lru_cache
 from typing import Literal
 
 from .conditions import (
+    INFORMATION,
     UNCLEAR,
     UNREADABLE,
     age_limit,
+    code_of,
     education_code,
     extract,
     kpss_code,
@@ -731,8 +733,14 @@ def _code(view: _View, f: Filter) -> Match:
     have = set(view.position.codes)
     if have:
         if f.op == "only":
-            special = {c for c in have if not education_code(c)}
-            education = have - special
+            education = {c for c in have if education_code(c)}
+            special = have - education
+            if special - set(wanted):  # a code that asks for nothing is not missing
+                special -= {
+                    code
+                    for c in view.conditions
+                    if c.value.options == [INFORMATION] and (code := code_of(c))
+                }
             return _decide(
                 True, special <= set(wanted) and bool(not education or education & set(wanted))
             )

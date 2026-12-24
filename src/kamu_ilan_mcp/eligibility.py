@@ -671,7 +671,11 @@ def final_status(
     elif job.text_status != "ok" or not (job.clauses or position.clauses):
         open_reasons.append("Resmî ilan metni okunamadı; resmî ilandan kontrol edin.")
     placement = job.source == SourceName.osym
-    unread = [c for c in clauses_to_review(job, position, checks).review if c.id not in answers]
+    # Sorting the sentences is slow, and a search judges every row: only when it can matter.
+    unread = []
+    if current or placement:
+        needed = clauses_to_review(job, position, checks).review
+        unread = [c for c in needed if c.id not in answers]
     if not current:
         # A table row the server has judged in full has no sentence left to read.
         if unread or not placement:

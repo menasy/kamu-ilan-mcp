@@ -1003,3 +1003,16 @@ def test_an_empty_review_of_an_announcement_adds_no_review_sentence(store):
     found = save_review(store, job, position, profile, version, [], now=NOW).eligibility
     assert found.status == Status.eligible and found.decided_by == "server"
     assert "Kalan şart cümleleri sağlanıyor." not in found.reasons
+
+
+def test_an_unreviewed_announcement_is_judged_without_sorting_its_sentences(monkeypatch):
+    """A search judges every row; sorting each row's sentences made it three times slower."""
+
+    def sorted_anyway(*_args):
+        raise AssertionError("clauses_to_review called")
+
+    monkeypatch.setattr("kamu_ilan_mcp.eligibility.clauses_to_review", sorted_anyway)
+    job = make()
+    position = job.positions[0]
+    checks = check(extract(job, position), PROFILE, NOW)
+    assert final_status(job, position, PROFILE, checks, None).status == Status.maybe

@@ -852,3 +852,19 @@ def test_a_borrowed_job_type_serves_the_job_type_filter_only() -> None:
     assert match_filter(Filter(field="duration", values=["daimi"]), official, row) == "unknown"
     listed = filter_options("job_type", None, [official.model_copy(update={"positions": [row]})])
     assert [o.value for o in listed] == ["surekli_isci"]
+
+
+@pytest.mark.parametrize(
+    ("text", "result"),
+    [
+        ("Bu kadro/pozisyonda vardiya sistemi uygulanmaktadır.", "match"),
+        ("Seyahate engeli olmamak.", "no_match"),
+    ],
+)
+def test_only_does_not_count_a_code_that_is_information(text, result):
+    c = coded(["4689", "7300"])
+    c.position.clauses = [Clause(id="k7300", text=f"Nitelik kodu 7300: {text}")]
+    assert code(c, ["4689"], "only") == result
+    assert code(c, ["4689", "7300"], "all") == "match"
+    goal = Goal(name="g", filters=[Filter(field="code", values=["7300"], effect="exclude")])
+    assert not apply_filters(goal, [c]).kept
