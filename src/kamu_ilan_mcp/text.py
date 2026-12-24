@@ -32,7 +32,9 @@ def strip_bbcode(s: str) -> str:
     return _BBCODE.sub("", _BULLET_TAG.sub("\n• ", text))
 
 
-_BULLET = re.compile(r"^(?:[•·●▪■◦❖➢►✓✔*\uf0b7\uf0a7\uf0d8]|[-–—](?=\s))")
+# A dash is a bullet before a space or a capital ("-En az ..."), not in "-15-".
+_BULLET = re.compile(r"^(?:[•·●▪■◦❖➢►✓✔*\uf0b7\uf0a7\uf0d8]|[-–—](?=\s|[A-ZÇĞİÖŞÜ]))")
+_PARENTHESISED = re.compile(r"^\((?:\d{1,2}|[a-zçğıöşü])\)")
 _NUMBER = re.compile(
     r"^\d{1,3}\s?(?P<mark>[.)\-–])(?!\s?\d{1,2}[.\-/]\d)(?P<rest>\s*\D.*|\s+\d.*)$"
 )
@@ -42,7 +44,7 @@ _SENTENCE_END = (".", ":", ";", "!", "?")
 
 
 def _starts_marker(line: str, previous: str) -> bool:
-    if _BULLET.match(line) or _LETTER.match(line) or _ROMAN.match(line):
+    if any(p.match(line) for p in (_BULLET, _PARENTHESISED, _LETTER, _ROMAN)):
         return True
     number = _NUMBER.match(line)
     if not number:
@@ -127,7 +129,7 @@ _MONTHS = {
     )
 }
 _MONTH = "|".join(_MONTHS)
-_DAY_RANGE = re.compile(rf"\b(\d{{1,2}}) ({_MONTH}) ?[-–—] ?(\d{{1,2}}) ({_MONTH})\b")
+_DAY_RANGE = re.compile(rf"(?<!\d)(\d{{1,2}}) ({_MONTH}) ?[-–—] ?(\d{{1,2}}) ({_MONTH})\b")
 
 
 def _day(year: int, month: int, day: int) -> date | None:

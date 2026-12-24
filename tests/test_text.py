@@ -46,7 +46,14 @@ def test_range_is_found_inside_a_title(title: str) -> None:
     assert parse_day_range(title, date(2026, 12, 24)) is not None
 
 
-@pytest.mark.parametrize("value", ["", "SÜREKLİ İŞÇİ ALACAK", "30 Şubat - 31 Şubat"])
+def test_range_glued_to_the_title() -> None:
+    title = "SAMSUN ÜNİVERSİTESİ 1 SÖZLEŞMELİ PERSONEL ALACAK24 Aralık - 7 Ocak"
+    assert parse_day_range(title, date(2026, 12, 24)) == (date(2026, 12, 24), date(2027, 1, 7))
+
+
+@pytest.mark.parametrize(
+    "value", ["", "124 Aralık - 7 Ocak", "SÜREKLİ İŞÇİ ALACAK", "30 Şubat - 31 Şubat"]
+)
 def test_unreadable_range_is_none(value: str) -> None:
     assert parse_day_range(value, date(2026, 12, 24)) is None
 
@@ -67,7 +74,8 @@ def test_clause_ids_take_a_prefix() -> None:
 
 
 @pytest.mark.parametrize(
-    "marker", ["1.", "12)", "9 -", "ç)", "A-", "b.", "IV.", "●", "•", "\uf0b7", "-", "*", "❖"]
+    "marker",
+    ["1.", "12)", "9 -", "(2)", "(ç)", "ç)", "A-", "b.", "IV.", "●", "•", "\uf0b7", "-", "*", "❖"],
 )
 def test_each_marker_starts_a_clause(marker: str) -> None:
     text = f"Aranan nitelikler:\n{marker} Lisans mezunu olmak."
@@ -85,10 +93,17 @@ def test_each_marker_starts_a_clause(marker: str) -> None:
         "657 sayılı Kanunun\n48. maddesindeki şartları taşımak.",
         "Başvuru\ne-Devlet üzerinden yapılır.",
         "Alt ünvanlı kadrolara\n\nbaşvuru yapamazlar.",
+        "Sınav ücreti\n-15- numaralı sayfadadır.",
+        "Puan türü\n(KPSSP3) olarak alınır.",
     ],
 )
 def test_wrapped_lines_are_joined(text: str) -> None:
     assert len(split_clauses(text)) == 1
+
+
+def test_dash_glued_to_a_capital_is_a_bullet() -> None:
+    text = "1 Mühendis\n-Lisans mezunu olmak,\n-En az (B) sınıfı sürücü belgesine sahip olmak."
+    assert len(split_clauses(text)) == 3
 
 
 def test_blank_lines_and_headings_end_a_clause() -> None:
