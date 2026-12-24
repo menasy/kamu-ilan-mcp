@@ -520,6 +520,7 @@ class ItemOut(BaseModel):
     link: str
     notes: list[str] = Field(default_factory=list)
     other_position_ids: list[str] = Field(default_factory=list)
+    rows: int = 1  # positions grouped under this item
 
 
 class GroupOut(BaseModel):
@@ -565,11 +566,15 @@ def _places(item: SearchItem) -> str:
 
 
 def _link(job: Job) -> str:
+    link = safe_link(job.official_url) if job.official_url else ""
     if job.source == SourceName.kamu_ik:
-        return f"Kamu İK (resmî kaynak değil): {safe_link(job.official_url)}"
+        found = f": {link}" if link else ""
+        return f"Resmî ilan bağlantısı yok · Kamu İK (resmî kaynak değil){found}"
+    if not link:
+        return f"Resmî ilan bağlantısı yok ({SOURCE_LABELS[job.source]} kaydında verilmemiş)"
     if job.source == SourceName.sbb:
-        return f"SBB (sitede ilan başlığını aratın): {safe_link(job.official_url)}"
-    return f"Resmî ilan: {safe_link(job.official_url)}"
+        return f"Resmî ilan: SBB (sitede ilan başlığını aratın): {link}"
+    return f"Resmî ilan: {link}"
 
 
 def conflict_notes(merged: MergedJob, now: datetime) -> list[str]:
@@ -623,6 +628,12 @@ def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> Item
         if eligibility:  # the code line says what the code reasons would
             rest = [r for r in eligibility.reasons if not _CODE_REASON.search(r)]
             eligibility = eligibility.model_copy(update={"reasons": rest})
+    if len({tuple(sorted(r.position.codes)) for r in item.positions}) > 1:
+        own = f" ({best.position.count} kişi)" if best.position.count else ""
+        notes.append(
+            "Kadroların nitelik kodları farklı; yazılan kodlar yalnız "
+            f"{best.position.id} kadrosuna ait{own}."
+        )
     if best.position.osym_code:
         notes.append(f"ÖSYM kodu {best.position.osym_code}")
     if eligibility and any(n.startswith("Bu kadro için KPSS") for n in item.notes):
@@ -647,6 +658,7 @@ def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> Item
         link=_link(job),
         notes=notes,
         other_position_ids=[r.position.id for r in item.positions[1:5]],
+        rows=len(item.positions),
     )
 
 
@@ -769,6 +781,11 @@ def _footer(result: SearchResult, now: datetime, job_rows: bool) -> list[str]:
             f"Nitelik kodlu {result.code_rows} kadrodan {result.full_code_rows} tanesinde "
             "bütün kodlar profiline uyuyor; diğerlerinde açık veya uymayan kod var."
         )
+    if result.unlisted_rows:
+        lines.append(
+            f"{result.unlisted_rows} kadroda bölümünüz kodun bölüm listesinde yok; "
+            "bunlar sona sıralandı."
+        )
     lines += result.warnings[:10]
     if result.unreadable_count:
         lines.append(f"{result.unreadable_count} ilan okunamadı.")
@@ -820,7 +837,10 @@ def search_output(result: SearchResult, now: datetime, job_rows: bool = False) -
 
 
 def render_item(item: ItemOut, number: int) -> str:
-    facts = [item.status, item.places, f"{item.count} kişi" if item.count else None, item.deadline]
+    people = f"{item.count} kişi" if item.count else None
+    if people and item.rows > 1:
+        people += f" ({item.rows} kadro toplamı)"
+    facts = [item.status, item.places, people, item.deadline]
     lines = [f"{number}. {item.title}", "   " + " · ".join(x for x in facts if x)]
     lines += [f"   {reason}" for reason in item.reasons]
     lines += [f"   {note}" for note in item.notes]
@@ -831,6 +851,8 @@ def render_item(item: ItemOut, number: int) -> str:
             f"#{x.rpartition('#')[2]}" if x.rpartition("#")[0] == own else x
             for x in item.other_position_ids
         ]
+        if left := item.rows - 1 - len(others):
+            others.append(f"+{left} kadro")
         ids += f" (diğer kadrolar: {' '.join(others)})"
     lines.append(f"   {item.link}")
     lines.append(f"   {ids}")

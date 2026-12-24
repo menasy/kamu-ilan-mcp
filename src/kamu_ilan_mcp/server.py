@@ -11,7 +11,7 @@ import os
 import re
 import secrets
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from functools import partial
 from typing import Annotated, Any, Literal
@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from .conditions import education_code
 from .eligibility import expand_groups, save_review, text_version_of
-from .explain import codes_fit, listed, meaning_of, read_codes
+from .explain import codes_fit, education_line, listed, meaning_of, position_fit, read_codes
 from .filters import FIELDS, filter_options
 from .http import PoliteClient
 from .merge import find_position, job_view
@@ -572,13 +572,16 @@ def _value(field: str, value: str) -> str:
 _CODE_FIELDS = {"code": 4, "osym_code": 9}
 
 
-def _code_values(field: str, values: list[str]) -> list[str]:
-    """One value per code; anything that is not a code is refused, never dropped."""
+def _code_values(field: str, values: list[str], ignored: list[str] | None = None) -> list[str]:
+    """One value per code. What is not a code is never dropped silently: it is
+    refused, or with ``ignored`` and a readable code beside it, listed there."""
     for value in values:
         _safe(value)
     digits = _CODE_FIELDS[field]
     codes, bad = read_codes(values, digits)
-    if bad:
+    if bad and codes and ignored is not None:
+        ignored += bad
+    elif bad:
         shown = ", ".join(f"“{x}”" for x in bad[:10])
         raise ToolError(
             f"{shown} kod olarak okunamadı; {FIELD_LABELS[field]} {digits} haneli sayıdır. "
@@ -589,7 +592,9 @@ def _code_values(field: str, values: list[str]) -> list[str]:
     return codes
 
 
-def _filter(given: FilterInput, *, may_be_empty: bool = False) -> Filter:
+def _filter(
+    given: FilterInput, *, may_be_empty: bool = False, ignored: list[str] | None = None
+) -> Filter:
     if given.field not in FIELDS:
         raise ToolError(
             f"“{short(given.field, 40)}” diye bir filtre alanı yok. Kullanılabilir alanlar: "
@@ -598,7 +603,7 @@ def _filter(given: FilterInput, *, may_be_empty: bool = False) -> Filter:
     if not given.values and not may_be_empty:
         raise ToolError(f"{FIELD_LABELS[given.field]} filtresine en az bir değer yazın.")
     if given.field in _CODE_FIELDS:
-        values = _code_values(given.field, given.values)
+        values = _code_values(given.field, given.values, ignored)
     else:
         values = [
             _kpss_type(v) if given.field == "kpss_type" else _value(given.field, v)
@@ -652,6 +657,13 @@ def _change_line(name: str, before: Any, after: Any) -> str:
         return f"{label}: {'; '.join(parts) or 'sıra değişti'} (toplam {len(after)})"
     old = short(describe_profile_value(name, before), 300)
     return f"{label}: {old} → {short(describe_profile_value(name, after), 300)}"
+
+
+def _states_an_age(facts: Mapping[str, str] | None) -> bool:
+    return any(
+        fold(key).startswith(("yas", "age")) or re.search(r"\byasind", fold(value))
+        for key, value in (facts or {}).items()
+    )
 
 
 def _code_warnings(profile: Profile, book: CodeBook | None) -> list[str]:
@@ -766,6 +778,9 @@ def _explain_row(
         result = "Bu satırda okunabilen kod yok"
     elif fit.full:
         result = "Okunan kodlar profiline uyuyor" if bad else "Bütün kodlar profiline uyuyor"
+        if either := education_line(fit):
+            every = "Okunan" if bad else "Bütün"
+            result = f"{every} kod şartları profiline uyuyor. {either}"
     else:
         parts = []
         if fit.failed:
@@ -928,12 +943,15 @@ def _listed(lines: Sequence[str]) -> list[str]:
     return [*lines[:_MAX_REASONS], *([f"… {left} gerekçe daha"] if left > 0 else [])]
 
 
-def _settled_text(settled: Sequence[SettledClause]) -> str:
-    """ "sağlanıyor: c1-c3; sağlanmıyor: c5"."""
+def _settled_text(settled: Sequence[SettledClause], unneeded: Collection[str] = ()) -> str:
+    """ "sağlanıyor: c1-c3; sağlanmıyor: c5"; ``unneeded`` are alternatives to a met one."""
     parts = []
     for verdict, label in ((Verdict.met, "sağlanıyor"), (Verdict.not_met, "sağlanmıyor")):
-        if ids := [s.clause.id for s in settled if s.verdict == verdict]:
+        ids = [s.clause.id for s in settled if s.verdict == verdict and s.clause.id not in unneeded]
+        if ids:
             parts.append(f"{label}: {compress_ids(ids)}")
+    if ids := [s.clause.id for s in settled if s.clause.id in unneeded]:
+        parts.append(f"öğrenim için gerekmeyen (biri yeterli): {compress_ids(ids)}")
     return "; ".join(parts)
 
 
@@ -1110,6 +1128,11 @@ def create_server(
             notes += _follow_diplomas(store, old.educations, new.educations)
         if lines and had_reviews:
             notes.append("Profil değiştiği için eski değerlendirmeler artık sayılmıyor.")
+        if new.birth_date is None and _states_an_age(changes.facts):
+            notes.append(
+                "Yaş sınırları yalnız doğum tarihiyle denetlenir, yazılan yaş sayılmaz; "
+                "kullanıcıdan doğum tarihini isteyin (birth_date)."
+            )
         note = " ".join(notes) or None
         text = "\n".join(lines or ["Değişiklik yok."]) + (f"\n{note}" if note else "")
         return _result(text, ChangesOut(changes=lines, note=note))
@@ -1387,7 +1410,8 @@ def create_server(
         job_id: str | None,
     ) -> CallToolResult:
         now = clock()
-        temporary = [_filter(f, may_be_empty=True) for f in filters]
+        ignored: list[str] = []
+        temporary = [_filter(f, may_be_empty=True, ignored=ignored) for f in filters]
         saved = store.list_goals()
         goals = [] if ignore_saved_goals else saved
         if goal_ids:
@@ -1423,6 +1447,9 @@ def create_server(
         out = SearchReply.model_validate(search_output(result, now, rows).model_dump())
         active = [g for g in goals if g.active]
         out.temporary_filter = temporary_note(active, temporary, add_to_saved)
+        if ignored:
+            shown = ", ".join(f"“{x}”" for x in ignored[:10])
+            out.footer.insert(0, f"{shown} kod olarak okunamadı ve aramaya katılmadı.")
         profile = store.get_profile()
         if profile != Profile():
             for item in [i for g in result.groups for i in g.items]:
@@ -1489,7 +1516,12 @@ def create_server(
         profile = store.get_profile()
         for value in [*codes, written]:
             _safe(value)
-        wanted = _round_name(written) if written.strip() else None
+        try:
+            wanted = _round_name(written) if written.strip() else None
+        except ToolError as error:
+            held = store.code_book()
+            have = f" Elimdeki kod listesi: {held.round}." if held else ""
+            raise ToolError(f"{error}{have}") from None
         book = store.code_book(wanted)
         newest = store.code_book()
         every, bad = read_codes([*codes, *(c for row in rows for c in row.codes)])
@@ -1640,6 +1672,7 @@ def create_server(
                         [r + (f" (cümle {', '.join(ids)})" if ids else "") for r, ids in cited]
                     )
                 readable = bool(job.clauses or position.clauses)
+                fit = position_fit(job, position, profile, now, indexes)
                 status_note = None
                 if readable and needed and found and found.status == Status.maybe:
                     status_note = _NOT_EVALUATED
@@ -1666,7 +1699,12 @@ def create_server(
                         reasons=reasons,
                         answer_ids=compress_ids(needed) if found else "",
                         structured=None if job.source == SourceName.osym else _details(position),
-                        settled=_settled_text(state.clauses.settled) if found else "",
+                        settled=_settled_text(
+                            state.clauses.settled,
+                            {f"k{c}" for c in fit.alternatives} if fit else (),
+                        )
+                        if found
+                        else "",
                         required_actions=compress_ids(required),
                         goal_id=goal.id if goal else None,
                         goal_note=_goal_note(goal) if goal else None,
@@ -1955,7 +1993,10 @@ def create_server(
             else:
                 unknown.append(short(ident, 80))
         store.mark_seen(sorted(found), now)
-        text = f"{len(found)} ilan görüldü olarak işaretlendi."
+        text = (
+            f"{len(ids)} kimlik, {len(found)} duyuru (ilan) görüldü olarak işaretlendi "
+            "(her duyuru bütün kadrolarıyla)."
+        )
         if names:
             listed = list(names.values())
             more = f"; … {len(listed) - 10} ilan daha" if len(listed) > 10 else ""
@@ -2034,18 +2075,17 @@ def create_server(
 
 def _expand_range(given: str, order: list[str], reviewable: set[str]) -> list[str]:
     """ "c3-c17" as the sentences of that range that take an answer."""
-    found = re.fullmatch(r"\s*(c|p\d+c)(\d+)\s*-\s*(?:\1)?(\d+)\s*", given)
+    found = re.fullmatch(r"\s*((?:p\d+)?[ck])(\d+)\s*-\s*(?:\1)?(\d+)\s*", given)
     if not found:
         return [given.strip()]
     prefix, low, high = found[1], int(found[2]), int(found[3])
-    ids = [
+    within = [
         ident
         for ident in order
-        if ident in reviewable
-        and (number := re.fullmatch(rf"{prefix}(\d+)", ident))
-        and low <= int(number[1]) <= high
+        if (number := re.fullmatch(rf"{prefix}(\d+)", ident)) and low <= int(number[1]) <= high
     ]
-    return ids or [given.strip()]
+    # A printed range may name only settled sentences; answering those does no harm.
+    return [i for i in within if i in reviewable] or within or [given.strip()]
 
 
 async def serve(store: Store, sources: Sequence[Source]) -> None:

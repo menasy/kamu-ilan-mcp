@@ -14,7 +14,13 @@ from datetime import datetime, time
 from typing import Any, Literal
 
 from .conditions import check, education_code, extract
-from .eligibility import clauses_to_review, diploma_choice, final_status, load_review
+from .eligibility import (
+    clauses_to_review,
+    diploma_choice,
+    final_status,
+    load_review,
+    unlisted_department,
+)
 from .explain import position_fit
 from .filters import apply_filters, filter_notes
 from .merge import JobView, job_view, merge_stored, resolve_id
@@ -174,6 +180,12 @@ def still_unknown(
             for a in review.answers
         ]
         review = review.model_copy(update={"answers": answers})
+        # A sentence read as no condition leaves nothing unknown.
+        none = {a.clause_id for a in answers if a.verdict == Verdict.not_a_condition}
+        checks = [
+            c.model_copy(update={"verdict": Verdict.met}) if c.condition.clause_id in none else c
+            for c in checks
+        ]
     found = final_status(job, position, profile, checks, review, education_indexes)
     return found.reasons if found.status == Status.maybe else []
 
@@ -342,6 +354,7 @@ class _Judged:
     fit: CodeFit | None = None
     # A table filled with a KPSS score type the person does not have: which one.
     other_score: str | None = None
+    unlisted: bool = False  # the department is in no list of the row's codes
 
     @property
     def full(self) -> bool:
@@ -352,12 +365,13 @@ _Bucket = dict[str, _Entry]
 _Choice = tuple[int, ...] | None
 
 
-def _preference(judged: _Judged, goal: Goal) -> tuple[int, bool, bool, bool]:
+def _preference(judged: _Judged, goal: Goal) -> tuple[int, bool, bool, bool, bool]:
     """Better status first; at the same status a score the person has, full codes,
     then a goal without a diploma limit."""
     status = _STATUS_RANK[judged.candidate.status]
     other = judged.other_score is not None
-    return (status, other, not judged.full, goal.education_indexes is not None)
+    limited = goal.education_indexes is not None
+    return (status, judged.unlisted, other, not judged.full, limited)
 
 
 def _other_score(job: Job, conditions: list[Condition], profile: Profile) -> str | None:
@@ -400,6 +414,10 @@ def _judge(
                 )
                 conditions = extract(job.view.job, position)
                 fit = position_fit(job.view.job, position, profile, now, indexes)
+                unlisted = bool(position.codes) and unlisted_department(
+                    check(conditions, profile, now, indexes),
+                    load_review(store, job.view.job, position, profile, indexes),
+                )
             except Exception as error:  # one bad announcement must not end the search
                 log.warning("bir ilan okunamadı (%s)", type(error).__name__)
                 broken.add(job.merged.id)
@@ -417,6 +435,7 @@ def _judge(
                 missing=missing,
                 fit=fit,
                 other_score=_other_score(job.view.job, conditions, profile),
+                unlisted=unlisted,
             )
     return found, broken
 
@@ -577,7 +596,16 @@ def _sort_key(entry: _Entry, order: str) -> tuple[Any, ...]:
     rank = min(entry.rank(p) for p in entry.positions)
     partial = not any(entry.best[p][0].full for p in entry.positions)
     other = all(entry.best[p][0].other_score for p in entry.positions)
-    return (rank, other, partial, -max(entry.positions.values()), closes, entry.job.merged.id)
+    unlisted = all(entry.best[p][0].unlisted for p in entry.positions)
+    return (
+        rank,
+        unlisted,
+        other,
+        partial,
+        -max(entry.positions.values()),
+        closes,
+        entry.job.merged.id,
+    )
 
 
 def _cluster(entries: list[_Entry]) -> list[tuple[_Entry, str | None]]:
@@ -788,10 +816,10 @@ def search(
         ordered = _take_turns(ordered, active)
 
     def position_order(entry: _Entry) -> list[str]:
-        def key(p: str) -> tuple[int, bool, bool, int, str]:
+        def key(p: str) -> tuple[int, bool, bool, bool, int, str]:
             item = entry.best[p][0]
             other = item.other_score is not None
-            return (entry.rank(p), other, not item.full, -entry.positions[p], p)
+            return (entry.rank(p), item.unlisted, other, not item.full, -entry.positions[p], p)
 
         return sorted(entry.positions, key=key)
 
@@ -809,6 +837,14 @@ def search(
     groups: dict[str, SearchGroup] = {
         g.id: SearchGroup(goal_id=g.id or None, goal_name=g.name) for g in active
     }
+    # What could not be used is said even when nothing matched.
+    unusable = []
+    probe = Job(
+        id="-", source=SourceName.osym, source_key="-", institution="-", title="-", official_url="-"
+    )
+    for f in [f for g in active for f in g.filters if f.active]:
+        if f.field in ("code", "osym_code") or f.op in ("all", "only"):
+            unusable += filter_notes(f, probe, Position(id="-", title="-"), book)
     missing: set[str] = set()
     for entry, goal_id, positions in page:
         for p in positions:
@@ -833,7 +869,11 @@ def search(
                 goal_names=[g.name for g in entry.goals],
                 is_new=not entry.job.ids & seen,
                 tracking=state_of(entry.job),
-                notes=_notes(entry, positions[0], profile, verdicts, listed, by_id, book),
+                notes=[
+                    note
+                    for note in _notes(entry, positions[0], profile, verdicts, listed, by_id, book)
+                    if note not in unusable
+                ],
                 common_reasons=list(entry.best[positions[0]][0].missing),
                 details_from=entry.job.view.details_from,
                 rows=len(entry.positions) if job_id is None else 0,
@@ -885,14 +925,6 @@ def search(
             "Sonuç eksik olabilir; birkaç dakika sonra tekrar arayın."
         )
     coded = [e.best[p][0] for e, _ in ordered for p in e.positions if e.best[p][0].fit]
-    # What could not be used is said even when nothing matched.
-    unusable = []
-    probe = Job(
-        id="-", source=SourceName.osym, source_key="-", institution="-", title="-", official_url="-"
-    )
-    for f in [f for g in active for f in g.filters if f.active]:
-        if f.field in ("code", "osym_code") or f.op in ("all", "only"):
-            unusable += filter_notes(f, probe, Position(id="-", title="-"), book)
     end = offset + len(page)
     notes = [note for g in groups.values() for i in g.items for note in i.notes]
     if any("KPSS şartı yazmıyor" in note for note in notes):
@@ -923,6 +955,7 @@ def search(
         tracked_change_count=len(tracked_changes(store, now, acknowledge=False, jobs=jobs)),
         missing_profile_fields=sorted(missing),
         unreadable_count=len(broken),
+        unlisted_rows=sum(j.unlisted for j in coded),
         missing_profile_counts=dict(sorted(counts.items(), key=lambda x: (-x[1], x[0]))),
         warnings=list(dict.fromkeys(unusable)) + _filter_warnings(warnings, len(active) > 1),
         code_rows=len(coded),

@@ -26,6 +26,7 @@ from .sanitize import short
 _PREFIX = re.compile(r"^Nitelik kodu \d{4}: ")
 _FILLER = frozenset({"kod", "kodu", "kodlar", "kodları", "nitelik", "ve", "veya", "ile", "no"})
 _SHOWN = 6  # codes named in one line; the rest are counted
+_ONE_IS_ENOUGH = "Öğrenim kodlarından biri yeterli"  # how the check words it
 
 
 def read_codes(values: Iterable[str], digits: int = 4) -> tuple[list[str], list[str]]:
@@ -80,7 +81,12 @@ def fit_of(checks: Sequence[Check], codes: Sequence[str], known: bool) -> CodeFi
     refused = bool(education) and all(verdicts.get(c) == Verdict.not_met for c in education)
     for code in fit.codes:
         verdict = verdicts.get(code, Verdict.unknown)
-        if verdict == Verdict.met:
+        reason = reasons.get(code, "")
+        if verdict == Verdict.met and reason.startswith("Bilgi:"):
+            fit.info.append(code)
+        elif verdict == Verdict.met and reason.startswith(_ONE_IS_ENOUGH):
+            fit.alternatives.append(code)
+        elif verdict == Verdict.met:
             fit.met.append(code)
         elif education_code(code) and (enough or (verdict == Verdict.not_met and not refused)):
             continue  # another education code of the row can still be, or is, met
@@ -131,17 +137,35 @@ def codes_fit(
     return fit
 
 
+def education_line(fit: CodeFit) -> str | None:
+    """Which education code is met when the row accepts others too."""
+    if not fit.alternatives:
+        return None
+    met = ", ".join(c for c in fit.met if education_code(c))
+    return f"Öğrenim şartı {met} ile sağlanıyor (biri yeterli)"
+
+
 def fit_line(fit: CodeFit, limit: int = 45) -> str:
     """One line about a row's codes for a list of results."""
     if not fit.known:
         return f"Nitelik kodları: {listed(fit.codes, fit.meanings, limit)}"
-    if fit.full:
-        return f"Bütün kodlar profiline uyuyor: {listed(fit.codes, fit.meanings, limit)}"
     parts = []
-    if fit.failed:
-        parts.append(f"Profiline uymayan kod: {listed(fit.failed, fit.meanings, limit)}")
-    if fit.open:
-        parts.append(f"Açık kalan kod: {listed(fit.open, fit.meanings, limit)}")
-    if fit.met:
-        parts.append(f"uyan: {', '.join(fit.met)}")
+    either = education_line(fit)
+    if fit.full:
+        if either:
+            shown = listed(fit.met, fit.meanings, limit)
+            parts.append(f"Bütün kod şartları profiline uyuyor. {either}: {shown}")
+        elif fit.met:
+            parts.append(f"Bütün kodlar profiline uyuyor: {listed(fit.met, fit.meanings, limit)}")
+    else:
+        if fit.failed:
+            parts.append(f"Profiline uymayan kod: {listed(fit.failed, fit.meanings, limit)}")
+        if fit.open:
+            parts.append(f"Açık kalan kod: {listed(fit.open, fit.meanings, limit)}")
+        if either:
+            parts.append(either)
+        if met := [c for c in fit.met if not (either and education_code(c))]:
+            parts.append(f"uyan: {', '.join(met)}")
+    if fit.info:
+        parts.append(f"Bilgi: {listed(fit.info, fit.meanings, limit)}")
     return "; ".join(parts)

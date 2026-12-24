@@ -729,6 +729,8 @@ class CodeFit(BaseModel):
     met: list[str] = Field(default_factory=list)
     open: list[str] = Field(default_factory=list)
     failed: list[str] = Field(default_factory=list)
+    alternatives: list[str] = Field(default_factory=list)  # another education code is met
+    info: list[str] = Field(default_factory=list)  # says something, asks nothing
     reasons: dict[str, str] = Field(default_factory=dict)  # why a code is open
     meanings: dict[str, str] = Field(default_factory=dict)
     known: bool = True  # False: there is no profile to compare with
@@ -802,3 +804,4 @@ class SearchResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)  # Turkish, user-visible
     code_rows: int = 0  # positions with codes in the whole section
     full_code_rows: int = 0
+    unlisted_rows: int = 0  # department in no list of the row's codes

@@ -13,6 +13,7 @@ from mcp import Client
 
 from kamu_ilan_mcp import models
 from kamu_ilan_mcp.eligibility import with_codes
+from kamu_ilan_mcp.explain import fit_line, fit_of
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     Clause,
@@ -1352,7 +1353,9 @@ async def test_explaining_rows_gives_a_fit_per_row(ctx):
     assert found["Harita mühendisi"]["result"] == "Bütün kodlar profiline uyuyor"
     assert found["Bekçi"]["result"].startswith("Uygun değil") and "1101" in found["Bekçi"]["result"]
     assert "7257" in found["Memur"]["result"]
-    assert found["Alternatifli"]["result"] == "Bütün kodlar profiline uyuyor"
+    assert found["Alternatifli"]["result"] == (
+        "Bütün kod şartları profiline uyuyor. Öğrenim şartı 4001 ile sağlanıyor (biri yeterli)"
+    )
 
 
 async def test_another_round_is_said_openly_and_nothing_is_guessed(ctx):
@@ -1421,7 +1424,7 @@ async def test_codes_and_groups_combine_freely(ctx):
         assert await ask(filt("osym_code", "302010002")) == {"Memur"}
         either = [filt("province", "Ankara", group="x"), filt("code", "7257", group="x")]
         assert await ask(*either) == {"Şoför", "Programcı"}
-        bad = await error(client, "kamu_search_jobs", filters=[filt("code", "4001", "12")])
+        bad = await error(client, "kamu_search_jobs", filters=[filt("code", "12")])
     assert "“12”" in bad
 
 
@@ -1729,3 +1732,153 @@ async def test_saving_an_empty_review_is_not_called_an_assessment(ctx):
     assert entry["answer_ids"] == ""
     assert "Kalan şart cümleleri" not in text_of(saved)
     assert saved.structured_content["decided_by"] == "sunucu kontrolü"
+
+
+async def test_only_the_education_code_that_is_met_is_named(ctx):
+    job = add_rows(ctx, "A", [("Memur", "Ankara", ["4611", "4001", "6506"])])
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        found = await call(client, "kamu_search_jobs")
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        rows = [{"title": "Memur", "codes": ["4611", "4001"]}]
+        explained = await call(client, "kamu_explain_codes", codes=[], positions=rows)
+    line = " ".join(items(found)[0]["notes"])
+    assert "Öğrenim şartı 4001 ile sağlanıyor (biri yeterli)" in line
+    assert "4611" not in line
+    assert "sağlanıyor: k4001, k6506; öğrenim için gerekmeyen (biri yeterli): k4611" in text_of(
+        shown
+    )
+    assert "4001 ile sağlanıyor (biri yeterli)" in explained.structured_content["rows"][0]["result"]
+
+
+@pytest.mark.parametrize("given", ["k4001-k6506", "k4001-6506"])
+async def test_a_range_of_code_sentences_is_accepted(ctx, given):
+    job = add_rows(ctx, "A", [("Memur", "Ankara", ["4001", "6506"])])
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        version = shown.structured_content["jobs"][0]["positions"][0]["text_version"]
+        await call(
+            client,
+            "kamu_save_review",
+            position_id=ident,
+            text_version=version,
+            answers=[{"verdict": "met", "clause_ids": [given]}],
+        )
+
+
+async def test_a_cut_row_list_says_how_many_are_left(ctx):
+    add_rows(ctx, "A", [(f"Memur {n}", "Ankara", ["4001"]) for n in range(12)])
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_search_jobs")
+    assert "#2 +7 kadro)" in text_of(result)
+
+
+async def test_every_listed_job_says_where_its_official_text_is(ctx):
+    ctx.add("a", official_url="https://kamuik.com/x", source=SourceName.kamu_ik)
+    ctx.add("b", official_url="https://kamuilan.sbb.gov.tr/", source=SourceName.sbb)
+    ctx.add("c", official_url="")
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_search_jobs")
+    links = [i["link"] for i in items(result)]
+    assert len(links) == 3 and all(x.startswith("Resmî ilan") for x in links)
+    assert any("bağlantısı yok" in x for x in links)
+
+
+async def test_marking_seen_names_ids_and_announcements_apart(ctx):
+    job = add_rows(ctx, "A", [("Memur", "Ankara", ["4001"]), ("Şoför", "Ankara", ["6506"])])
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_mark_seen", ids=[p.id for p in job.positions])
+    assert "2 kimlik, 1 duyuru (ilan)" in text_of(result)
+
+
+async def test_an_unreadable_code_is_ignored_and_said_once(ctx):
+    add_rows(ctx, "A", [("Memur", "Ankara", ["4001"]), ("Şoför", "İzmir", ["4001"])])
+    add_rows(ctx, "B", [("Memur", "Ankara", ["4001"])])
+    async with Client(ctx.server) as client:
+        result = await call(
+            client, "kamu_search_jobs", filters=[filt("code", "4001", "99999", "8888")]
+        )
+        only_bad = await error(client, "kamu_search_jobs", filters=[filt("code", "99999")])
+    text = text_of(result)
+    assert len(items(result)) == 2
+    assert "“99999” kod olarak okunamadı ve aramaya katılmadı" in text
+    assert text.count("8888 kodu") == 1
+    assert "99999" in only_bad
+
+
+async def test_grouped_rows_with_other_codes_are_said_to_differ(ctx):
+    add_rows(ctx, "A", [("Memur", "Ankara", ["4001"]), ("Şoför", "İzmir", ["4001", "6506"])])
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_search_jobs")
+    text = text_of(result)
+    assert "2 kişi (2 kadro toplamı)" in text
+    assert "Kadroların nitelik kodları farklı" in text
+
+
+async def test_a_bare_age_asks_for_the_birth_date(ctx):
+    async with Client(ctx.server) as client:
+        told = await call(client, "kamu_update_profile", changes={"facts": {"yaş": "38"}})
+        born = await call(client, "kamu_update_profile", changes={"birth_date": "1988-03-01"})
+        again = await call(client, "kamu_update_profile", changes={"facts": {"yaşım": "38"}})
+    assert "doğum tarihini isteyin" in text_of(told)
+    assert "doğum tarihini isteyin" not in text_of(born) + text_of(again)
+
+
+async def test_another_round_written_short_names_the_book_at_hand(ctx):
+    ctx.store.save_code_book(BOOK)
+    async with Client(ctx.server) as client:
+        message = await error(client, "kamu_explain_codes", codes=["6506"], round="2024")
+    assert "2026/2" in message and ROUND in message and "6506" not in message
+
+
+async def test_a_rejection_does_not_list_sentences_that_are_no_condition(ctx):
+    unclear = "Yaş şartı bakımından 35 yaşını doldurmuş olanlar ayrıca değerlendirilir."
+    text = f"1. {unclear}\n2. Takıma yatkın olmak."
+    job = ctx.add("a", text)
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        born = {"educations": [{"level": "lise"}], "birth_date": "1988-03-01"}
+        await call(client, "kamu_update_profile", changes=born)
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        entry = shown.structured_content["jobs"][0]["positions"][0]
+        saved = await call(
+            client,
+            "kamu_save_review",
+            position_id=ident,
+            text_version=entry["text_version"],
+            answers=[
+                {"verdict": "not_a_condition", "clause_ids": ["c1"]},
+                {"verdict": "not_met", "clause_ids": ["c2"], "reason": "Yatkın değil."},
+            ],
+        )
+    assert saved.structured_content["status"] == "Uygun değil"
+    assert "doğrulanmadı" not in text_of(saved).lower()
+
+
+async def test_rows_whose_department_is_in_no_list_come_last_and_are_counted(ctx):
+    add_rows(ctx, "A", [("Programcı", "Ankara", ["4611"])])
+    add_rows(ctx, "B", [("Memur", "Ankara", ["4001", "7257"])])
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        result = await call(client, "kamu_search_jobs")
+    first, second = items(result)
+    assert first["title"].startswith("B ") and second["title"].startswith("A ")
+    assert "1 kadroda bölümünüz kodun bölüm listesinde yok" in text_of(result)
+
+
+def test_an_information_code_is_not_shown_as_a_condition_met():
+    condition = models.Condition(
+        kind=models.ConditionKind.qualification,
+        value=models.ConditionValue(options=["information"]),
+        source="structured",
+        clause_id="k7300",
+    )
+    check_ = models.Check(
+        condition=condition, verdict=models.Verdict.met, reason="Bilgi: vardiya sistemi."
+    )
+    fit = fit_of([check_], ["7300"], True)
+    assert fit.info == ["7300"] and not fit.met and fit.full
+    assert fit_line(fit).startswith("Bilgi: ")
