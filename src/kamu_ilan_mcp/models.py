@@ -209,6 +209,10 @@ class MergedJob(BaseModel):
     conflicts: list[Conflict] = Field(default_factory=list)
     cancelled: bool = False
     notices: list[Job] = Field(default_factory=list)
+    # Merged ids that may be this same announcement but could not be proven to be.
+    possible_duplicates: list[str] = Field(default_factory=list)
+    # Ids of unattached cancellations or extensions that may concern this job.
+    related_notices: list[str] = Field(default_factory=list)
 
 
 # --- Profile and goals -------------------------------------------------------

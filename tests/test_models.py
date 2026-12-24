@@ -11,6 +11,7 @@ from kamu_ilan_mcp.models import (
     Filter,
     Goal,
     Job,
+    MergedJob,
     Position,
     PositionDetails,
     Profile,
@@ -158,3 +159,9 @@ def test_profile_rejects_a_national_id_in_values(field: str, value: str) -> None
 )
 def test_other_numbers_stay_allowed(value: str) -> None:
     assert Profile(facts={"telefon": value}).facts == {"telefon": value}
+
+
+def test_merged_job_warning_lists_default_to_empty() -> None:
+    fields = MergedJob.model_fields
+    assert fields["possible_duplicates"].get_default(call_default_factory=True) == []
+    assert fields["related_notices"].get_default(call_default_factory=True) == []

@@ -8,16 +8,33 @@ Tracking, seen ids and reviews saved under an older id are found again with
 :func:`resolve_id`.
 
 A cancellation or extension that fits no single job comes out on its own, as a
-``MergedJob`` whose primary is also listed in ``notices``.
+``MergedJob`` whose primary is also listed in ``notices``; jobs it may concern
+name it in ``related_notices``.
+
+Kamu İK often lists one official announcement as several records; those are
+joined when their counts add up to the official one. :func:`job_view` gives the
+rows to show for a merged job.
 """
 
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import date
+from functools import cache
 
-from .models import ISTANBUL, Conflict, Job, JobType, MergedJob, SourceName
-from .places import parse_places
+from pydantic import BaseModel, Field
+
+from .models import (
+    ISTANBUL,
+    Conflict,
+    Job,
+    JobType,
+    MergedJob,
+    Position,
+    PositionDetails,
+    SourceName,
+)
+from .places import parse_places, provinces
 from .store import Store
 from .text import fold
 
@@ -49,10 +66,10 @@ _PARENTHESES = re.compile(r"\(([^)]*)\)")
 
 
 def _institution(name: str) -> tuple[str, frozenset[str]]:
-    """Comparable name and the province written in brackets, if any."""
-    provinces: set[str] = set()
+    """Comparable name and the province written in brackets or before it, if any."""
+    provinces_found: set[str] = set()
     for inside in _PARENTHESES.findall(name):
-        provinces |= parse_places(inside).provinces
+        provinces_found |= parse_places(inside).provinces
     text = fold(_PARENTHESES.sub(" ", name))
     text = re.sub(r"\bt\s?\.\s?c\b\.?|\ba\s?\.\s?s\b\.?", lambda m: _short(m[0]), text)
     words = " ".join(re.findall(r"[a-z0-9]+", text))
@@ -60,6 +77,13 @@ def _institution(name: str) -> tuple[str, frozenset[str]]:
     for long, short in _SPELLED_OUT:
         words = re.sub(rf"\b{long}\b", short, words)
     words = re.sub(r"^(?:tc |turkiye cumhuriyeti |cumhurbaskanligi (?=.+ ))+", "", words)
+    # "Istanbul Buyuksehir Belediye Istanbul Su ... Idaresi" is the water authority.
+    words = re.sub(r"^\w+ buyuksehir belediye (?=.+ idaresi$)", "", words)
+    # "Antalya Akseki Belediye" is Akseki's, in Antalya.
+    first, _, rest = words.partition(" ")
+    if first in _province_names() and re.match(r"(?!buyuksehir )(\w+ )+belediye\b", rest):
+        words = rest
+        provinces_found.add(_province_names()[first])
     stripped = True
     while stripped:
         stripped = False
@@ -67,7 +91,19 @@ def _institution(name: str) -> tuple[str, frozenset[str]]:
             if words.endswith(suffix) and len(words) > len(suffix):
                 words = words.removesuffix(suffix)
                 stripped = True
-    return words, frozenset(provinces)
+    return words, frozenset(provinces_found)
+
+
+@cache
+def _province_names() -> dict[str, str]:
+    return {fold(name): name for name in provinces()}
+
+
+def _sub_unit(a: str, b: str) -> bool:
+    """One name is a ministry's unit and the other the ministry or the unit alone."""
+    longer, shorter = sorted((a, b), key=len, reverse=True)
+    found = re.match(r"(.+? bakanligi) (.+)$", longer)
+    return found is not None and shorter in found.groups()
 
 
 def _short(abbreviation: str) -> str:
@@ -86,7 +122,11 @@ _NOT_COUNTS = re.compile(
 _COUNT = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{3})+|\d+)(?![\w])")
 
 _FACULTY = re.compile(r"ogretim uyesi|profesor|docent|\bdr\b.{0,6}\buyesi")
-_ACADEMIC_STAFF = re.compile(r"ogretim (?:elemani|gorevlisi)|arastirma gorevlisi")
+_ACADEMIC_STAFF = re.compile(
+    r"ogretim (?:elemani|gorevlisi)|arastirma gorevlisi|\bars\. ?gor|\bogr\. ?gor"
+)
+# "Ogretim elemani" is also used for faculty, so on its own it proves nothing.
+_ANY_ACADEMIC = re.compile(r"ogretim elemani")
 _KINDS = {
     "surekli": re.compile(r"\bsurekli isci"),
     "gecici": re.compile(r"\bgecici (?:\w+ )?(?:isci|personel)"),
@@ -110,7 +150,9 @@ _GENERIC = {
         "kisi kisilik kurum kurumu madde memur merkez merkezi mudurlugu personel rektorlugu "
         "sayili sinav sinavi sozlesmeli surekli gecici sure temini universitesi uzere "
         "yapilacak yardimci yarisma yerlestirme yili destek hizmet hizmetleri "
-        "iptal uzatim uzatma edildi edilmistir duzeltme mahkeme karari istinaden tasra teskilati"
+        "iptal uzatim uzatma edildi edilmistir duzeltme mahkeme karari istinaden tasra teskilati "
+        # Academic titles are compared as faculty or staff, not as occupations.
+        "ogretim ogr uyesi uyeligi docent profesor doktor akademik arastirma ars gor"
     ).split()
 }
 
@@ -126,6 +168,7 @@ class _Facts:
     academic: frozenset[str]
     kinds: frozenset[str]
     occupations: frozenset[str]
+    broad_academic: bool
 
 
 def _title_count(title: str) -> int | None:
@@ -172,15 +215,31 @@ def _facts(job: Job) -> _Facts:
         academic=frozenset(academic),
         kinds=frozenset(kinds),
         occupations=frozenset(occupations),
+        broad_academic=bool(_ANY_ACADEMIC.search(names)),
     )
 
 
 def _same_employer(a: _Facts, b: _Facts) -> bool:
-    if a.institution != b.institution:
-        return False
+    return a.institution == b.institution and _same_area(a, b)
+
+
+def _same_area(a: _Facts, b: _Facts) -> bool:
     if a.named_provinces and b.named_provinces and not a.named_provinces & b.named_provinces:
         return False
     return not (a.provinces and b.provinces and not a.provinces & b.provinces)
+
+
+def _employers_fit(a: _Facts, b: _Facts) -> bool:
+    """The same employer, or a ministry's unit with the same posts."""
+    if _same_employer(a, b):
+        return True
+    return (
+        _sub_unit(a.institution, b.institution)
+        and _same_area(a, b)
+        and a.count is not None
+        and a.count == b.count
+        and bool(a.occupations & b.occupations)
+    )
 
 
 def _contradicts(a: _Facts, b: _Facts) -> bool:
@@ -204,7 +263,7 @@ def _fits(a: _Facts, b: _Facts) -> bool:
     """Enough agreement to call two sources' records one announcement."""
     if a.closes_on is None or a.closes_on != b.closes_on:
         return False
-    if not _same_employer(a, b) or _contradicts(a, b):
+    if not _employers_fit(a, b) or _contradicts(a, b):
         return False
     if a.count is None or b.count is None:
         return bool(a.occupations & b.occupations) or bool(a.academic & b.academic)
@@ -242,6 +301,18 @@ def resolve_chain(ident: str, aliases: Mapping[str, str]) -> str:
     return ident
 
 
+def _same_title(a: _Group, b: _Group) -> bool:
+    """One title is the other, at most with the institution written before it."""
+    for x in a.members:
+        for y in b.members:
+            short, long = sorted(
+                (" ".join(re.findall(r"[a-z0-9]+", fold(m.job.title))) for m in (x, y)), key=len
+            )
+            if len(short) >= 30 and (long == short or long.endswith(f" {short}")):
+                return True
+    return False
+
+
 def _clash(parts: list[_Group]) -> bool:
     """Whether joined groups would hold two records of a source or ones that disagree."""
     members = [m for part in parts for m in part.members]
@@ -251,7 +322,8 @@ def _clash(parts: list[_Group]) -> bool:
         for b in parts[n + 1 :]:
             for x in a.members:
                 for y in b.members:
-                    if _differ(x, y) or not _same_employer(x, y):
+                    # Their links were checked; here names only have to be related.
+                    if _differ(x, y) or not (_related_names(x, y) and _same_area(x, y)):
                         return True
                     # Different wording is fine when a third record agrees with both.
                     if _other_occupations(x, y) and not any(
@@ -274,21 +346,14 @@ def _same_wording(parts: list[_Group]) -> bool:
 def _join(groups: list[_Group]) -> list[_Group]:
     """Join groups that are each other's only possible partner in that source."""
     partners: list[dict[SourceName, list[int]]] = [{} for _ in groups]
-    # Only records of one employer and closing day can fit; closed jobs pile up.
-    buckets: dict[tuple[str, date], list[int]] = {}
+    # Only records closing the same day can fit; closed jobs pile up.
+    buckets: dict[date, list[int]] = {}
     for i, group in enumerate(groups):
         for member in group.members:
-            if member.closes_on is not None:
-                bucket = buckets.setdefault((member.institution, member.closes_on), [])
-                if i not in bucket:
-                    bucket.append(i)
+            if member.closes_on is not None and i not in buckets.setdefault(member.closes_on, []):
+                buckets[member.closes_on].append(i)
     for i, a in enumerate(groups):
-        near = {
-            j
-            for m in a.members
-            if m.closes_on is not None
-            for j in buckets[m.institution, m.closes_on]
-        }
+        near = {j for m in a.members if m.closes_on is not None for j in buckets[m.closes_on]}
         for j in sorted(near):
             b = groups[j]
             if j <= i or a.sources & b.sources:
@@ -299,6 +364,13 @@ def _join(groups: list[_Group]) -> list[_Group]:
                 for source in a.sources:
                     partners[j].setdefault(source, []).append(i)
 
+    # Official records that repeat each other's title word for word settle a tie.
+    for i, found in enumerate(partners):
+        for source, candidates in found.items():
+            exact = [j for j in candidates if _same_title(groups[i], groups[j])]
+            if len(candidates) > 1 and exact:
+                found[source] = exact
+
     # A group with a rival for one of its sources keeps to itself for that source.
     links: list[set[int]] = [set() for _ in groups]
     for i, found in enumerate(partners):
@@ -306,7 +378,7 @@ def _join(groups: list[_Group]) -> list[_Group]:
             if len(candidates) != 1:
                 continue
             j = candidates[0]
-            if all(partners[j][source] == [i] for source in groups[i].sources):
+            if all(partners[j].get(source) == [i] for source in groups[i].sources):
                 links[i].add(j)
                 links[j].add(i)
 
@@ -336,6 +408,57 @@ def _join(groups: list[_Group]) -> list[_Group]:
         ids = [ident for part in parts for ident in part.ids]
         joined.append(_Group(ids, [m for part in parts for m in part.members]))
     return joined
+
+
+def _can_be_part(group: _Group, part: _Facts) -> bool:
+    for member in group.members:
+        if member.closes_on is None or member.closes_on != part.closes_on:
+            return False
+        if not _same_employer(member, part):
+            return False
+        if member.academic and part.academic and member.academic != part.academic:
+            return False
+        if member.kinds and part.kinds and not member.kinds & part.kinds:
+            return False
+    named = frozenset().union(*(m.occupations for m in group.members))
+    return not (named and part.occupations and not named & part.occupations)
+
+
+def _join_parts(groups: list[_Group]) -> list[_Group]:
+    """Give an official announcement the Kamu İK records it was split into.
+
+    All records that could belong to it are taken, never a picked subset, and only
+    when their counts add up and none of them could belong elsewhere.
+    """
+    # An announcement that states no count cannot be told apart by one, so it
+    # neither receives parts nor stands in the way.
+    official = [
+        g
+        for g in groups
+        if SourceName.kamu_ik not in g.sources and any(m.count is not None for m in g.members)
+    ]
+    loose = [g for g in groups if g.sources == {SourceName.kamu_ik} and len(g.members) == 1]
+    owners = [[g for g in official if _can_be_part(g, part.members[0])] for part in loose]
+    taken: set[int] = set()
+    for group in official:
+        head = min(
+            (m for m in group.members if m.count is not None),
+            key=lambda m: _PRIORITY[m.job.source],
+        )
+        mine = [i for i, found in enumerate(owners) if any(g is group for g in found)]
+        counts = [loose[i].members[0].count for i in mine]
+        if (
+            len(mine) < 2
+            or any(len(owners[i]) != 1 for i in mine)
+            or any(c is None for c in counts)
+            or sum(c or 0 for c in counts) != head.count
+        ):
+            continue
+        for i in mine:
+            group.ids += loose[i].ids
+            group.members += loose[i].members
+            taken.add(id(loose[i]))
+    return [g for g in groups if id(g) not in taken]
 
 
 def _may_refer_to(notice: _Facts, group: _Group, kind: str) -> bool:
@@ -369,6 +492,60 @@ def _may_refer_to(notice: _Facts, group: _Group, kind: str) -> bool:
     ) and not (notice.count is not None and all(m.count is None for m in group.members))
 
 
+# --- what could not be proven ------------------------------------------------
+
+
+def _proven_apart(a: _Facts, b: _Facts) -> bool:
+    """Different province, or faculty posts against research and teaching posts."""
+    if not _same_area(a, b):
+        return True
+    if a.broad_academic or b.broad_academic:
+        return False
+    return bool(a.academic and b.academic and not a.academic & b.academic)
+
+
+def _related_names(a: _Facts, b: _Facts) -> bool:
+    return a.institution == b.institution or _sub_unit(a.institution, b.institution)
+
+
+def _mark_possible_duplicates(merged: list[MergedJob], groups: list[_Group]) -> None:
+    by_day: dict[date, list[int]] = {}
+    for i, group in enumerate(groups):
+        for day in {m.closes_on for m in group.members if m.closes_on is not None}:
+            by_day.setdefault(day, []).append(i)
+    pairs: set[tuple[int, int]] = set()
+    for same_day in by_day.values():
+        for n, i in enumerate(same_day):
+            for j in same_day[n + 1 :]:
+                a, b = groups[i], groups[j]
+                if a.sources & b.sources:
+                    continue
+                if any(
+                    x.closes_on == y.closes_on and _related_names(x, y) and not _proven_apart(x, y)
+                    for x in a.members
+                    for y in b.members
+                ):
+                    pairs.add((i, j))
+    for i, j in sorted(pairs):
+        merged[i].possible_duplicates.append(merged[j].id)
+        merged[j].possible_duplicates.append(merged[i].id)
+
+
+def _may_concern(notice: _Facts, job: _Facts) -> bool:
+    """Whether an unattached notice could be about this job."""
+    if not _related_names(notice, job) or _proven_apart(notice, job):
+        return False
+    said_on, published = notice.job.published, job.job.published
+    if said_on and published and published > said_on:
+        return False
+    if said_on and job.closes_on and job.closes_on < said_on:
+        return False
+    extension = _notice_kind(notice.job) == "extension"
+    return not (
+        extension and job.closes_on and notice.closes_on and job.closes_on > notice.closes_on
+    )
+
+
 # --- result ------------------------------------------------------------------
 
 
@@ -382,6 +559,9 @@ def _merged_id(group: _Group, order: Mapping[str, int], preferred: Collection[st
 
 def _conflicts(primary: Job, others: list[_Facts], count: int | None) -> list[Conflict]:
     found = []
+    # Parts of a split announcement each state their own share of the count.
+    if sum(o.job.source == SourceName.kamu_ik for o in others) > 1:
+        count = None
     for other in others:
         job = other.job
         if primary.closes_at and job.closes_at:
@@ -467,7 +647,7 @@ def merge_jobs(
             groups.append(known[root])
         known[root].members.append(_facts(job))
 
-    groups = _join(groups)
+    groups = _join_parts(_join(groups))
     loose: list[Job] = []
     for notice in notices:
         kind = _notice_kind(notice.job) or ""
@@ -478,6 +658,12 @@ def merge_jobs(
             loose.append(notice.job)
 
     merged = [_build(g, _merged_id(g, order, preferred)) for g in groups]
+    _mark_possible_duplicates(merged, groups)
+    for job in loose:
+        notice = _facts(job)
+        for item, group in zip(merged, groups, strict=True):
+            if any(_may_concern(notice, member) for member in group.members):
+                item.related_notices.append(job.id)
     merged.extend(MergedJob(id=job.id, primary=job, sources=[job], notices=[job]) for job in loose)
     return merged
 
@@ -520,3 +706,121 @@ def merge_stored(store: Store, *, save: bool = True) -> list[MergedJob]:
                 if root != item.id:
                     store.save_alias(root, item.id)
     return merged
+
+
+# --- rows to show ------------------------------------------------------------
+
+
+class JobView(BaseModel):
+    """A merged job with the rows to show and check.
+
+    ``job`` is the official record. ``details_from`` names, by position id, the
+    rows whose content (all or part) is not the official one.
+    """
+
+    job: Job
+    positions: list[Position]
+    details_from: dict[str, SourceName] = Field(default_factory=dict)
+
+
+def _placeholder(job: Job) -> bool:
+    """Whether the job's only row is the adapter's stand-in for the announcement."""
+    if job.source == SourceName.sbb:
+        return True
+    if job.source != SourceName.kariyer_kapisi or len(job.positions) != 1:
+        return False
+    row = job.positions[0]
+    return row.title == job.title and row.places.unknown and not row.clauses
+
+
+def _same_rows(rows: list[Position], like: Position) -> list[Position]:
+    return [
+        row
+        for row in rows
+        if fold(row.title) == fold(like.title)
+        and (row.count is None or like.count is None or row.count == like.count)
+    ]
+
+
+def _fill(official: Position, other: Position) -> Position:
+    """The official row with only its empty places and fields taken from ``other``."""
+    update: dict[str, object] = {}
+    empty_places = not (official.places.provinces or official.places.nationwide)
+    if empty_places and (other.places.provinces or other.places.nationwide):
+        update["places"] = other.places
+    details = {
+        name: getattr(other.structured, name)
+        for name in PositionDetails.model_fields
+        if (name != "provinces" or "places" in update)
+        and getattr(official.structured, name) in (None, [])
+        and getattr(other.structured, name) not in (None, [])
+    }
+    if details:
+        update["structured"] = official.structured.model_copy(update=details)
+    return official.model_copy(update=update) if update else official
+
+
+def job_view(merged: MergedJob, *, exclude: Collection[SourceName] = ()) -> JobView:
+    """The rows of a merged job; ``exclude`` names switched-off sources."""
+    job = merged.primary
+    extras = [
+        j
+        for j in merged.sources
+        if j.source == SourceName.kamu_ik and not j.missing and j.source not in exclude
+    ]
+    rows = [row for extra in extras for row in extra.positions]
+    if job.source == SourceName.kamu_ik:
+        return JobView(job=job, positions=rows if len(extras) > 1 else job.positions)
+    if not rows:
+        return JobView(job=job, positions=job.positions)
+    if _placeholder(job):
+        return JobView(
+            job=job, positions=rows, details_from={row.id: SourceName.kamu_ik for row in rows}
+        )
+    positions, details_from = [], {}
+    for row in job.positions:
+        found = _same_rows(rows, row)
+        # Both sides must be unambiguous.
+        if len(found) == 1 and len(_same_rows(job.positions, found[0])) == 1:
+            filled = _fill(row, found[0])
+            if filled != row:
+                details_from[row.id] = SourceName.kamu_ik
+            row = filled
+        positions.append(row)
+    return JobView(job=job, positions=positions, details_from=details_from)
+
+
+def find_position(
+    store: Store, position_id: str, *, exclude: Collection[SourceName] = ()
+) -> tuple[JobView, Position] | None:
+    """The view and row for any position id ever shown, also one from before a merge."""
+    ident = position_id.rpartition("#")[0]
+    raw = store.get_job(ident) if ident else None
+    own = next((p for p in raw.positions if p.id == position_id), None) if raw else None
+    if raw is None or own is None:
+        return None
+    merged = merge_stored(store, save=False)
+    root = resolve_id(store, ident)
+    owner = next((m for m in merged if any(j.id == ident for j in [*m.sources, *m.notices])), None)
+    owner = owner or next((m for m in merged if m.id == root), None)
+    unavailable = raw.source == SourceName.kamu_ik and (raw.missing or raw.source in exclude)
+    if owner is None:
+        if raw.source in exclude:
+            return None
+        owner = MergedJob(id=raw.id, primary=raw, sources=[raw], cancelled=raw.cancelled)
+    view = job_view(owner, exclude=exclude)
+    if unavailable and view.job.source != SourceName.kamu_ik:
+        # Its rows are gone; only an official announcement with one row can stand in.
+        return (view, view.positions[0]) if len(view.positions) == 1 else None
+    if unavailable and raw.source in exclude:
+        return None
+    for row in view.positions:
+        if row.id == position_id:
+            return view, row
+    if raw.source == SourceName.kamu_ik and view.job.source != SourceName.kamu_ik:
+        found = _same_rows(view.positions, own)
+        if len(found) == 1:
+            return view, found[0]
+    if raw.source != view.job.source:
+        view.details_from[position_id] = raw.source
+    return view, own

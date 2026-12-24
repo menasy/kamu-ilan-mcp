@@ -3,7 +3,13 @@ from pathlib import Path
 
 import pytest
 
-from kamu_ilan_mcp.merge import merge_jobs, merge_stored, resolve_id
+from kamu_ilan_mcp.merge import (
+    find_position,
+    job_view,
+    merge_jobs,
+    merge_stored,
+    resolve_id,
+)
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     Job,
@@ -11,6 +17,7 @@ from kamu_ilan_mcp.models import (
     MergedJob,
     PlaceSet,
     Position,
+    PositionDetails,
     SourceName,
     TrackState,
     job_id,
@@ -471,3 +478,297 @@ def test_merge_stored_can_leave_the_store_untouched(store: Store) -> None:
     [merged] = merge_stored(store, save=False)
     assert merged.id == kik.id
     assert store.resolve_alias(kk.id) == kk.id
+
+
+# --- one announcement split into several Kamu İK records ----------------------
+
+
+def part(key: str, name: str, count: int | None, *, employer: str = UNI) -> Job:
+    return job(KIK, key, employer, f"{name} alıyor", positions=[name], count=count)
+
+
+def test_parts_that_add_up_to_the_official_count_are_joined() -> None:
+    sbb = job(SBB, "a", UNI, "5 SÖZLEŞMELİ PERSONEL ALACAK")
+    merged = merge_jobs([sbb, part("b", "Psikolog", 3), part("c", "Destek Personeli", 2)])
+    [only] = merged
+    assert only.primary == sbb
+    assert [j.id for j in only.sources] == [sbb.id, "kamu_ik:b", "kamu_ik:c"]
+    assert only.conflicts == []
+    [again] = merge_jobs(only.sources, {"kamu_ik:b": only.id, "kamu_ik:c": only.id})
+    assert again.id == only.id
+
+
+@pytest.mark.parametrize(
+    "others",
+    [
+        [part("c", "Destek Personeli", 1)],  # sum is short
+        [part("c", "Destek Personeli", 2), part("d", "Şoför", 1)],  # sum is over
+        [part("c", "Destek Personeli", None)],  # a count is unknown
+    ],
+)
+def test_parts_that_do_not_add_up_stay_separate(others: list[Job]) -> None:
+    sbb = job(SBB, "a", UNI, "5 SÖZLEŞMELİ PERSONEL ALACAK")
+    assert len(merge_jobs([sbb, part("b", "Psikolog", 3), *others])) == 2 + len(others)
+
+
+def test_parts_need_a_single_official_announcement_to_belong_to() -> None:
+    one = job(SBB, "a", UNI, "5 SÖZLEŞMELİ PERSONEL ALACAK")
+    two = job(SBB, "d", UNI, "5 SÖZLEŞMELİ DESTEK PERSONELİ ALACAK")
+    merged = merge_jobs([one, two, part("b", "Psikolog", 3), part("c", "Şoför", 2)])
+    assert len(merged) == 4
+
+
+def test_parts_of_the_other_academic_group_are_left_out() -> None:
+    staff = job(SBB, "a", UNI, "7 ÖĞRETİM ELEMANI ALACAK")
+    merged = merge_jobs(
+        [staff, part("b", "Arş. Gör.", 2), part("c", "Öğr. Gör.", 5), part("d", "Doçent", 4)]
+    )
+    assert groups(merged) == [{"kamu_ik:b", "kamu_ik:c", staff.id}, {"kamu_ik:d"}]
+
+
+# --- institution and occupation wording --------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("official", "other"),
+    [
+        ("AKSEKİ BELEDİYE BAŞKANLIĞI", "Antalya Akseki Belediyesi"),
+        (
+            "İSTANBUL SU VE KANALİZASYON İDARESİ GENEL MÜDÜRLÜĞÜ",
+            "İstanbul Büyükşehir Belediyesi İstanbul Su ve Kanalizasyon İdaresi",
+        ),
+        ("SAĞLIK BAKANLIĞI", "Sağlık Bakanlığı Teftiş Kurulu"),
+        (
+            "DOĞA KORUMA VE MİLLİ PARKLAR GENEL MÜDÜRLÜĞÜ",
+            "Tarım ve Orman Bakanlığı Doğa Koruma ve Milli Parklar Genel Müdürlüğü",
+        ),
+    ],
+)
+def test_prefixed_and_sub_unit_names_merge(official: str, other: str) -> None:
+    assert together(
+        job(SBB, "a", official, "35 MÜFETTİŞ YARDIMCISI ALACAK"),
+        job(KIK, "b", other, "Müfettiş Yardımcısı", count=35),
+    )
+
+
+def test_a_sub_unit_needs_the_same_occupation_and_count() -> None:
+    sbb = job(SBB, "a", "SAĞLIK BAKANLIĞI", "35 SÖZLEŞMELİ PERSONEL ALACAK")
+    kik = job(KIK, "b", "Sağlık Bakanlığı Teftiş Kurulu", "Müfettiş Yardımcısı", count=35)
+    assert not together(sbb, kik)
+
+
+def test_academic_titles_are_not_treated_as_different_occupations() -> None:
+    assert together(
+        job(SBB, "a", UNI, "95 ÖĞRETİM ÜYESİ ALACAK"), job(KIK, "b", UNI, "Doçent", count=95)
+    )
+
+
+# --- possible duplicates and related notices ---------------------------------
+
+
+def by_id(merged: list[MergedJob], ident: str) -> MergedJob:
+    return next(m for m in merged if m.id == ident)
+
+
+def test_unprovable_twins_point_at_each_other() -> None:
+    sbb = job(SBB, "a", UNI, "2 ARAŞTIRMA GÖREVLİSİ ALACAK")
+    one, two = part("b", "Araştırma Görevlisi", 2), part("c", "Araştırma Görevlisi", 2)
+    faculty = part("d", "Doçent", 4)
+    merged = merge_jobs([sbb, one, two, faculty])
+    assert by_id(merged, sbb.id).possible_duplicates == [one.id, two.id]
+    assert by_id(merged, one.id).possible_duplicates == [sbb.id]  # not its own source
+    assert by_id(merged, faculty.id).possible_duplicates == []
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        job(KIK, "b", "SİNOP ÜNİVERSİTESİ", "Memur", count=2),
+        job(KIK, "b", UNI, "Memur", count=2, day=30),
+        job(SBB, "b", UNI, "3 MEMUR ALACAK"),
+    ],
+)
+def test_other_employer_day_or_same_source_is_no_duplicate(other: Job) -> None:
+    merged = merge_jobs([job(SBB, "a", UNI, "2 MEMUR ALACAK"), other])
+    assert [m.possible_duplicates for m in merged] == [[], []]
+
+
+def test_general_academic_wording_can_still_be_the_faculty_record() -> None:
+    sbb = job(SBB, "a", UNI, "25 ÖĞRETİM ELEMANI ALACAK")
+    merged = merge_jobs([sbb, part("b", "Profesör", 19)])
+    assert by_id(merged, sbb.id).possible_duplicates == ["kamu_ik:b"]
+
+
+def test_an_unattached_notice_warns_every_job_it_could_concern() -> None:
+    one = job(SBB, "a", UNI, "2 MÜHENDİS ALACAK")
+    two = job(SBB, "b", UNI, "3 MUHASEBECİ ALACAK", day=30)
+    later = job(SBB, "c", UNI, "1 MEMUR ALACAK", published=23)
+    elsewhere = job(SBB, "d", "SİNOP ÜNİVERSİTESİ", "2 MÜHENDİS ALACAK")
+    closed = job(SBB, "e", UNI, "4 MEMUR ALACAK", day=18, published=10)
+    notice = cancel(day=29)
+    merged = merge_jobs([one, two, later, elsewhere, closed, notice])
+    warned = {m.id for m in merged if m.related_notices == [notice.id]}
+    assert warned == {one.id, two.id}
+    assert not any(m.cancelled for m in merged)
+
+
+def test_a_notice_about_other_staff_warns_no_one_else() -> None:
+    faculty = job(SBB, "a", UNI, "2 ÖĞRETİM ÜYESİ ALACAK")
+    merged = merge_jobs([faculty, cancel("1 ARAŞTIRMA GÖREVLİSİ İLANI İPTAL EDİLDİ")])
+    assert by_id(merged, faculty.id).related_notices == []
+
+
+def test_an_attached_notice_is_not_listed_as_related() -> None:
+    target = job(SBB, "a", UNI, "2 MÜHENDİS ALACAK")
+    [merged] = merge_jobs([target, cancel()])
+    assert merged.related_notices == []
+
+
+# --- position details ----------------------------------------------------------
+
+
+def detailed(
+    source: SourceName,
+    key: str,
+    rows: list[tuple[str, int | None, PositionDetails, tuple[str, ...]]],
+) -> Job:
+    base = job(source, key, UNI, f"{sum(r[1] or 0 for r in rows)} PERSONEL ALACAK")
+    positions = [
+        Position(
+            id=position_id(base.id, n),
+            title=title,
+            count=count,
+            structured=details,
+            places=PlaceSet(provinces=set(where), unknown=not where),
+        )
+        for n, (title, count, details, where) in enumerate(rows, 1)
+    ]
+    return base.model_copy(update={"positions": positions})
+
+
+NOTHING = PositionDetails()
+
+
+def test_an_announcement_without_rows_borrows_the_supplementary_ones() -> None:
+    sbb = job(SBB, "a", UNI, "5 SÖZLEŞMELİ PERSONEL ALACAK")
+    one = detailed(KIK, "b", [("Psikolog", 3, PositionDetails(age_max=35), ("Samsun",))])
+    two = detailed(KIK, "c", [("Şoför", 2, NOTHING, ())])
+    [merged] = merge_jobs([sbb, one, two])
+    view = job_view(merged)
+    assert view.job == sbb
+    assert view.positions == [*one.positions, *two.positions]
+    assert view.details_from == {"kamu_ik:b#1": KIK, "kamu_ik:c#1": KIK}
+
+
+def test_official_rows_only_get_what_they_leave_empty() -> None:
+    kk = detailed(
+        KK,
+        "a",
+        [
+            ("Psikolog", 3, PositionDetails(age_max=30), ()),
+            ("Şoför", 2, NOTHING, ("Ankara",)),
+        ],
+    )
+    kik = detailed(
+        KIK,
+        "b",
+        [
+            ("PSİKOLOG", 3, PositionDetails(age_max=35, age_min=18), ("Ankara",)),
+            ("Şoför", 2, NOTHING, ("Samsun",)),
+        ],
+    )
+    [merged] = merge_jobs([kk, kik])
+    view = job_view(merged)
+    first, second = view.positions
+    assert [first.id, second.id] == [p.id for p in kk.positions]
+    assert (first.structured.age_max, first.structured.age_min) == (30, 18)
+    assert first.places.provinces == {"Ankara"}
+    assert second == kk.positions[1]
+    assert view.details_from == {first.id: KIK}
+    assert kk.positions[0].structured.age_min is None
+
+
+def test_twin_row_titles_borrow_nothing() -> None:
+    age = PositionDetails(age_max=35)
+    kk = detailed(KK, "a", [("Şoför", 1, NOTHING, ()), ("Memur", 4, NOTHING, ())])
+    kik = detailed(KIK, "b", [("Şoför", 1, age, ()), ("Şoför", 1, age, ()), ("Memur", 3, age, ())])
+    [merged] = merge_jobs([kk, kik])
+    view = job_view(merged)
+    assert view.positions == kk.positions and view.details_from == {}
+
+
+@pytest.mark.parametrize("why", ["disabled", "missing"])
+def test_unavailable_supplementary_rows_fall_back(why: str) -> None:
+    sbb = job(SBB, "a", UNI, "3 SÖZLEŞMELİ PERSONEL ALACAK")
+    kik = detailed(KIK, "b", [("Psikolog", 3, NOTHING, ())])
+    if why == "missing":
+        kik = kik.model_copy(update={"missing": True})
+    [merged] = merge_jobs([sbb, kik])
+    view = job_view(merged, exclude={KIK} if why == "disabled" else set())
+    assert view.positions == sbb.positions and view.details_from == {}
+
+
+def test_find_position_covers_attached_rows_and_earlier_ids(store: Store) -> None:
+    sbb = job(SBB, "a", UNI, "5 SÖZLEŞMELİ PERSONEL ALACAK")
+    one = detailed(KIK, "b", [("Psikolog", 3, NOTHING, ())])
+    two = detailed(KIK, "c", [("Şoför", 2, NOTHING, ())])
+    save(store, one)
+    before = find_position(store, "kamu_ik:b#1")
+    assert before is not None and before[1].title == "Psikolog"
+    save(store, two, sbb)
+    for ident in ("kamu_ik:b#1", "kamu_ik:c#1", "sbb:a#1"):
+        found = find_position(store, ident)
+        assert found is not None
+        view, position = found
+        assert (view.job.id, position.id) == (sbb.id, ident)
+    assert find_position(store, "sbb:a#9") is None
+    assert find_position(store, "nothing") is None
+    off = find_position(store, "sbb:a#1", exclude={KIK})
+    assert off is not None and off[0].positions == sbb.positions
+    assert find_position(store, "kamu_ik:b#1", exclude={KIK}) is not None
+
+
+def test_find_position_of_a_row_that_only_filled_in_an_official_one(store: Store) -> None:
+    kk = detailed(KK, "a", [("Psikolog", 3, NOTHING, ()), ("Şoför", 2, NOTHING, ())])
+    kik = detailed(
+        KIK,
+        "b",
+        [("Psikolog", 3, PositionDetails(age_max=35), ()), ("Şoför", 2, NOTHING, ())],
+    )
+    save(store, kik, kk)
+    found = find_position(store, "kamu_ik:b#1")
+    assert found is not None
+    assert (found[1].id, found[1].structured.age_max) == ("kariyer_kapisi:a#1", 35)
+
+
+def test_an_official_announcement_without_a_count_does_not_block_the_parts() -> None:
+    kk = job(KK, "a", UNI, "SÖZLEŞMELİ PERSONEL ALIM İLANI", count=5)
+    bare = job(SBB, "d", UNI, "SÖZLEŞMELİ (4/B) PERSONEL ALIMI")
+    merged = merge_jobs([kk, bare, part("b", "Psikolog", 3), part("c", "Şoför", 2)])
+    assert groups(merged) == [{"kamu_ik:b", "kamu_ik:c", kk.id}, {bare.id}]
+
+
+def test_identical_official_titles_settle_a_tie() -> None:
+    name = "MİLLİ SAVUNMA BAKANLIĞI"
+    first = "KARA KUVVETLERİ KOMUTANLIĞI 2026/3 DÖNEM SÖZLEŞMELİ ER TEMİNİ"
+    second = "KARA KUVVETLERİ KOMUTANLIĞI 2026/5 DÖNEM UZMAN ERBAŞ TEMİNİ"
+    jobs = [
+        job(KK, "a", name, f"{name} - {first}"),
+        job(KK, "b", name, f"{name} - {second}"),
+        job(SBB, "c", name, first),
+        job(SBB, "d", name, second),
+    ]
+    assert groups(merge_jobs(jobs)) == [
+        {"kariyer_kapisi:a", "sbb:c"},
+        {"kariyer_kapisi:b", "sbb:d"},
+    ]
+
+
+def test_a_ministry_unit_record_joins_the_whole_official_pair() -> None:
+    name = "SAĞLIK BAKANLIĞI"
+    kk = job(KK, "a", name, "SÖZLEŞMELİ BİLİŞİM PERSONELİ", positions=["Yazılım Uzmanı"], count=9)
+    sbb = job(SBB, "b", name, "9 SÖZLEŞMELİ BİLİŞİM PERSONELİ ALACAK")
+    kik = job(
+        KIK, "c", f"{name} Sağlık Bilgi Sistemleri", "9 alım", positions=["Yazılım Uzmanı"], count=9
+    )
+    assert together(kk, sbb, kik)
