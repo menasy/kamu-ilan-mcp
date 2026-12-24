@@ -617,4 +617,5 @@ class SearchResult(BaseModel):
     missing_profile_fields: list[str] = Field(default_factory=list)
     # Profile field -> undecided jobs of this section that ask for it.
     missing_profile_counts: dict[str, int] = Field(default_factory=dict)
+    unreadable_count: int = 0  # announcements skipped because reading them failed
     warnings: list[str] = Field(default_factory=list)  # Turkish, user-visible

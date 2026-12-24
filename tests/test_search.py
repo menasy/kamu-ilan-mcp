@@ -2,6 +2,7 @@ from datetime import date, datetime, time, timedelta
 
 import pytest
 
+from kamu_ilan_mcp import search as search_module
 from kamu_ilan_mcp.eligibility import save_review, text_version_of
 from kamu_ilan_mcp.models import (
     ISTANBUL,
@@ -410,10 +411,6 @@ def test_a_tracked_job_that_left_its_source_keeps_its_last_state(store):
     assert tracked_changes(store, NOW) == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="merge_stored leaves out missing jobs, so the notice cannot join the tracked one",
-)
 def test_a_tracked_job_replaced_by_its_cancellation_is_reported_once(store):
     job = make("a", institution="Ankara Belediyesi", title="Temizlik görevlisi alımı")
     save(store, job)
@@ -424,3 +421,54 @@ def test_a_tracked_job_replaced_by_its_cancellation_is_reported_once(store):
     _leaves_the_source(store, notice)
     assert [c.kind for c in tracked_changes(store, NOW)] == ["cancelled"]
     assert tracked_changes(store, NOW) == []
+
+
+def test_one_broken_position_is_counted_and_does_not_stop_the_search(store, monkeypatch, caplog):
+    save(store, make("a"), make("bozuk"))
+    store.save_profile(Profile(educations=[Education(level=EducationLevel.lise)]))
+    real = search_module.extract
+
+    def broken(job, position):
+        if job.source_key == "bozuk":
+            raise RuntimeError("gizli ayrıntı")
+        return real(job, position)
+
+    monkeypatch.setattr(search_module, "extract", broken)
+    result = search(store, [ALL], NOW)
+    assert keys(result) == ["a"]
+    assert result.unreadable_count == 1
+    assert "1 ilan okunamadı." in render_search(search_output(result, NOW))
+    assert "RuntimeError" in caplog.text
+    assert "gizli" not in caplog.text
+
+
+def test_a_partial_cancellation_is_told_on_the_job(store):
+    save(
+        store,
+        make("is", institution="Ankara Belediyesi", title="Temizlik görevlisi alımı"),
+        make(
+            "kismi",
+            institution="Ankara Belediyesi",
+            title="Temizlik görevlisi alımı kısmi iptal ilanı",
+        ),
+    )
+    items = search(store, [ALL], NOW).groups[0].items
+    notes = [note for item in items for note in item.notes]
+    assert any("Kısmi iptal veya düzeltme duyurusu var" in note for note in notes) or any(
+        "ilgili olabilecek bir duyuru var" in note for note in notes
+    )
+
+
+def test_a_position_the_filters_raise_on_is_dropped_too(store, monkeypatch):
+    save(store, make("a"), make("bozuk"))
+    real = search_module.apply_filters
+
+    def broken(goal, candidates):
+        if any(c.job.source_key == "bozuk" for c in candidates):
+            raise RuntimeError("x")
+        return real(goal, candidates)
+
+    monkeypatch.setattr(search_module, "apply_filters", broken)
+    result = search(store, [ALL], NOW)
+    assert keys(result) == ["a"]
+    assert result.unreadable_count == 1

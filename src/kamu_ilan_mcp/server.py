@@ -9,9 +9,10 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 import sys
 from collections.abc import Callable, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -59,7 +60,6 @@ from .render import (
     STATUS_LABELS,
     TRACK_LABELS,
     SearchOut,
-    clean,
     compress_ids,
     day_text,
     deadline_text,
@@ -68,11 +68,11 @@ from .render import (
     describe_profile_value,
     render_search,
     search_output,
-    short,
     source_block,
     value_label,
     without_quote,
 )
+from .sanitize import clean, safe_id, safe_link, short, unmarked
 from .search import (
     EXTENSION_NOTE,
     MAX_LIMIT,
@@ -83,6 +83,7 @@ from .search import (
     evaluate,
     is_expired,
     load_jobs,
+    partial_notes,
     resolved,
     review_state,
     search,
@@ -103,6 +104,18 @@ MAX_PAGE_CLAUSES = 80
 MAX_PAGE_CHARS = 20_000
 _CHUNK_CHARS = 4_000
 _MAX_INPUT = 500
+_MAX_ID = 200
+_MAX_ITEMS = 50  # entries of one profile list
+_MAX_VALUES = 100  # values of one filter; there are 81 provinces
+_MAX_GOALS = 20
+_MAX_FILTERS = 40  # of one goal
+_MAX_ADDED = 30  # filters in one call
+_MAX_TRACKED = 100
+_MAX_ANSWERED = 2_000  # clause ids in one review
+_DELETE_CODE_LIFE = timedelta(minutes=10)
+
+_Id = Annotated[str, Field(max_length=_MAX_ID)]
+_Value = Annotated[str, Field(max_length=_MAX_INPUT)]
 
 INSTRUCTIONS = """\
 Kamu İlan finds open Turkish public-sector job announcements. Answer the user in Turkish.
@@ -174,26 +187,28 @@ class _Input(BaseModel):
 class ProfilePatch(_Input):
     """Only the given fields change; null clears one. Lists are replaced whole."""
 
-    educations: list[Education] | None = None
-    kpss: list[Kpss] | None = None
+    educations: list[Education] | None = Field(None, max_length=_MAX_ITEMS)
+    kpss: list[Kpss] | None = Field(None, max_length=_MAX_ITEMS)
     birth_date: date | None = None
     residence_province: str | None = None
     residence_district: str | None = None
     residence_since: date | None = None
     gender: Gender | None = None
     military_status: MilitaryStatus | None = None
-    driving_licences: list[str] | None = None
-    languages: list[Language] | None = None
-    ales: list[AlesScore] | None = None
-    experience: list[Experience] | None = None
-    certificates: list[str] | None = None
+    driving_licences: list[str] | None = Field(None, max_length=_MAX_ITEMS)
+    languages: list[Language] | None = Field(None, max_length=_MAX_ITEMS)
+    ales: list[AlesScore] | None = Field(None, max_length=_MAX_ITEMS)
+    experience: list[Experience] | None = Field(None, max_length=_MAX_ITEMS)
+    certificates: list[str] | None = Field(None, max_length=_MAX_ITEMS)
     disability: bool | None = None
     former_convict: bool | None = None
     general_conditions_confirmed: bool | None = Field(
         None, description="True only when the user confirmed all general conditions."
     )
     facts: dict[str, str] | None = Field(
-        None, description='Other reusable answers, merged in; "" removes one.'
+        None,
+        max_length=_MAX_ITEMS,
+        description='Other reusable answers, merged in; "" removes one.',
     )
 
     @model_validator(mode="before")
@@ -210,16 +225,16 @@ class ProfilePatch(_Input):
 
 
 class FilterInput(_Input):
-    field: str
-    values: list[str]
+    field: str = Field(max_length=40)
+    values: list[_Value] = Field(max_length=_MAX_VALUES)
     effect: Literal["must", "prefer", "exclude"] = "must"
     op: FilterOp = Field("in", description="gte/lte for count, age, kpss_min and dates.")
     include_unknown: bool = Field(False, description="Keep jobs that do not state it.")
 
 
 class FilterChange(_Input):
-    id: str
-    values: list[str] | None = None
+    id: _Id
+    values: list[_Value] | None = Field(None, max_length=_MAX_VALUES)
     effect: Literal["must", "prefer", "exclude"] | None = None
     op: FilterOp | None = None
     active: bool | None = None
@@ -256,6 +271,7 @@ class DeleteOut(BaseModel):
     deleted: bool
     counts: dict[str, int]
     message: str
+    code: str | None = None  # needed to delete
 
 
 class OptionsOut(BaseModel):
@@ -331,7 +347,9 @@ def _invalid(error: ValidationError) -> str:
     for item in error.errors(include_input=False, include_url=False):
         name = ".".join(str(part) for part in item["loc"]) or "değer"
         kind = item["type"]
-        if kind == "value_error":
+        if kind in ("too_long", "string_too_long"):
+            why = "çok uzun"
+        elif kind == "value_error":
             why = item["msg"].removeprefix("Value error, ")
         elif kind == "missing":
             why = "eksik"
@@ -342,7 +360,7 @@ def _invalid(error: ValidationError) -> str:
         else:
             why = "türü veya biçimi yanlış"
         found.append(f"{name}: {why}")
-    return "Geçersiz giriş. " + "; ".join(dict.fromkeys(found))
+    return "Geçersiz giriş. " + "; ".join(short(x, 120) for x in list(dict.fromkeys(found))[:5])
 
 
 class _Server(MCPServer[Any]):
@@ -458,6 +476,8 @@ def _apply_patch(profile: Profile, patch: ProfilePatch, today: date) -> Profile:
         elif name == "facts" and value is not None:
             merged = dict(data["facts"]) | value
             data["facts"] = {k: v for k, v in merged.items() if v != ""}
+            if len(data["facts"]) > _MAX_ITEMS:
+                raise ToolError(f"En çok {_MAX_ITEMS} ek bilgi saklanır; önce eskileri silin.")
         elif value is None:
             data[name] = empty[name]
         else:
@@ -521,7 +541,7 @@ def _details(position: Position) -> str | None:
 
 
 def _chunks(text: str) -> list[str]:
-    text = clean(text)
+    text = unmarked(text)
     return [text[i : i + _CHUNK_CHARS] for i in range(0, len(text), _CHUNK_CHARS)] or [""]
 
 
@@ -552,8 +572,9 @@ def _job_notes(job: OpenJob, row_from_elsewhere: bool, now: datetime) -> list[st
         notes.append(f"Bu kopya {_age(shown.fetched_at, now)} alındı; yenilenemedi.")
     if row_from_elsewhere:
         notes.append("Kadro bilgisi Kamu İK'dan geliyor (resmî metin değil).")
-    if merged.possible_duplicates:
-        notes.append(f"Aynı ilan olabilir: {', '.join(merged.possible_duplicates[:3])}")
+    if duplicates := [i for i in merged.possible_duplicates if safe_id(i)][:3]:
+        notes.append(f"Aynı ilan olabilir: {', '.join(duplicates)}")
+    notes += partial_notes(merged)
     return notes
 
 
@@ -641,7 +662,8 @@ def create_server(
         loop = asyncio.get_running_loop()
         end = loop.time() + first_wait
         while loop.time() < end:
-            statuses = [s for s in sync.status(clock()) if s.enabled]
+            current = await asyncio.to_thread(sync.status, clock())
+            statuses = [s for s in current if s.enabled]
             if not any(
                 s.last_attempt is None or (s.refreshing and s.last_success is None)
                 for s in statuses
@@ -657,7 +679,7 @@ def create_server(
 
     def get_profile() -> CallToolResult:
         profile = store.get_profile()
-        goals = [describe_goal(g) for g in store.list_goals()]
+        goals = [describe_goal(g, budget=900) for g in store.list_goals()[:_MAX_GOALS]]
         empty = profile == Profile()
         out = ProfileOut(
             empty=empty,
@@ -703,8 +725,8 @@ def create_server(
             raise ToolError(_invalid(error)) from None
         before, after = old.model_dump(mode="json"), new.model_dump(mode="json")
         lines = [
-            f"{PROFILE_LABELS[name]}: {describe_profile_value(name, before[name])} → "
-            f"{describe_profile_value(name, after[name])}"
+            f"{PROFILE_LABELS[name]}: {short(describe_profile_value(name, before[name]), 300)} → "
+            f"{short(describe_profile_value(name, after[name]), 300)}"
             for name in after
             if before[name] != after[name]
         ]
@@ -742,12 +764,15 @@ def create_server(
                 raise ToolError("Hedefe bir ad verin.")
         if active is not None:
             options["active"] = active
+        if goal_id is None and len(store.list_goals()) >= _MAX_GOALS:
+            raise ToolError(f"En çok {_MAX_GOALS} iş hedefi kaydedilir; önce birini silin.")
 
         def change(goal: Goal) -> Goal:
             known = {f.id for f in goal.filters}
             if unknown := [i for i in [*remove, *(u.id for u in update)] if i not in known]:
                 raise ToolError(
-                    f"Bu hedefte şu filtre yok: {', '.join(unknown)}. kamu_get_profile'a bakın."
+                    f"Bu hedefte şu filtre yok: {short(', '.join(unknown), 100)}. "
+                    "kamu_get_profile'a bakın."
                 )
             changes = {u.id: u for u in update}
             filters = []
@@ -763,6 +788,8 @@ def create_server(
                     state = f.active if found.active is None else found.active
                     f = checked.model_copy(update={"id": f.id, "active": state})
                 filters.append(f)
+            if len(filters) + len(added) > _MAX_FILTERS:
+                raise ToolError(f"Bir hedefte en çok {_MAX_FILTERS} filtre olur.")
             return goal.model_copy(update={**options, "filters": filters + added})
 
         if goal_id is None:
@@ -797,17 +824,18 @@ def create_server(
         **_hints("İş hedefini kaydet", read=False, destructive=True, idempotent=False),
     )
     async def kamu_save_goal(
-        goal_id: str | None = None,
-        name: str | None = None,
+        goal_id: _Id | None = None,
+        name: Annotated[str | None, Field(max_length=80)] = None,
         active: bool | None = None,
-        add_filters: list[FilterInput] | None = None,
-        update_filters: list[FilterChange] | None = None,
-        remove_filter_ids: list[str] | None = None,
+        add_filters: Annotated[list[FilterInput] | None, Field(max_length=_MAX_ADDED)] = None,
+        update_filters: Annotated[list[FilterChange] | None, Field(max_length=_MAX_FILTERS)] = None,
+        remove_filter_ids: Annotated[list[_Id] | None, Field(max_length=_MAX_FILTERS)] = None,
         sort: SortOrder | None = None,
         limit: Annotated[int | None, Field(ge=1, le=MAX_LIMIT)] = None,
         show_not_eligible: bool | None = None,
         education_indexes: Annotated[
-            list[int] | None, Field(description="Which profile diplomas this goal is about.")
+            list[int] | None,
+            Field(max_length=_MAX_ITEMS, description="Which profile diplomas this goal is about."),
         ] = None,
     ) -> Annotated[CallToolResult, GoalOut]:
         options = {
@@ -839,10 +867,20 @@ def create_server(
         description="Delete one job goal. To only pause it use kamu_save_goal active=false.",
         **_hints("İş hedefini sil", read=False, destructive=True, idempotent=False),
     )
-    async def kamu_delete_goal(goal_id: str) -> Annotated[CallToolResult, GoalOut]:
+    async def kamu_delete_goal(goal_id: _Id) -> Annotated[CallToolResult, GoalOut]:
         return await asyncio.to_thread(delete_goal, goal_id)
 
-    def delete_my_data(confirm: bool) -> CallToolResult:
+    delete_codes: dict[str, datetime] = {}  # one-time code -> expiry, this process only
+
+    def delete_my_data(confirm: bool, code: str) -> CallToolResult:
+        now = clock()
+        if confirm:
+            expires = delete_codes.pop(code, None)
+            if expires is None or now > expires:
+                raise ToolError(
+                    "Silmek için geçerli bir onay kodu gerekiyor. Önce confirm olmadan çağırın, "
+                    "kullanıcıya sorun, sonra dönen kodu verin. Hiçbir şey silinmedi."
+                )
         counts = store.delete_user_data() if confirm else store.user_data_counts()
         labels = {
             "profile": "profil",
@@ -851,25 +889,33 @@ def create_server(
             "seen": "görüldü işareti",
             "reviews": "değerlendirme",
         }
-        listed = ", ".join(f"{n} {labels[k]}" for k, n in counts.items())
+        listed = ", ".join(f"{n} {labels.get(k, k)}" for k, n in counts.items())
+        issued = None
         if confirm:
             message = f"Silindi: {listed}. Herkese açık ilanlar duruyor."
         else:
+            issued = secrets.token_hex(3)
+            delete_codes.clear()
+            delete_codes[issued] = now + _DELETE_CODE_LIFE
             message = (
-                f"Silinecekler: {listed}. Henüz hiçbir şey silinmedi; kullanıcı onaylarsa "
-                "confirm=true ile tekrar çağırın."
+                f"Silinecekler: {listed}. Henüz hiçbir şey silinmedi. Kullanıcıya sorun; "
+                f"onaylarsa confirm=true ve code={issued} ile tekrar çağırın (10 dakika geçerli)."
             )
-        return _result(message, DeleteOut(deleted=confirm, counts=counts, message=message))
+        out = DeleteOut(deleted=confirm, counts=counts, message=message, code=issued)
+        return _result(message, out)
 
     @server.tool(
         name="kamu_delete_my_data",
-        description="Delete everything saved about the user. Without confirm=true it only counts.",
-        **_hints("Verilerimi sil", read=False, destructive=True),
+        description="Delete everything saved about the user, in two steps. Call without "
+        "arguments first: it only counts and returns a one-time code. Then ask the user, and only "
+        "after their yes call again with confirm=true and that code.",
+        **_hints("Verilerimi sil", read=False, destructive=True, idempotent=False),
     )
     async def kamu_delete_my_data(
         confirm: bool = False,
+        code: Annotated[str, Field(max_length=20)] = "",
     ) -> Annotated[CallToolResult, DeleteOut]:
-        return await asyncio.to_thread(delete_my_data, confirm)
+        return await asyncio.to_thread(delete_my_data, confirm, code)
 
     # --- searching -----------------------------------------------------------
 
@@ -881,7 +927,7 @@ def create_server(
         options = []
         for option in found[:limit]:
             label = value_label(option.value)
-            code = f" ({option.value})" if label != option.value else ""
+            code = f" ({short(option.value, 80)})" if label != option.value else ""
             options.append(f"{short(label, 80)}{code}: {option.count}")
         message = None
         if not options:
@@ -906,8 +952,8 @@ def create_server(
         **_hints("Filtre seçenekleri", read=True),
     )
     async def kamu_list_filter_options(
-        field: str,
-        query: str | None = None,
+        field: Annotated[str, Field(max_length=40)],
+        query: Annotated[str | None, Field(max_length=200)] = None,
         limit: Annotated[int, Field(ge=1, le=100)] = 20,
     ) -> Annotated[CallToolResult, OptionsOut]:
         return await asyncio.to_thread(list_options, field, query, limit)
@@ -930,7 +976,8 @@ def create_server(
                 raise ToolError(f"Hedef bulunamadı: {short(', '.join(sorted(unknown)), 60)}")
             # Naming a paused goal searches it this once.
             goals = [g.model_copy(update={"active": True}) for g in saved if g.id in goal_ids]
-        exclude = disabled()
+        statuses = sync.status(now)
+        exclude = {s.name for s in statuses if not s.enabled}
         result = search(
             store,
             goals,
@@ -941,7 +988,7 @@ def create_server(
             limit=limit,
             section=section,
             exclude=exclude,
-            sources=sync.status(now),
+            sources=statuses,
         )
         out = SearchReply.model_validate(search_output(result, now).model_dump())
         profile = store.get_profile()
@@ -973,8 +1020,8 @@ def create_server(
     )
     async def kamu_search_jobs(
         ctx: Context,
-        filters: list[FilterInput] | None = None,
-        goal_ids: list[str] | None = None,
+        filters: Annotated[list[FilterInput] | None, Field(max_length=_MAX_ADDED)] = None,
+        goal_ids: Annotated[list[_Id] | None, Field(max_length=_MAX_GOALS)] = None,
         ignore_saved_goals: bool = False,
         only_new: Annotated[bool, Field(description="Only jobs not marked seen.")] = False,
         offset: Annotated[int, Field(ge=0)] = 0,
@@ -1000,7 +1047,7 @@ def create_server(
         found = []
         for ident in position_ids:
             match = find_position(store, ident, exclude=exclude)
-            if match is None:
+            if match is None or not safe_id(match[1].id):
                 raise ToolError(
                     f"İlan bulunamadı: {short(ident, 80)}. kamu_search_jobs ile güncel kadro "
                     "kimliğini alın."
@@ -1052,7 +1099,7 @@ def create_server(
                         reasons.append(short(without_quote(reason), 200) + where)
                 places = sorted(position.places.provinces)
                 facts = [
-                    ", ".join(places[:5]) or None,
+                    ", ".join(short(x, 30) for x in places[:5]) or None,
                     f"{position.count} kişi" if position.count else None,
                 ]
                 positions.append(
@@ -1068,7 +1115,7 @@ def create_server(
                     )
                 )
             header = f"## {short(job.institution, 80)} — {short(job.title, 120)}"
-            link = job.official_url
+            link = safe_link(job.official_url)
             if job.source == SourceName.sbb:
                 link += f" (sitede aratın: {short(job.official_search_title or job.title, 120)})"
             header += f"\nKaynak: {SOURCE_LABELS[job.source]} {link}\n{deadline_text(job, now)}"
@@ -1129,7 +1176,7 @@ def create_server(
         **_hints("İlanı getir", read=True, open_world=True),
     )
     async def kamu_get_job(
-        position_ids: Annotated[list[str], Field(min_length=1, max_length=5)],
+        position_ids: Annotated[list[_Id], Field(min_length=1, max_length=5)],
         offset: Annotated[int, Field(ge=0)] = 0,
         include_all_text: bool = False,
     ) -> Annotated[CallToolResult, JobsOut]:
@@ -1147,6 +1194,8 @@ def create_server(
         profile = store.get_profile()
         if profile == Profile():
             raise ToolError("Önce kamu_update_profile ile profili kaydedin.")
+        if sum(len(g.clause_ids) for g in groups) > _MAX_ANSWERED:
+            raise ToolError("Tek çağrıda çok fazla cümle verildi; aralık (c3-c17) kullanın.")
         ((_, job, position, _),) = locate([position_id])
         index = {ident: j for j in load_jobs(store, now, disabled()) for ident in j.ids}
         owner = index.get(job.id)
@@ -1188,7 +1237,9 @@ def create_server(
         **_hints("Değerlendirmeyi kaydet", read=False),
     )
     async def kamu_save_review(
-        position_id: str, text_version: str, answers: list[ReviewGroup]
+        position_id: _Id,
+        text_version: Annotated[str, Field(max_length=64)],
+        answers: Annotated[list[ReviewGroup], Field(max_length=200)],
     ) -> Annotated[CallToolResult, ReviewOut]:
         return await asyncio.to_thread(save_review_answers, position_id, text_version, answers)
 
@@ -1198,7 +1249,7 @@ def create_server(
         candidates = [ident, ident.rpartition("#")[0]]
         for candidate in candidates:
             for known in resolved(store, [candidate]) if candidate else []:
-                if known in index:
+                if known in index and safe_id(index[known].merged.id):
                     return index[known]
         return None
 
@@ -1214,6 +1265,8 @@ def create_server(
         old = next(
             (t for t in store.list_tracking() if resolved(store, [t.job_id]) & job.ids), None
         )
+        if not old and len(store.list_tracking()) >= _MAX_TRACKED:
+            raise ToolError(f"En çok {_MAX_TRACKED} ilan takip edilir; önce eskileri çıkarın.")
         key = old.job_id if old else job.merged.id
         try:
             store.set_tracking(key, state, clean(note), now)
@@ -1234,7 +1287,7 @@ def create_server(
         **_hints("İlanı takip et", read=False, destructive=True),
     )
     async def kamu_track_job(
-        job_id: str, state: TrackState, note: str = ""
+        job_id: _Id, state: TrackState, note: _Value = ""
     ) -> Annotated[CallToolResult, TrackOut]:
         return await asyncio.to_thread(track_job, job_id, state, note)
 
@@ -1266,7 +1319,7 @@ def create_server(
                 parts.append(f"not: {short(tracked.note, 100)}")
             line = (
                 f"{short(job.institution, 70)} — {short(job.title, 80)}\n  {' · '.join(parts)}\n"
-                f"  {job.official_url} · id: {tracked.job_id}"
+                f"  {safe_link(job.official_url)} · id: {tracked.job_id}"
             )
             closes = closing_moment(job)
             entries.append(((closes is None or closes < now, closes or now), line))
@@ -1307,7 +1360,7 @@ def create_server(
         **_hints("Görüldü say", read=False),
     )
     async def kamu_mark_seen(
-        ids: Annotated[list[str], Field(min_length=1, max_length=100)],
+        ids: Annotated[list[_Id], Field(min_length=1, max_length=100)],
     ) -> Annotated[CallToolResult, SeenOut]:
         return await asyncio.to_thread(mark_seen, ids)
 
@@ -1327,7 +1380,7 @@ def create_server(
             if status.refreshing:
                 parts.append("şu an güncelleniyor")
             if status.error:
-                parts.append(status.error)
+                parts.append(short(status.error, 200))
             lines.append(f"{SOURCE_LABELS[status.name]}: {', '.join(parts)}")
         return _result("\n".join(lines), SourcesOut(sources=lines))
 

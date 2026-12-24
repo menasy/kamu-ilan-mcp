@@ -5,6 +5,7 @@ cancelled and ignored jobs never appear, and whatever a filter cannot decide is
 counted or listed in its own section instead of being dropped silently.
 """
 
+import logging
 import re
 from collections import Counter
 from collections.abc import Collection, Iterable, Sequence
@@ -25,6 +26,7 @@ from .models import (
     EducationLevel,
     Eligibility,
     Filter,
+    FilterResult,
     Goal,
     Job,
     MergedJob,
@@ -43,10 +45,14 @@ from .models import (
     TrackState,
     Verdict,
 )
+from .notices import notice_kind
+from .sanitize import safe_id, safe_link, short
 from .store import Store
 from .text import fold
 
 Section = Literal["main", "nationwide", "unknown_place", "open_to_all", "unknown_deadline"]
+
+log = logging.getLogger(__name__)
 
 MAX_LIMIT = 30
 AD_HOC_NAME = "Bu arama"
@@ -76,8 +82,7 @@ class OpenJob:
     @property
     def is_extension(self) -> bool:
         """An extension notice attached to no announcement; its own item while open."""
-        title = fold(self.view.job.title)
-        return self.is_notice and "sure uzat" in title and "iptal" not in title
+        return self.is_notice and notice_kind(self.view.job.title) == "extension"
 
 
 def load_jobs(store: Store, now: datetime, exclude: Collection[SourceName] = ()) -> list[OpenJob]:
@@ -120,6 +125,16 @@ def is_expired(job: Job, now: datetime) -> bool:
 # --- one position ------------------------------------------------------------
 
 EXTENSION_NOTE = "Bu bir süre uzatma duyurusu; şartlar ilk ilanda."
+
+
+def partial_notes(merged: MergedJob) -> list[str]:
+    """Partial cancellations and corrections of a listed job."""
+    return [
+        f"Kısmi iptal veya düzeltme duyurusu var: “{short(n.title, 120)}” "
+        f"{safe_link(n.official_url)}"
+        for n in merged.notices
+        if n.id != merged.primary.id and notice_kind(n.title) == "partial"
+    ][:3]
 
 
 def capped(owner: OpenJob | None, found: Eligibility | None) -> Eligibility | None:
@@ -233,12 +248,24 @@ _Bucket = dict[str, _Entry]
 
 def _judge(
     store: Store, jobs: list[OpenJob], profile: Profile, now: datetime
-) -> dict[str, _Judged]:
+) -> tuple[dict[str, _Judged], set[str]]:
+    """One position that cannot be read is skipped, and its job id returned."""
     found = {}
+    broken = set()
     for job in jobs:
         for position in job.view.positions:
-            eligibility = capped(job, evaluate(store, job.view.job, position, profile, now))
-            missing = _missing(job.view.job, position, profile, now) if eligibility else {}
+            if not safe_id(position.id):
+                log.warning("bir ilan okunamadı (geçersiz kimlik)")
+                broken.add(job.merged.id)
+                continue
+            try:
+                eligibility = capped(job, evaluate(store, job.view.job, position, profile, now))
+                missing = _missing(job.view.job, position, profile, now) if eligibility else {}
+                conditions = extract(job.view.job, position)
+            except Exception as error:  # one bad announcement must not end the search
+                log.warning("bir ilan okunamadı (%s)", type(error).__name__)
+                broken.add(job.merged.id)
+                continue
             found[position.id] = _Judged(
                 candidate=Candidate(
                     job=job.view.job,
@@ -248,10 +275,27 @@ def _judge(
                 ),
                 job=job,
                 eligibility=eligibility,
-                conditions=extract(job.view.job, position),
+                conditions=conditions,
                 missing=missing,
             )
-    return found
+    return found, broken
+
+
+def _filtered(
+    goal: Goal, candidates: list[Candidate], judged: dict[str, _Judged], broken: set[str]
+) -> FilterResult:
+    """``apply_filters``, dropping for good the positions it raises on."""
+    try:
+        return apply_filters(goal, candidates)
+    except Exception:  # find the culprits one by one
+        for candidate in list(candidates):
+            try:
+                apply_filters(goal, [candidate])
+            except Exception as error:
+                log.warning("bir ilan okunamadı (%s)", type(error).__name__)
+                broken.add(judged[candidate.position.id].job.merged.id)
+                candidates.remove(candidate)
+        return apply_filters(goal, candidates)
 
 
 def _missing(job: Job, position: Position, profile: Profile, now: datetime) -> dict[str, str]:
@@ -364,18 +408,20 @@ def _notes(
         notes.append(EXTENSION_NOTE)
     if listed & set(merged.possible_duplicates):
         notes.append("Aynı ilan olabilir")
-    for ident in merged.related_notices:
+    for ident in merged.related_notices[:3]:
         if notice := notices.get(ident):
             notes.append(
-                f"Uyarı: bu ilanla ilgili olabilecek bir duyuru var: “{notice.title[:80]}” "
-                f"{notice.official_url}"
+                f"Uyarı: bu ilanla ilgili olabilecek bir duyuru var: “{short(notice.title, 80)}” "
+                f"{safe_link(notice.official_url)}"
             )
+    notes += partial_notes(merged)
     for position in entry.positions:
         candidate = judged[position].candidate
         for goal in entry.goals:
             for f in goal.filters:
                 if f.active and f.effect != "exclude":
-                    notes += filter_notes(f, candidate.job, candidate.position)
+                    found = filter_notes(f, candidate.job, candidate.position)
+                    notes += [short(note, 300) for note in found]
     return list(dict.fromkeys(notes))
 
 
@@ -394,7 +440,7 @@ def search(
 ) -> SearchResult:
     profile = store.get_profile()
     jobs = load_jobs(store, now, exclude)
-    notices = {j.merged.id: j.view.job for j in jobs if j.is_notice}
+    by_id = {j.merged.id: j.view.job for j in jobs}
     tracking = {t.job_id: t.state for t in store.list_tracking()}
     states = {ident: state for key, state in tracking.items() for ident in resolved(store, [key])}
 
@@ -409,7 +455,7 @@ def search(
         and not is_expired(j.view.job, now)
         and state_of(j) != TrackState.ignored
     ]
-    judged = _judge(store, listable, profile, now)
+    judged, broken = _judge(store, listable, profile, now)
     candidates = [j.candidate for j in judged.values()]
 
     active = [g for g in goals if g.active] or [Goal(id="", name=AD_HOC_NAME)]
@@ -432,7 +478,7 @@ def search(
         buckets[target].setdefault(key, _Entry(item.job)).add(candidate.position.id, hits, goal)
 
     for goal in active:
-        filtered = apply_filters(goal, candidates)
+        filtered = _filtered(goal, candidates, judged, broken)
         for name, found in (
             ("main", filtered.kept),
             ("nationwide", filtered.nationwide),
@@ -511,7 +557,7 @@ def search(
                 goal_names=[g.name for g in entry.goals],
                 is_new=not entry.job.ids & seen,
                 tracking=state_of(entry.job),
-                notes=_notes(entry, judged, listed, notices),
+                notes=_notes(entry, judged, listed, by_id),
                 common_reasons=list(judged[positions[0]].missing),
                 details_from=entry.job.view.details_from,
             )
@@ -562,6 +608,7 @@ def search(
         not_eligible_hidden=len(hidden - set(buckets[section])),
         tracked_change_count=len(tracked_changes(store, now, acknowledge=False, jobs=jobs)),
         missing_profile_fields=sorted(missing),
+        unreadable_count=len(broken),
         missing_profile_counts=dict(sorted(counts.items(), key=lambda x: (-x[1], x[0]))),
         warnings=_filter_warnings(warnings, len(active) > 1),
     )

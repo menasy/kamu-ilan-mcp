@@ -5,7 +5,6 @@ clause text only ever appears inside :func:`source_block`.
 """
 
 import re
-import unicodedata
 from collections import Counter
 from collections.abc import Collection, Iterable, Sequence
 from datetime import datetime, timedelta
@@ -28,6 +27,7 @@ from .models import (
     Status,
     TrackState,
 )
+from .sanitize import safe_link, short, undelimited
 from .text import fold
 
 STATUS_LABELS = {
@@ -193,19 +193,8 @@ SOURCE_END = "İLAN METNİ SONU>>>"
 # --- untrusted text ----------------------------------------------------------
 
 
-def clean(text: str) -> str:
-    """No control or formatting characters; new lines stay."""
-    return "".join(c for c in text if c == "\n" or unicodedata.category(c) not in ("Cc", "Cf"))
-
-
-def short(text: str, limit: int = 100) -> str:
-    """One cleaned line, shortened; for names and titles taken from a source."""
-    line = " ".join(clean(text).split()).replace("<<<", "«").replace(">>>", "»")
-    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
-
-
 def source_block(lines: Iterable[str]) -> str:
-    body = "\n".join(clean(x).replace("<<<", "«").replace(">>>", "»") for x in lines)
+    body = "\n".join(undelimited(x) for x in lines)
     return f"{SOURCE_START}\n{body}\n{SOURCE_END}"
 
 
@@ -262,7 +251,9 @@ def value_label(value: str) -> str:
 
 
 def describe_filter(f: Filter) -> str:
-    values = [value_label(v) for v in f.values]
+    values = [short(value_label(v), 60) for v in f.values[:10]]
+    if len(f.values) > 10:
+        values.append(f"+{len(f.values) - 10} değer")
     if f.op == "gte":
         values = [f"en az {v}" for v in values]
     elif f.op == "lte":
@@ -273,10 +264,18 @@ def describe_filter(f: Filter) -> str:
     return f"{name}: {', '.join(values)} ({EFFECT_LABELS[f.effect]}{extra}){closed}"
 
 
-def describe_goal(goal: Goal) -> str:
+def describe_goal(goal: Goal, budget: int = 4_000) -> str:
+    """Within ``budget`` characters; filters that do not fit are only counted."""
     state = "" if goal.active else " [durduruldu]"
-    lines = [f"{goal.name}{state} (hedef id: {goal.id})"]
-    lines += [f"  - {describe_filter(f)} (filtre id: {f.id})" for f in goal.filters]
+    lines = [f"{short(goal.name, 80)}{state} (hedef id: {goal.id})"]
+    used = 0
+    for number, f in enumerate(goal.filters):
+        line = f"  - {describe_filter(f)} (filtre id: {f.id})"
+        used += len(line)
+        if used > budget:
+            lines.append(f"  - … {len(goal.filters) - number} filtre daha")
+            break
+        lines.append(line)
     if not goal.filters:
         lines.append("  - Filtre yok")
     extra = [f"sıralama: {SORT_LABELS[goal.sort]}", f"ilk cevapta {goal.limit} ilan"]
@@ -293,7 +292,7 @@ def describe_profile_value(name: str, value: object) -> str:
     if isinstance(value, bool):
         return "evet" if value else "hayır"
     if name == "facts" and isinstance(value, dict):
-        return "; ".join(f"{k}: {v}" for k, v in value.items())
+        return "; ".join(f"{short(k, 60)}: {short(v, 200)}" for k, v in value.items())
     if isinstance(value, list):
         return "; ".join(describe_profile_value(name, item) for item in value)
     if isinstance(value, dict):
@@ -302,13 +301,13 @@ def describe_profile_value(name: str, value: object) -> str:
         return f"{value:g}"
     if found := re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)", str(value)):
         return f"{found[3]}.{found[2]}.{found[1]}"
-    return value_label(str(value))
+    return short(value_label(str(value)), 200)
 
 
 def describe_profile(profile: Profile) -> list[str]:
     data = profile.model_dump(mode="json")
     return [
-        f"{PROFILE_LABELS[name]}: {describe_profile_value(name, value)}"
+        short(f"{PROFILE_LABELS[name]}: {describe_profile_value(name, value)}", 600)
         for name, value in data.items()
         if value not in (None, [], {})
     ]
@@ -427,7 +426,7 @@ def _places(item: SearchItem) -> str:
     provinces = sorted({p for r in item.positions for p in r.position.places.provinces})
     if provinces:
         more = f" +{len(provinces) - 3} il" if len(provinces) > 3 else ""
-        return ", ".join(provinces[:3]) + more
+        return ", ".join(short(p, 30) for p in provinces[:3]) + more
     if any(r.position.places.nationwide for r in item.positions):
         return "Türkiye geneli"
     return "İl belirtilmemiş"
@@ -435,10 +434,10 @@ def _places(item: SearchItem) -> str:
 
 def _link(job: Job) -> str:
     if job.source == SourceName.kamu_ik:
-        return f"Kamu İK (resmî kaynak değil): {job.official_url}"
+        return f"Kamu İK (resmî kaynak değil): {safe_link(job.official_url)}"
     if job.source == SourceName.sbb:
-        return f"SBB (sitede ilan başlığını aratın): {job.official_url}"
-    return f"Resmî ilan: {job.official_url}"
+        return f"SBB (sitede ilan başlığını aratın): {safe_link(job.official_url)}"
+    return f"Resmî ilan: {safe_link(job.official_url)}"
 
 
 def _conflict_notes(item: SearchItem, now: datetime) -> list[str]:
@@ -465,7 +464,7 @@ def item_output(item: SearchItem, now: datetime) -> ItemOut:
     job = item.job.primary
     counts = [r.position.count for r in item.positions]
     status = best.eligibility.status if best.eligibility else None
-    notes = list(item.notes) + _conflict_notes(item, now)
+    notes = item.notes[:8] + _conflict_notes(item, now)
     if best.position.id in item.details_from and job.source != SourceName.kamu_ik:
         notes.append("Kadro bilgisi Kamu İK'dan (resmî metin değil)")
     if item.tracking:
@@ -526,7 +525,7 @@ def source_lines(sources: Sequence[SourceStatus], now: datetime) -> list[str]:
         lines.append(f"Kaynaklar {f'{age} önce' if age else 'az önce'} güncellendi.")
     for status in enabled:
         if status.ok is False and status.error:
-            lines.append(f"{SOURCE_LABELS[status.name]} okunamadı: {status.error}")
+            lines.append(f"{SOURCE_LABELS[status.name]} okunamadı: {short(status.error, 200)}")
     if unread := sum(s.unread for s in enabled):
         lines.append(f"{unread} ilan henüz okunmadı.")
     return lines
@@ -573,7 +572,9 @@ def _footer(result: SearchResult, now: datetime) -> list[str]:
             f"Şartlarınıza uymayan {result.not_eligible_hidden} ilan gösterilmedi "
             "(istenirse gösterilir)."
         )
-    lines += result.warnings
+    lines += result.warnings[:10]
+    if result.unreadable_count:
+        lines.append(f"{result.unreadable_count} ilan okunamadı.")
     if found := result.most_restrictive_filter:
         lines.append(
             f"“{found.goal_name}” için “{describe_filter(found.filter)}” filtresini "
@@ -595,7 +596,7 @@ def search_output(result: SearchResult, now: datetime) -> SearchOut:
         items = [item_output(item, now) for item in group.items]
         counts = Counter(i.status for i in items if i.status)
         summary = ", ".join(f"{n} {label.lower()}" for label, n in counts.items())
-        groups.append(GroupOut(goal=group.goal_name, summary=summary, items=items))
+        groups.append(GroupOut(goal=short(group.goal_name, 80), summary=summary, items=items))
     message = result.message
     if not groups and not message:
         message = _unreadable(result.sources, now) or "Bu ölçütlere uyan açık ilan bulunamadı."
