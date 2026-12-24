@@ -1,15 +1,18 @@
 """The only way this server talks to the announcement sites.
 
 Only the listed hosts over HTTPS, one request at a time per host, a pause between
-requests, few retries and none when a site refuses. Answers are asked for
-uncompressed and compressed ones are refused, so a small answer cannot grow huge.
+requests, few retries and none when a site refuses. Answers are asked for with
+gzip to spare the sites, and unpacked in small steps so that a small answer cannot
+grow huge.
 Error messages quote nothing a server sent.
 """
 
 import asyncio
+import io
 import time
+import zlib
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import httpx
 
@@ -28,6 +31,7 @@ TIMEOUT_SECONDS = 25.0
 PAUSE_SECONDS = 1.0
 RETRIES = 2
 MAX_REDIRECTS = 5
+INFLATE_STEP = 64 * 1024  # most unpacked at once
 USER_AGENT = "kamu-ilan-mcp/0.1"
 
 _REJECTED = b"<title>Request Rejected</title>"
@@ -59,7 +63,7 @@ class PoliteClient:
         self._client = httpx.AsyncClient(
             transport=transport,
             timeout=TIMEOUT_SECONDS,
-            headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+            headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"},
             follow_redirects=False,
         )
         self._sleep = sleep
@@ -135,29 +139,60 @@ class PoliteClient:
         return response
 
     async def _read(self, request: httpx.Request) -> httpx.Response:
-        """Read the body while counting decoded bytes, so the cap holds."""
+        """Read the body while counting its bytes, so the cap holds."""
         response = await self._client.send(request, stream=True)
         try:
-            host = request.url.host
-            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
-                if response.status_code in (403, 429):
-                    raise SourceError("blocked", f"{host} isteği reddetti.")
-                raise SourceError("changed", f"{host} istenmediği hâlde sıkıştırılmış yanıt verdi.")
-            body = bytearray()
-            async for chunk in response.aiter_bytes():
-                body += chunk
-                if len(body) > MAX_BYTES:
-                    raise SourceError("too_large", f"{host} yanıtı çok büyük.")
+            body = await self._body(response, request.url.host)
         finally:
             await response.aclose()
         headers = response.headers.copy()
         for name in ("content-encoding", "content-length", "transfer-encoding"):
             headers.pop(name, None)
-        read = httpx.Response(
-            response.status_code, headers=headers, content=bytes(body), request=request
-        )
+        read = httpx.Response(response.status_code, headers=headers, content=body, request=request)
         read.next_request = response.next_request
         return read
+
+    async def _body(self, response: httpx.Response, host: str) -> bytes:
+        status = response.status_code
+        # The status alone decides these: nothing in their bodies is needed.
+        if status in (403, 429) or status >= 500:
+            return b""
+        encoding = response.headers.get("content-encoding", "identity").strip().lower()
+        if encoding not in ("identity", "gzip"):
+            raise SourceError("changed", f"{host} istenmeyen bir sıkıştırma kullandı.")
+        inflater = zlib.decompressobj(wbits=31) if encoding == "gzip" else None
+        too_large = SourceError("too_large", f"{host} yanıtı çok büyük.")
+        broken = SourceError("changed", f"{host} bozuk sıkıştırılmış yanıt verdi.")
+        # ``getvalue`` hands over this buffer itself, so the body is never held twice.
+        body = io.BytesIO()
+        received = 0
+        # The stream gives bytes as sent; httpx's own decoding has no output bound.
+        async for chunk in cast(httpx.AsyncByteStream, response.stream):
+            received += len(chunk)
+            if received > MAX_BYTES:
+                raise too_large
+            if inflater is None:
+                body.write(chunk)
+            else:
+                try:
+                    while True:
+                        piece = inflater.decompress(chunk, INFLATE_STEP)
+                        body.write(piece)
+                        if body.tell() > MAX_BYTES:
+                            raise too_large
+                        if inflater.unused_data:
+                            raise broken
+                        chunk = inflater.unconsumed_tail
+                        if inflater.eof or (not chunk and len(piece) < INFLATE_STEP):
+                            break
+                except zlib.error as error:
+                    raise broken from error
+            if body.tell() > MAX_BYTES:
+                raise too_large
+        # A "304 Not Modified" may name the encoding and send nothing.
+        if inflater is not None and not inflater.eof and not (status == 304 and not received):
+            raise broken
+        return body.getvalue()
 
     def _checked(self, response: httpx.Response, address: str) -> httpx.Response:
         host = response.request.url.host

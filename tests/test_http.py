@@ -1,4 +1,6 @@
 import asyncio
+import gzip
+import tracemalloc
 
 import httpx
 import pytest
@@ -171,45 +173,142 @@ async def test_oversized_body_is_refused():
 
 
 @pytest.mark.anyio
-async def test_uncompressed_answers_are_asked_for():
+async def test_only_gzip_is_asked_for():
     handler, seen = counting(ok())
     async with make(handler) as client:
         await client.request("GET", SBB)
-    assert seen[0].headers["accept-encoding"] == "identity"
+    assert seen[0].headers["accept-encoding"] == "gzip"
 
 
 class Untouchable(httpx.AsyncByteStream):
-    """A body that must never be read; a handler's ``content=`` would be decoded early."""
+    """A body that must never be read."""
 
     async def __aiter__(self):
         raise AssertionError("the body was read")
         yield b""
 
 
-def encoded(status: int, encoding: str):
+class Chunks(httpx.AsyncByteStream):
+    """A body as it arrives from the wire; a handler's ``content=`` is decoded early."""
+
+    def __init__(self, data: bytes, size: int = 1 << 16) -> None:
+        self.data, self.size = data, size
+
+    async def __aiter__(self):
+        for start in range(0, len(self.data), self.size):
+            yield self.data[start : start + self.size]
+
+
+def served(stream: httpx.AsyncByteStream, encoding: str = "gzip", status: int = 200):
     return lambda request: httpx.Response(
-        status, headers={"content-encoding": encoding}, stream=Untouchable()
+        status, headers={"content-encoding": encoding}, stream=stream
     )
 
 
+def bomb(size: int, layers: int = 1) -> bytes:
+    data = bytes(size)
+    for _ in range(layers):
+        data = gzip.compress(data, 9)
+    return data
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("encoding", ["gzip", "br", "deflate", "identity, gzip"])
-async def test_a_compressed_answer_is_refused_without_reading_it(encoding):
-    async with make(encoded(200, encoding)) as client:
+@pytest.mark.parametrize("encoding", ["br", "deflate", "zstd", "gzip, gzip", "gzip, br"])
+async def test_other_and_stacked_encodings_are_refused_unread(encoding):
+    async with make(served(Untouchable(), encoding)) as client:
+        assert (await error_of(client, SBB)).kind == "changed"
+
+
+@pytest.mark.anyio
+async def test_a_tiny_stacked_bomb_is_refused_unread():
+    assert len(bomb(30_000_000, layers=2)) < 400
+    async with make(served(Untouchable(), "gzip, gzip")) as client:
         assert (await error_of(client, SBB)).kind == "changed"
 
 
 @pytest.mark.anyio
 async def test_a_compressed_refusal_is_still_a_block():
-    async with make(encoded(403, "gzip")) as client:
+    async with make(served(Untouchable(), "br", status=403)) as client:
         assert (await error_of(client, SBB)).kind == "blocked"
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("size", [1, 7, 1 << 16])
+async def test_a_gzip_body_is_decoded_however_it_is_cut(size):
+    text = b"merhaba d\xc3\xbcnya " * 20_000 if size > 1 else b"merhaba"
+    async with make(served(Chunks(gzip.compress(text), size))) as client:
+        response = await client.request("GET", SBB)
+    assert response.content == text
+    assert "content-encoding" not in response.headers
+
+
+@pytest.mark.anyio
 async def test_an_identity_encoded_answer_is_read():
-    handler, _ = counting((200, {"content-encoding": "identity"}, b"merhaba"))
-    async with make(handler) as client:
+    async with make(served(Chunks(b"merhaba"), "identity")) as client:
         assert (await client.request("GET", SBB)).content == b"merhaba"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "body",
+    [
+        gzip.compress(b"merhaba")[:-4],
+        gzip.compress(b"merhaba" * 1000)[:20],
+        gzip.compress(b"merhaba") + b"artik",
+        gzip.compress(b"bir") + gzip.compress(b"iki"),
+        b"gzip degil",
+        b"",
+    ],
+    ids=["no-end", "cut", "trailing", "second-member", "not-gzip", "empty"],
+)
+async def test_a_broken_gzip_body_is_refused(body):
+    async with make(served(Chunks(body, 5))) as client:
+        assert (await error_of(client, SBB)).kind == "changed"
+
+
+@pytest.mark.anyio
+async def test_not_modified_may_name_an_encoding_without_a_body():
+    async with make(served(Chunks(b""), status=304)) as client:
+        assert (await client.request("GET", SBB)).status_code == 304
+
+
+async def peak_of(client: PoliteClient) -> tuple[int, object]:
+    tracemalloc.start()
+    try:
+        try:
+            result: object = await client.request("GET", SBB)
+        except SourceError as error:
+            result = error.kind
+        return tracemalloc.get_traced_memory()[1], result
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("size", [MAX_BYTES + 1, 200 * 1024 * 1024])
+async def test_a_bomb_stops_at_the_cap_without_taking_more_memory(size):
+    packed = bomb(size)
+    async with make(served(Chunks(packed, len(packed)))) as client:
+        peak, result = await peak_of(client)
+    assert result == "too_large"
+    assert peak < MAX_BYTES + 4 * 1024 * 1024
+
+
+@pytest.mark.anyio
+async def test_a_large_honest_body_is_not_held_twice():
+    packed = bomb(MAX_BYTES - 1)
+    async with make(served(Chunks(packed))) as client:
+        peak, result = await peak_of(client)
+    assert isinstance(result, httpx.Response) and len(result.content) == MAX_BYTES - 1
+    assert peak < MAX_BYTES + 4 * 1024 * 1024
+
+
+@pytest.mark.anyio
+async def test_endless_compressed_input_that_yields_nothing_is_stopped():
+    empty_blocks = b"\x00\x00\x00\xff\xff" * (MAX_BYTES // 5 + 10)
+    body = gzip.compress(b"")[:10] + empty_blocks
+    async with make(served(Chunks(body))) as client:
+        assert (await error_of(client, SBB)).kind == "too_large"
 
 
 @pytest.mark.anyio
