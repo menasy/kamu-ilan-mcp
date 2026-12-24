@@ -1,18 +1,43 @@
 # Kamu İlan MCP
 
-Başvurusu süren veya henüz başlamamış kamu iş ilanlarını bulur, kayıtlı bilgilerinizle karşılaştırır
-ve sonucun nedenini yazar. ÖSYM merkezî yerleştirme (KPSS tercih) kadrolarını nitelik kodlarıyla
-süzer ve kodların anlamını açıklar. Claude gibi bir yapay zekâ uygulamasına eklenir ve konuşarak kullanılır.
-Program bilgisayarınızda çalışır.
+**Kamu iş ilanlarını yapay zekâ asistanınızla konuşarak arayın.**
 
-Resmî bir hizmet değildir; son söz her zaman resmî ilandadır.
+Öğrenim durumunuzu, KPSS puanınızı ve aradığınız işi bir kez anlatırsınız. Kamu İlan MCP başvurusu
+kapanmamış ilanları tarar, şartları bilgilerinizle karşılaştırır ve size uyanları nedenleriyle gösterir.
 
-## Yapay zekâya kurdurun
+Program kendi bilgisayarınızda çalışır. Üyelik, API anahtarı veya T.C. kimlik numarası istemez.
 
-Aşağıdaki metni kopyalayın ve bilgisayarınızda komut çalıştırabilen bir yapay zekâya (örneğin
-Claude Code) verin.
+> [!IMPORTANT]
+> Bu proje resmî bir kamu hizmeti değildir. Başvurmadan önce ilanın resmî metnini mutlaka okuyun.
 
-Bu dosyayı okuyan yapay zekâ: kullanıcı bu projeyi kurmanı istediyse aşağıdaki metni uygula.
+[Özellikler](#özellikler) · [Kurulum](#kurulum) · [Kullanım](#kullanım) ·
+[Nitelik kodları](#nitelik-kodları) · [Sonuçlar](#sonuçlar-ne-anlama-gelir) ·
+[Kaynaklar](#kaynaklar) · [Gizlilik](#gizlilik) · [Sorun giderme](#sorun-giderme)
+
+## Özellikler
+
+- **Dört kaynak, tek arama:** SBB Kamu İlan, Kariyer Kapısı, ÖSYM ve Kamu İK ilanları birlikte aranır.
+- **Kişisel değerlendirme:** Her ilanın size uyup uymadığı, hangi şart yüzünden uymadığıyla birlikte yazılır.
+- **Birden fazla iş hedefi:** Kendi bölümünüzdeki ilanları ve başka bir mesleği ayrı ayrı izleyebilirsiniz.
+- **Serbest filtreleme:** İl, meslek, bölüm, KPSS, yaş, ehliyet, kurum, son başvuru tarihi ve daha
+  fazlasını dilediğiniz gibi birleştirip kaydedebilirsiniz.
+- **Nitelik kodları:** ÖSYM kodlarının anlamını öğrenebilir, istediğiniz kadar kodla arama yapabilirsiniz.
+- **İlan takibi:** Kaydettiğiniz ilanların uzayan başvuru süresini ve iptalini görürsünüz.
+
+## Kurulum
+
+Kamu İlan MCP, yerel MCP sunucusu çalıştırabilen masaüstü uygulamalarıyla kullanılır. Aşağıda Claude
+Desktop ve Claude Code için kurulum anlatılıyor. Telefon uygulamalarında ve tarayıcıda çalışmaz.
+
+İki yoldan birini seçin:
+
+- [Yapay zekâ ile kurulum](#yapay-zekâ-ile-kurulum): Claude Code gibi komut çalıştırabilen bir asistanınız varsa.
+- [Manuel kurulum](#manuel-kurulum): Adımları kendiniz uygulamak isterseniz.
+
+### Yapay zekâ ile kurulum
+
+Asistanınıza bu sayfanın bağlantısını verip "Bu projeyi kur" yazın veya aşağıdaki metni kopyalayıp
+gönderin. Asistan bu metindeki adımları uygular; program kurmadan ve ayar değiştirmeden önce size sorar.
 
 ```text
 Görevin, "Kamu İlan MCP" sunucusunu bu bilgisayara kurup kullandığım yapay zekâ uygulamasına
@@ -55,148 +80,256 @@ Kurallar:
 - Bitince kısaca yaz: nereye kuruldu, hangi dosya değişti, yedek nerede.
 ```
 
-## Elle kurulum
+### Manuel kurulum
 
-1. [`git`](https://git-scm.com/downloads) ve
-   [`uv`](https://docs.astral.sh/uv/getting-started/installation/) kurun. `uv`, gereken Python
-   sürümünü kendisi indirebilir.
-2. Projeyi indirip hazırlayın:
+#### 1. Gerekli programları kurun
 
-   ```bash
-   git clone https://github.com/menasy/kamu-ilan-mcp.git
-   cd kamu-ilan-mcp
-   uv sync --frozen --no-dev
-   ```
+- [Git](https://git-scm.com/downloads)
+- [uv](https://docs.astral.sh/uv/getting-started/installation/): Python paket yöneticisi. Gereken Python
+  sürümü yoksa onu da indirir.
 
-3. Claude Desktop ayar dosyasına şunu ekleyin. Dosyada başka kayıtlar varsa silmeyin.
+#### 2. Projeyi indirin
 
-   ```json
-   {
-     "mcpServers": {
-       "kamu-ilan": {
-         "command": "/UV/TAM/YOLU/uv",
-         "args": ["--directory", "/PROJE/TAM/YOLU", "run", "--frozen", "--no-dev", "kamu-ilan-mcp"]
-       }
-     }
-   }
-   ```
+```bash
+git clone https://github.com/menasy/kamu-ilan-mcp.git
+cd kamu-ilan-mcp
+uv sync --frozen --no-dev
+```
 
-   `uv` yolunu Linux ve macOS'te `command -v uv`, Windows'ta `where.exe uv` gösterir. Windows'ta
-   yollardaki her `\` işaretini `\\` yazın.
+#### 3. İki tam yolu not edin
 
-4. Claude Desktop'ı tamamen kapatıp açın.
+| | Linux ve macOS | Windows (PowerShell) |
+|---|---|---|
+| `uv` programının yolu | `command -v uv` | `(Get-Command uv).Source` |
+| Proje klasörünün yolu | `pwd` | `(Get-Location).Path` |
 
-<details>
-<summary>Ayar dosyasının yeri</summary>
+#### 4. Uygulamanıza ekleyin
 
-Claude Desktop'ta **Settings → Developer → Edit Config** dosyayı açar.
+**Claude Desktop**
 
-| Sistem | Dosya |
-|---|---|
-| Linux | `~/.config/Claude/claude_desktop_config.json` |
-| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
-| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
+**Settings → Developer → Edit Config** yolunu izleyip `claude_desktop_config.json` dosyasını açın.
+`command` ve `--directory` değerlerine 3. adımdaki yolları yazın:
 
-</details>
+```json
+{
+  "mcpServers": {
+    "kamu-ilan": {
+      "command": "/home/ayse/.local/bin/uv",
+      "args": [
+        "--directory", "/home/ayse/kamu-ilan-mcp",
+        "run", "--frozen", "--no-dev", "kamu-ilan-mcp"
+      ]
+    }
+  }
+}
+```
+
+Dosyada başka ayarlar varsa silmeyin; yalnız `kamu-ilan` kaydını `mcpServers` içine ekleyin. Windows'ta
+yolları çift ters eğik çizgiyle yazın: `C:\\Users\\Ayse\\kamu-ilan-mcp`.
+
+**Claude Code**
+
+```bash
+claude mcp add --scope user kamu-ilan -- /UV/YOLU --directory /PROJE/YOLU run --frozen --no-dev kamu-ilan-mcp
+```
+
+#### 5. Kurulumu kontrol edin
+
+Uygulamayı tamamen kapatıp yeniden açın ve yeni bir sohbete şunu yazın:
+
+> Kamu ilanı kaynaklarının durumunu göster
+
+Kaynakların listesi geliyorsa kurulum tamamdır. İlk açılışta ilanlar indirilir; birkaç dakika sürebilir.
+
+### Güncelleme
+
+Proje klasöründe şu komutları çalıştırın, sonra uygulamayı yeniden başlatın:
+
+```bash
+git pull --ff-only
+uv sync --frozen --no-dev
+```
 
 ## Kullanım
 
-İlk mesajda kendinizi anlatın:
+Özel bir komut öğrenmeniz gerekmez, günlük dille yazmanız yeterlidir. Aşağıdaki örneklerde Ankara'da
+oturan bir muhasebe mezunu iş arıyor.
 
-> Muhasebe ön lisans mezunuyum, KPSS P93 puanım 74. Ankara'da oturuyorum. Ankara ve Konya'da kendi
-> bölümüme, Ankara'da temizlik işlerine bakmak istiyorum.
+### 1. Kendinizi tanıtın
 
-Bilgileriniz onayınızla bir kez kaydedilir, sonraki sohbetlerde yeniden sorulmaz. Kaydettiğiniz her
-aramaya **iş hedefi** denir.
+> Muhasebe ön lisans mezunuyum. KPSS P93 puanım 74, B sınıfı ehliyetim var, Ankara'da oturuyorum.
+> Ankara ve Konya'da kendi bölümüme uygun ilanlara, Ankara'da da KPSS istemeyen temizlik işlerine
+> bakmak istiyorum.
 
-İlk açılışta ilanlar indirilir; bu birkaç dakika sürebilir. O sırada sonuçlar eksik görünebilir.
+Asistan eksik bilgileri sorar, kaydedeceklerini özetler ve onayınızı alır. Bu örnekte iki **iş hedefi**
+oluşur: biri muhasebe, diğeri temizlik. Bilgileriniz sonraki sohbetlerde de geçerlidir.
 
-Sonra şöyle sorabilirsiniz:
+### 2. İlan arayın
 
-- "Bana uygun ne var?"
-- "Yalnız temizlik hedefime bak."
-- "Bu sefer İzmir'e de bak."
-- "Artık Eskişehir'i de temizlik hedefime ekle."
-- "İkinci ilanın şartlarını göster. Uygun muyum, neden?"
-- "Bu ilana başvurdum, takip et."
-- "Takip ettiğim ilanlarda değişiklik var mı?"
-- "Bugün yeni ne var?"
+> Bana uygun hangi ilanlar var?
 
-## Nitelik kodları ve ÖSYM kadroları
+> Yalnız temizlik hedefime bak, son başvurusu en yakın olanları önce göster.
 
-İstediğiniz sayıda nitelik kodunu il, öğrenim, ilan türü gibi diğer koşullarla birlikte
-süzebilirsiniz. Kılavuz sayfasını veya tablosunu PDF olarak ekleyebilirsiniz; dosyayı yapay zekâ
-okur, kodları programa verir.
+### 3. Bir ilanı inceleyin
 
-- "6506 ve 4001 kodlu kadrolardan İzmir'dekileri göster."
-- "Yalnız benim sağladığım kodlarla başvurabileceğim kadrolar hangileri?"
-- "Bu PDF'teki satırlardan hangileri bana uyuyor? Kodların ne demek olduğunu da yaz."
-- "Ehliyetle ilgili nitelik kodları neler?"
+> İkinci ilanın şartlarını tek tek açıkla. Hangilerini sağlıyorum?
 
-Kodların anlamı dönemden döneme değişebilir; her cevap hangi döneme ait olduğunu yazar. Kadrolar
-yalnız tercih dönemi açıkken listelenir, kod açıklaması dönem kapandıktan sonra da çalışır. Tercih
-yapmadan önce ÖSYM kılavuzunu okuyun.
+### 4. Aramayı değiştirin
 
-## Sonuçların anlamı
+| Ne yazarsınız? | Ne olur? |
+|---|---|
+| "Bu sefer Eskişehir'e de bak." | Eskişehir yalnız o aramaya eklenir. |
+| "Bu sefer yalnız Eskişehir'e bak." | O aramada kayıtlı iller yerine Eskişehir kullanılır. |
+| "Artık temizlik hedefimde Eskişehir de olsun." | Hedefiniz kalıcı olarak değişir. |
+| "Muhasebe hedefimi şimdilik durdur." | Hedef silinmez, aramalara katılmaz. |
+
+### 5. Başvurularınızı takip edin
+
+> Bu ilanı kaydet.
+
+> Bu ilana başvurdum, sınav sonucunu bekliyorum.
+
+> Takip ettiğim ilanlarda değişiklik var mı?
+
+> Son baktığımdan beri hangi yeni ilanlar çıktı?
+
+Program kendiliğinden bildirim göndermez; değişiklikleri siz sorduğunuzda gösterir.
+
+## Nitelik kodları
+
+KPSS merkezî yerleştirmelerinde kadroların şartları dört haneli **nitelik kodlarıyla** yazılır. Örneğin
+`3173` muhasebe ön lisans programlarını, `6506` B sınıfı sürücü belgesini gösterir.
+
+### Kodlarla arama
+
+| Ne yazarsınız? | Hangi kadrolar gelir? |
+|---|---|
+| "3173 veya 3001 kodlu kadroları göster." | Bu kodlardan en az biri olanlar |
+| "Hem 3001 hem 6551 isteyenleri göster." | İkisi birden olanlar |
+| "Bende yalnız 3173 ve 6506 var, başka kod istemeyenleri bul." | Başka özel şart aramayanlar |
+| "7300 kodlu olanları çıkar." | Bu kodu taşımayanlar |
+| "3173 kodlu olsun, Ankara veya Konya'da olsun." | İki koşula birden uyanlar |
+
+### Kılavuzdaki kodları sorma
+
+> Ehliyetle ilgili nitelik kodları neler?
+
+> 3173, 6506 ve 7257 ne demek? Hangilerini sağlıyorum?
+
+### PDF'teki kadroları değerlendirme
+
+Kadro tablosunun PDF'ini sohbete ekleyip sorun:
+
+> Bu PDF'teki kadrolardan hangileri bana uyuyor?
+
+PDF'i asistanınız okur, kodları Kamu İlan MCP açıklar ve profilinizle karşılaştırır. Yukarıdaki muhasebe
+mezunu için sonuç şöyle olur:
+
+| Kadro | Kodlar | Değerlendirme |
+|---|---|---|
+| Büro personeli | 3173, 6506 | Bütün kodlar uyuyor |
+| Büro personeli | 3173, 7257 | Belli değil: seyahate veya arazide çalışmaya uygunluk sorulmalı |
+| Şoför | 3001, 6514 | Uygun değil: D sınıfı ehliyet gerekiyor |
+| Memur | 4001 | Uygun değil: lisans mezuniyeti gerekiyor |
+
+Asistanın okuduğu kodları PDF ile karşılaştırın. Kodların anlamı dönemden döneme değişebilir; cevapta
+hangi dönemin listesinin kullanıldığı yazar.
+
+ÖSYM kadroları yalnız tercih dönemi açıkken listelenir. Kodların anlamını dönem kapalıyken de sorabilirsiniz.
+
+## Sonuçlar ne anlama gelir?
 
 | Sonuç | Anlamı |
 |---|---|
-| **Uygun** | Resmî ilan metni okundu ve şartları sağlıyorsunuz. |
-| **Uygun olabilir** | Belli olmayan bir şart, eksik bir bilgi veya tamamlanmamış bir değerlendirme var. |
+| **Uygun** | Resmî ilan metnindeki şartlar değerlendirildi ve hepsini sağlıyorsunuz. |
+| **Uygun olabilir** | Eksik bir bilgi, belirsiz bir şart veya henüz değerlendirilmemiş bir bölüm var. |
 | **Uygun değil** | En az bir şartı sağlamıyorsunuz. |
 
-Açık şartları program, kalan şart cümlelerini bağlı yapay zekâ kontrol eder. İkisi de
-yanılabilir; başvurmadan önce resmî ilanı okuyun.
+Öğrenim düzeyi, yaş ve KPSS gibi açık şartları program karşılaştırır. Yoruma açık cümleleri asistanınız
+değerlendirir. İkisi de yanılabilir; kesin bilgi resmî ilandadır.
 
 ## Kaynaklar
 
-| Kaynak | Resmî mi? |
-|---|---|
-| ÖSYM tercih kılavuzu | Evet |
-| SBB Kamu İlan | Evet |
-| Kariyer Kapısı | Evet |
-| Kamu İK | Hayır |
+| Kaynak | Resmî mi? | İçerik |
+|---|---|---|
+| [SBB Kamu İlan](https://kamuilan.sbb.gov.tr/) | Evet | Kamu kurumlarının personel alım ilanları |
+| [Kariyer Kapısı](https://kariyerkapisi.gov.tr/) | Evet | Kariyer Kapısı'nda yayımlanan ilanlar |
+| [ÖSYM](https://www.osym.gov.tr/) | Evet | KPSS merkezî yerleştirme kadroları ve nitelik kodları |
+| [Kamu İK](https://kamuik.com/) | Hayır | Tamamlayıcı ilan bilgileri ve işçi alımları |
 
-Bazı ilanların metni okunamaz; program bunu söyler. Kamu İK'yı kapatmak için ayar dosyasında
-`kamu-ilan` kaydına `"env": {"KAMU_ILAN_DISABLE_KAMU_IK": "1"}` ekleyin.
+Aynı ilan birden fazla kaynakta varsa tek sonuçta birleştirilir. Metni okunamayan ilanlar ayrıca
+belirtilir. Kaynaklardan biri açılmazsa arama diğerleriyle sürer.
+
+<details>
+<summary>Kamu İK kaynağını kapatma</summary>
+
+Claude Desktop ayar dosyasında `kamu-ilan` kaydına şu satırı ekleyin:
+
+```json
+"env": { "KAMU_ILAN_DISABLE_KAMU_IK": "1" }
+```
+
+</details>
 
 ## Gizlilik
 
-- Profiliniz, hedefleriniz, takip listeniz ve değerlendirmeler bilgisayarınızda, şifrelenmeden
-  saklanır:
-  - Linux: `~/.local/share/kamu-ilan-mcp`
-  - macOS: `~/Library/Application Support/kamu-ilan-mcp`
-  - Windows: `%LOCALAPPDATA%\kamu-ilan-mcp\kamu-ilan-mcp`
-- İlan sitelerine profil bilgisi gönderilmez.
-- Bağladığınız yapay zekâ uygulaması, araçların döndürdüğü bilgileri (profiliniz dâhil) görür.
-- Silmek için "Bilgilerimi sil" deyin veya uygulamayı kapatıp yukarıdaki klasörü silin.
-- T.C. kimlik numaranızı ve şifrelerinizi yazmayın; gerekmez.
+- Profiliniz, iş hedefleriniz, takip listeniz ve değerlendirmeleriniz yalnız bilgisayarınıza kaydedilir.
+  Kayıtlar şifrelenmez.
+- İlan sitelerine profil bilgileriniz gönderilmez.
+- Kullandığınız yapay zekâ uygulaması, sohbette geçen bilgileri ve programın cevaplarını görür. Bu veriler
+  o uygulamanın gizlilik koşullarına tabidir.
+- T.C. kimlik numaranızı veya şifrelerinizi yazmayın; program bunlara ihtiyaç duymaz.
 
-## Araçlar
+Kayıtlarınızı silmek için sohbete "Bilgilerimi sil" yazın. Silmeden önce onayınız istenir.
 
 <details>
-<summary>14 araç</summary>
+<summary>Kayıtların bulunduğu klasör</summary>
+
+| Sistem | Klasör |
+|---|---|
+| Linux | `~/.local/share/kamu-ilan-mcp` |
+| macOS | `~/Library/Application Support/kamu-ilan-mcp` |
+| Windows | `%LOCALAPPDATA%\kamu-ilan-mcp\kamu-ilan-mcp` |
+
+</details>
+
+## Sorun giderme
+
+| Sorun | Çözüm |
+|---|---|
+| Kamu İlan uygulamada görünmüyor | Uygulamayı pencereyi kapatarak değil, tamamen çıkarak yeniden açın. Ayar dosyasındaki yolların tam yol olduğunu kontrol edin. |
+| Ayar dosyası hata veriyor | Virgül, tırnak ve süslü ayraçları kontrol edin. Windows yollarında `\\` kullanın. |
+| Sonuç az veya boş | İlk indirme sürüyor olabilir. "Kamu ilanı kaynaklarının durumunu göster" yazın. |
+| Asistan ilanları internetten arıyor | "Kamu İlan ile ara" yazın. |
+| Bir kaynak güncellenmiyor | Site geçici olarak kapalı olabilir. Program daha sonra yeniden dener. |
+
+## Geliştiriciler için
+
+<details>
+<summary>MCP araçları (14)</summary>
 
 | Araç | Görevi |
 |---|---|
 | `kamu_get_profile` | Profili ve iş hedeflerini gösterir. |
 | `kamu_update_profile` | Profili günceller. |
 | `kamu_save_goal` | İş hedefi ekler, değiştirir veya durdurur. |
-| `kamu_delete_goal` | Bir iş hedefini siler. |
-| `kamu_delete_my_data` | Hakkınızdaki kayıtları onayınızla siler. |
+| `kamu_delete_goal` | İş hedefini siler. |
+| `kamu_delete_my_data` | Kullanıcıya ait kayıtları iki aşamalı onayla siler. |
 | `kamu_search_jobs` | Açık ilanları arar. |
-| `kamu_list_filter_options` | Bir filtrenin alabileceği değerleri listeler. |
+| `kamu_list_filter_options` | Bir filtrede kullanılabilecek değerleri listeler. |
 | `kamu_get_job` | İlanın kadrolarını, şartlarını ve kaynağını getirir. |
 | `kamu_save_review` | Şart değerlendirmesini denetleyip kaydeder. |
 | `kamu_explain_codes` | Nitelik kodlarını açıklar ve profille karşılaştırır. |
 | `kamu_track_job` | İlanı takibe alır veya durumunu değiştirir. |
 | `kamu_list_tracked` | Takip listesini ve değişiklikleri gösterir. |
-| `kamu_mark_seen` | Gösterilen ilanları görüldü sayar. |
+| `kamu_mark_seen` | Gösterilen ilanları görüldü olarak işaretler. |
 | `kamu_source_status` | Kaynakların durumunu gösterir. |
+
+Hazır komutlar: `ilk_kurulum`, `gunluk_ozet`.
 
 </details>
 
-## Geliştirme
+Sunucu Python 3.11 veya üzeriyle ve stdio üzerinden çalışır. Kontroller:
 
 ```bash
 uv sync --frozen
@@ -205,3 +338,5 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
 ```
+
+Hata ve önerileriniz için [GitHub Issues](https://github.com/menasy/kamu-ilan-mcp/issues) sayfasını kullanın.
