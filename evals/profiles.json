@@ -1,0 +1,55 @@
+{
+  "p1": {
+    "profile": {
+      "educations": [{"level": "onlisans", "department": "Muhasebe ve Vergi Uygulamaları", "graduated_on": "2019-06-30"}],
+      "kpss": [{"year": 2026, "type": "P93", "score": 74}],
+      "birth_date": "1998-06-15",
+      "residence_province": "Ankara",
+      "gender": "male",
+      "military_status": "completed",
+      "driving_licences": ["B"],
+      "disability": false,
+      "former_convict": false,
+      "general_conditions_confirmed_on": "2026-12-24",
+      "facts": {"boy_kilo": "178 cm, 75 kg", "ehliyet_tarihi": "2018"}
+    }
+  },
+  "p2": {
+    "profile": {
+      "educations": [{"level": "lisans", "department": "Bilgisayar Mühendisliği", "graduated_on": "2018-06-30"}],
+      "kpss": [{"year": 2026, "type": "P3", "score": 81}],
+      "birth_date": "1995-06-15",
+      "residence_province": "İzmir",
+      "gender": "female",
+      "driving_licences": [],
+      "disability": false,
+      "former_convict": false,
+      "general_conditions_confirmed_on": "2026-12-24",
+      "facts": {"boy_kilo": "165 cm, 58 kg"}
+    }
+  },
+  "p3": {
+    "profile": {
+      "educations": [{"level": "lise", "graduated_on": "2003-06-30"}],
+      "birth_date": "1985-06-15",
+      "residence_province": "Ankara",
+      "gender": "male",
+      "military_status": "completed",
+      "driving_licences": [],
+      "disability": false,
+      "former_convict": false,
+      "general_conditions_confirmed_on": "2026-12-24",
+      "facts": {"boy_kilo": "175 cm, 80 kg"}
+    }
+  },
+  "assumptions_for_all": [
+    "Turkish citizen with full civil rights, no conviction, security investigation passes",
+    "no health problem or disability, can work shifts, outdoors and travel",
+    "not retired, never dismissed by decree (KHK), never a 4/B contract worker, not a public employee, not a current student",
+    "no degree beyond the listed one",
+    "any high school diploma below the listed degree is a general one, with no vocational field",
+    "no certificate or special licence (private security card, clinical psychologist, seafarer documents, STCW, mastership)",
+    "zero work experience",
+    "no ALES, YDS or other foreign-language score, no KPSS score other than the one listed"
+  ]
+}
