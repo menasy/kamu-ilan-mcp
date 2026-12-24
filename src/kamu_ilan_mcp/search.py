@@ -147,6 +147,34 @@ def related_notes(merged: MergedJob, jobs: dict[str, Job]) -> list[str]:
     ]
 
 
+def still_unknown(
+    store: Store,
+    job: Job,
+    position: Position,
+    profile: Profile,
+    now: datetime,
+    education_indexes: list[int] | None = None,
+) -> list[str]:
+    """What stays open besides the conditions that are not met.
+
+    A rejection names only what failed; the same judgement with the failures
+    set aside lists what is still not known.
+    """
+    checks = [
+        c.model_copy(update={"verdict": Verdict.met}) if c.verdict == Verdict.not_met else c
+        for c in check(extract(job, position), profile, now, education_indexes)
+    ]
+    review = load_review(store, job, position, profile, education_indexes)
+    if review:
+        answers = [
+            a.model_copy(update={"verdict": Verdict.met}) if a.verdict == Verdict.not_met else a
+            for a in review.answers
+        ]
+        review = review.model_copy(update={"answers": answers})
+    found = final_status(job, position, profile, checks, review, education_indexes)
+    return found.reasons if found.status == Status.maybe else []
+
+
 def capped(owner: OpenJob | None, found: Eligibility | None) -> Eligibility | None:
     """An extension notice does not carry the conditions, so it is never certain."""
     if owner and owner.is_extension and found and found.status == Status.eligible:

@@ -5,6 +5,7 @@ text must not add lines of its own, load an image, hide characters or pretend to
 end the quoted announcement.
 """
 
+import html
 import re
 import unicodedata
 from urllib.parse import urlsplit
@@ -31,6 +32,8 @@ _HIDDEN = re.compile(
 _OPENING = re.compile(r"(?:[<＜﹤‹〈⟨《«≪]\s*){2,}|⋘")
 _CLOSING = re.compile(r"(?:[>＞﹥›〉⟩》»≫]\s*){2,}|⋙")
 _INVISIBLE = frozenset({"Cc", "Cf", "Co", "Cs", "Cn"})
+# Only entities closed by ";": "&copy=2" in an address is not one.
+_ENTITY = re.compile(r"&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
 _END_WORDS = re.compile(r"([İIiı]LAN)\s+(METN[İIiı])\s+(SONU)", re.IGNORECASE)
 
 
@@ -49,8 +52,11 @@ def undelimited(text: str) -> str:
 
 
 def unmarked(text: str) -> str:
-    """Also unable to become an image, a link or a tag; new lines stay."""
-    text = undelimited(text)
+    """Also unable to become an image, a link or a tag; new lines stay.
+
+    HTML entities are decoded here, once, before anything is made harmless.
+    """
+    text = undelimited(_ENTITY.sub(lambda found: html.unescape(found[0]), text))
     for found, safe in (("[", "("), ("]", ")"), ("<", "‹"), (">", "›"), ("＜", "‹"), ("＞", "›")):
         text = text.replace(found, safe)
     return text.replace("://", ": //").replace("www.", "www .")
@@ -60,7 +66,13 @@ def short(text: str, limit: int = 100) -> str:
     """One safe line, shortened."""
     spaced = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     line = " ".join(unmarked(" ".join(spaced.split())).split())
-    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+    if len(line) <= limit:
+        return line
+    cut = line[: limit - 1]
+    # Do not stop inside a word, unless that would drop half of the line.
+    if line[limit - 1] != " " and (space := cut.rfind(" ")) >= limit // 2:
+        cut = cut[:space]
+    return cut.rstrip() + "…"
 
 
 def safe_link(url: str) -> str:

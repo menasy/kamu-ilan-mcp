@@ -89,6 +89,7 @@ from .search import (
     resolved,
     review_state,
     search,
+    still_unknown,
     tracked_changes,
 )
 from .sources.base import Source
@@ -127,8 +128,8 @@ Workflow:
 conditions once, as one list.
 3. Call kamu_search_jobs. It also works with no profile, using filters only.
 4. Unless the user asks for more, review only the jobs in needs_review (at most 3): \
-kamu_get_job (read every page), then kamu_save_review once per position, also when answer_ids \
-is empty (answers=[]). Where needs_review gives a goal_id, pass it to both.
+kamu_get_job (read every page), then kamu_save_review once per position with a text_version, \
+also when answer_ids is empty (answers=[]). Where needs_review gives a goal_id, pass it to both.
 5. Show results briefly: status, the reason that matters, deadline and official source. \
 Status words are exactly Uygun, Uygun olabilir, Uygun değil; never upgrade one.
 6. Call kamu_mark_seen for the jobs you showed. For further jobs after that, search with \
@@ -289,7 +290,7 @@ class PositionOut(BaseModel):
     position_id: str
     title: str
     facts: str
-    text_version: str
+    text_version: str | None = None  # None: nothing to review
     status: str | None = None
     reasons: list[str] = Field(default_factory=list)
     answer_ids: str = ""
@@ -317,6 +318,7 @@ class ReviewOut(BaseModel):
     status: str
     decided_by: str
     reasons: list[str]
+    unknown: list[str] = Field(default_factory=list)  # beside what is not met
     goal_id: str | None = None
 
 
@@ -647,6 +649,17 @@ def _closed(job: Job, owner: OpenJob | None, now: datetime) -> str | None:
     return None
 
 
+_NO_TEXT = (
+    "Resmî ilan metni okunamadı; bu kadro için değerlendirme yapılamaz. Resmî ilandan kontrol edin."
+)
+
+
+def _listed(reasons: Sequence[str], limit: int) -> list[str]:
+    """The first ``limit`` reasons and how many are left out."""
+    left = len(reasons) - limit
+    return [*reasons[:limit], *([f"… {left} gerekçe daha"] if left > 0 else [])]
+
+
 def _goal_note(goal: Goal) -> str:
     return (
         f"Değerlendirme “{short(goal.name, 80)}” hedefindeki diploma seçimine göre "
@@ -664,7 +677,8 @@ def _render_jobs(out: JobsOut) -> str:
         lines = [job.header, *job.notes]
         for p in job.positions:
             lines.append(f"Kadro {p.position_id} · {p.title} · {p.facts}")
-            lines.append(f"  text_version: {p.text_version}")
+            if p.text_version:
+                lines.append(f"  text_version: {p.text_version}")
             if p.status:
                 lines.append(f"  Durum: {p.status}")
             if p.goal_note:
@@ -1194,7 +1208,8 @@ def create_server(
                     skipped.update(c.id for c in state.clauses.procedural)
                 reasons = []
                 if found:
-                    for reason in list(dict.fromkeys(found.reasons))[:6]:
+                    every = list(dict.fromkeys(found.reasons))
+                    for reason in every[:6]:
                         quoted = next(
                             (
                                 c.id
@@ -1207,6 +1222,12 @@ def create_server(
                             wanted.add(quoted)
                         where = f" (cümle {quoted})" if quoted else ""
                         reasons.append(short(without_quote(reason), 200) + where)
+                    if len(every) > 6:
+                        reasons.append(f"… {len(every) - 6} gerekçe daha")
+                readable = bool(job.clauses or position.clauses)
+                if not readable:
+                    unusable = ("Resmî ilan metni okunamadı", "Şart cümleleri henüz")
+                    reasons = [r for r in reasons if not r.startswith(unusable)] + [_NO_TEXT]
                 places = sorted(position.places.provinces)
                 facts = [
                     ", ".join(short(x, 30) for x in places[:5]) or None,
@@ -1217,7 +1238,7 @@ def create_server(
                         position_id=position.id,
                         title=short(position.title, 90),
                         facts=" · ".join(x for x in facts if x) or "il/sayı belirtilmemiş",
-                        text_version=text_version_of(job, position),
+                        text_version=text_version_of(job, position) if readable else None,
                         status=closed or (STATUS_LABELS[found.status] if found else None),
                         reasons=reasons,
                         answer_ids=compress_ids(needed) if found else "",
@@ -1314,6 +1335,8 @@ def create_server(
         owner = index.get(job.id)
         if closed := _closed(job, owner, now):
             raise ToolError(f"{closed}; bu kayıt için değerlendirme kaydedilmez.")
+        if not (job.clauses or position.clauses):
+            raise ToolError(_NO_TEXT)
         goal = named_goal(goal_id)
         if goal is None and owner:
             goal = goal_for_position(store, owner, job, position, profile, now)
@@ -1344,10 +1367,21 @@ def create_server(
         verdict = saved.eligibility or evaluate(store, job, position, profile, now, indexes)
         found = capped(owner, verdict)
         assert found is not None  # noqa: S101  (the profile is not empty)
-        reasons = list(dict.fromkeys(short(without_quote(r), 200) for r in found.reasons))[:8]
+        every = list(dict.fromkeys(short(without_quote(r), 200) for r in found.reasons))
+        reasons = _listed(every, 8)
+        unknown: list[str] = []
+        if found.status == Status.not_eligible:
+            open_ones = still_unknown(store, job, position, profile, now, indexes)
+            unknown = _listed(
+                list(dict.fromkeys(short(without_quote(r), 200) for r in open_ones)), 8
+            )
         by = "sunucu kontrolü" if found.decided_by == "server" else "yapay zekâ değerlendirmesi"
         status = STATUS_LABELS[found.status]
         lines = [f"Sonuç: {status} ({by})", *[f"- {r}" for r in reasons]]
+        if unknown:
+            lines += ["Ayrıca bilinmeyenler:", *[f"- {r}" for r in unknown]]
+        if missing := found.missing_profile_fields:
+            lines.append(f"Profilde eksik: {', '.join(PROFILE_LABELS.get(m, m) for m in missing)}")
         used = goal if goal and indexes is not None else None
         if used:
             lines.append(_goal_note(used))
@@ -1356,6 +1390,7 @@ def create_server(
             status=status,
             decided_by=by,
             reasons=reasons,
+            unknown=unknown,
             goal_id=used.id if used else None,
         )
         return _result("\n".join(lines), out)

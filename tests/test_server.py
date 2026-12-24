@@ -912,3 +912,70 @@ async def test_a_goal_can_go_back_to_every_diploma(ctx):
             education_indexes=[],
         )
     assert ctx.store.list_goals()[0].education_indexes is None
+
+
+async def _review(client, ident, answers):
+    shown = await call(client, "kamu_get_job", position_ids=[ident])
+    entry = shown.structured_content["jobs"][0]["positions"][0]
+    return await call(
+        client,
+        "kamu_save_review",
+        position_id=ident,
+        text_version=entry["text_version"],
+        answers=answers,
+    )
+
+
+async def test_a_rejection_still_says_what_is_unknown(ctx):
+    job = ctx.add(
+        "a", "1. Lise mezunu olmak.\n2. Takım çalışmasına yatkın olmak.\n3. Boyu uzun olmak."
+    )
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        saved = await _review(
+            client,
+            job.positions[0].id,
+            [
+                {"verdict": "not_met", "reason": "Ekip işine yatkın değil.", "clause_ids": ["c2"]},
+                {"verdict": "unknown", "reason": "Boy bilgisi yok.", "clause_ids": ["c3"]},
+            ],
+        )
+    assert saved.structured_content["status"] == "Uygun değil"
+    assert saved.structured_content["unknown"] == ["Boy bilgisi yok."]
+    assert "Ayrıca bilinmeyenler:\n- Boy bilgisi yok." in text_of(saved)
+
+
+async def test_cut_reason_lists_say_how_many_are_left(ctx):
+    lines = [f"{n}. Görev {n} için uygun olmak." for n in range(1, 13)]
+    job = ctx.add("a", "\n".join(lines))
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        saved = await _review(
+            client,
+            job.positions[0].id,
+            [
+                {"verdict": "unknown", "reason": f"Bilgi {n} yok.", "clause_ids": [f"c{n}"]}
+                for n in range(1, 13)
+            ],
+        )
+        again = await call(client, "kamu_get_job", position_ids=[job.positions[0].id])
+    assert "- … 4 gerekçe daha" in text_of(saved)
+    assert len(saved.structured_content["reasons"]) == 9
+    assert "… 6 gerekçe daha" in text_of(again)
+
+
+async def test_a_job_without_official_text_cannot_be_reviewed(ctx):
+    job = ctx.add("a", "", text_status="unreadable")
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        refused = await error(
+            client, "kamu_save_review", position_id=ident, text_version="e3b0c44298fc", answers=[]
+        )
+    entry = shown.structured_content["jobs"][0]["positions"][0]
+    assert entry["text_version"] is None
+    text = text_of(shown)
+    assert "text_version:" not in text and "henüz değerlendirilmedi" not in text
+    assert "değerlendirme yapılamaz" in text and "resmî ilandan kontrol edin" in text.lower()
+    assert "değerlendirme yapılamaz" in refused

@@ -222,10 +222,7 @@ def deadline_text(job: Job, now: datetime) -> str:
         parts = ["Bugün son gün"]
     else:
         parts = [f"Son gün {day_text(closes, now)} ({days} gün kaldı)"]
-    if days <= 2:
-        parts.append(
-            f"saat {closes:%H:%M}" if job.close_time_known else "Son başvuru saati belirtilmemiş"
-        )
+    parts.append(f"saat {closes:%H:%M}" if job.close_time_known else "saati ilandan kontrol edin")
     if job.opens_at is not None and job.opens_at > now:
         parts.append(f"Başvuru henüz başlamadı (başlangıç: {day_text(job.opens_at, now)})")
     return " · ".join(parts)
