@@ -62,6 +62,7 @@ from .models import (
 )
 from .places import parse_places
 from .render import (
+    DOUBTED,
     FIELD_LABELS,
     PROFILE_LABELS,
     SOURCE_LABELS,
@@ -75,6 +76,7 @@ from .render import (
     describe_goal,
     describe_profile,
     describe_profile_value,
+    one_reason,
     render_search,
     search_output,
     source_block,
@@ -882,8 +884,14 @@ def reason_lines(
     that has any is named.
     """
     found: dict[str, list[str]] = {}
+    unconfirmed = set()
     for reason in reasons:
-        ids = found.setdefault(short(without_quote(reason), 200), [])
+        text, doubted = one_reason(reason)
+        ids = found.setdefault(short(text, 200), [])
+        if doubted:
+            unconfirmed.add(short(text, 200))
+            if doubted not in ids:
+                ids.append(doubted)
         copies = [c.id for c in clauses if f"“{c.text}”" in reason]
         if copies:
             pick = next(
@@ -892,7 +900,9 @@ def reason_lines(
             )
             if pick not in ids:
                 ids.append(pick)
-    return list(found.items())
+    return [
+        (f"{text} {DOUBTED}" if text in unconfirmed else text, ids) for text, ids in found.items()
+    ]
 
 
 _NOT_EVALUATED = "cümleler henüz değerlendirilmedi"
@@ -1414,8 +1424,10 @@ def create_server(
         active = [g for g in goals if g.active]
         out.temporary_filter = temporary_note(active, temporary, add_to_saved)
         profile = store.get_profile()
-        if profile != Profile() and section == "main" and offset == 0:
-            for item in [i for g in result.groups for i in g.items][:3]:
+        if profile != Profile():
+            for item in [i for g in result.groups for i in g.items]:
+                if len(out.needs_review) == 3:
+                    break
                 job = job_view(item.job, exclude=exclude).job
                 position = item.positions[0].position
                 goal_id = item.positions[0].goal_id

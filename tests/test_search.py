@@ -501,7 +501,7 @@ def test_a_position_of_two_goals_shows_the_better_status_and_names_the_goal(stor
     lise = Goal(name="Lise işleri", education_indexes=[0])
     onlisans = Goal(name="Muhasebe işleri", education_indexes=[1])
     result = search(store, [lise, onlisans], NOW)
-    (group,) = result.groups
+    (group,) = [g for g in result.groups if g.items]
     assert group.goal_name == "Muhasebe işleri"
     item = group.items[0]
     assert item.positions[0].eligibility.status == "maybe"

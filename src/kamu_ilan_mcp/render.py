@@ -5,7 +5,6 @@ clause text only ever appears inside :func:`source_block`.
 """
 
 import re
-from collections import Counter
 from collections.abc import Collection, Iterable, Sequence
 from datetime import datetime, timedelta
 
@@ -216,6 +215,20 @@ def without_quote(reason: str) -> str:
     return reason.split(" İlandaki cümle:")[0]
 
 
+_DOUBTED = "değerlendirmede doğrulanmadı; resmî ilandan kontrol edin."
+DOUBTED = f"{_DOUBTED[0].upper()}{_DOUBTED[1:]}"
+_DOUBTED_PREFIX = re.compile(rf"^(\S+) cümlesi \(“.*?”\) {re.escape(_DOUBTED)} ")
+
+
+def one_reason(reason: str) -> tuple[str, str | None]:
+    """A reason without its quote; one said about a single sentence reads like the
+    same one about another, and comes with that sentence's id."""
+    text = without_quote(reason)
+    if found := _DOUBTED_PREFIX.match(text):
+        return text[found.end() :], found[1]
+    return text, None
+
+
 # --- small pieces ------------------------------------------------------------
 
 
@@ -307,14 +320,16 @@ def temporary_note(
     lists or took their place."""
     if not temporary:
         return None
-    pieces = []
-    for f in temporary:
+    pieces: dict[str, list[str]] = {}  # filters of one group are one piece
+    for n, f in enumerate(temporary):
         if not f.values:
-            pieces.append(f"{_field_name(f)} filtresi kaldırıldı")
+            pieces[f"own:{n}"] = [f"{_field_name(f)} filtresi kaldırıldı"]
             continue
         effect = "" if f.effect == "must" else f" ({EFFECT_LABELS[f.effect]})"
-        pieces.append(f"{_field_name(f)} {_values(f)}{effect}")
-    line = f"Geçici filtre (yalnız bu arama): {'; '.join(pieces)}."
+        key = f"group:{f.group}" if f.group else f"own:{n}"
+        pieces.setdefault(key, []).append(f"{_field_name(f)} {_values(f)}{effect}")
+    said = "; ".join(" VEYA ".join(x) for x in pieces.values())
+    line = f"Geçici filtre (yalnız bu arama): {said}."
 
     cleared = {f.field for f in temporary if not f.values}
     given = {(f.field, f.effect): f for f in temporary if f.values}
@@ -355,7 +370,7 @@ def temporary_note(
                         f"{name} hedefinde {_field_name(f)} filtresi yok; zaten hepsi aranıyor."
                     )
     for label, found in (
-        ("Kayıtlı listeye eklendi", added),
+        ("Yalnız bu aramaya eklendi, kayıtlı hedef değişmedi", added),
         ("Yerini aldığı kayıtlı filtre", replaced),
     ):
         if len(found) > 5:
@@ -480,7 +495,7 @@ def main_reasons(
     """The one or two reasons that matter; ``common`` ones are told once for the list."""
     if eligibility is None:
         return [conditions_summary(conditions)]
-    reasons = list(dict.fromkeys(without_quote(r) for r in eligibility.reasons))
+    reasons = list(dict.fromkeys(one_reason(r)[0] for r in eligibility.reasons))
     reasons = [r for r in reasons if r not in common]
     if eligibility.status == Status.maybe:
         source = [r for r in reasons if r.startswith(("Yalnız Kamu İK", "Resmî ilan metni"))]
@@ -610,6 +625,9 @@ def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> Item
             eligibility = eligibility.model_copy(update={"reasons": rest})
     if best.position.osym_code:
         notes.append(f"ÖSYM kodu {best.position.osym_code}")
+    if eligibility and any(n.startswith("Bu kadro için KPSS") for n in item.notes):
+        rest = [r for r in eligibility.reasons if not r.startswith("Bu tabloya KPSS")]
+        eligibility = eligibility.model_copy(update={"reasons": rest})
     notes += list(dict.fromkeys(item.notes))[:8] + conflict_notes(item.job, now)
     if best.position.id in item.details_from and job.source != SourceName.kamu_ik:
         notes.append("Kadro bilgisi Kamu İK'dan (resmî metin değil)")
@@ -773,12 +791,20 @@ def search_output(result: SearchResult, now: datetime, job_rows: bool = False) -
     groups = []
     for group in result.groups:
         items = [item_output(item, now, job_rows) for item in group.items]
-        counts = Counter(i.status for i in items if i.status)
-        summary = ", ".join(f"{n} {lower(label)}" for label, n in counts.items())
+        summary = ", ".join(
+            f"{n} {lower(STATUS_LABELS[status])}" for status, n in group.status_counts.items()
+        )
+        if not group.total:
+            summary = "bu ölçütlere uyan ilan yok"
+        elif len(result.groups) > 1 or group.total > len(items):
+            count = f"{group.total} ilan, gösterilen {group.shown}"
+            if group.shown and not items:
+                count += " (başka başlık altında)"
+            summary = " · ".join(x for x in (count, summary) if x)
         groups.append(GroupOut(goal=short(group.goal_name, 80), summary=summary, items=items))
     message = result.message
     notice = _sections_notice(result)
-    if not groups and not message:
+    if not any(g.items for g in groups) and not message:
         message = _unreadable(result.sources, now) or (
             None if notice else "Bu ölçütlere uyan açık ilan bulunamadı."
         )

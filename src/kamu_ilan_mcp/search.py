@@ -230,7 +230,8 @@ def review_state(
     needed = [c for c in clauses.review if c.id not in answered]
     official = job.source != SourceName.kamu_ik and job.text_status == "ok"
     readable = official and bool(job.clauses or position.clauses)
-    pending = bool(needed) or (review is None and readable)
+    # A placement row has no announcement text beyond the sentences listed here.
+    pending = bool(needed) or (review is None and readable and job.source != SourceName.osym)
     return ReviewState(clauses, needed, eligibility, pending)
 
 
@@ -339,6 +340,8 @@ class _Judged:
     conditions: list[Condition]
     missing: dict[str, str]  # reason -> the empty profile field it is about
     fit: CodeFit | None = None
+    # A table filled with a KPSS score type the person does not have: which one.
+    other_score: str | None = None
 
     @property
     def full(self) -> bool:
@@ -349,11 +352,26 @@ _Bucket = dict[str, _Entry]
 _Choice = tuple[int, ...] | None
 
 
-def _preference(judged: _Judged, goal: Goal) -> tuple[int, bool, bool]:
-    """Better status first; at the same status full codes, then a goal without a
-    diploma limit."""
+def _preference(judged: _Judged, goal: Goal) -> tuple[int, bool, bool, bool]:
+    """Better status first; at the same status a score the person has, full codes,
+    then a goal without a diploma limit."""
     status = _STATUS_RANK[judged.candidate.status]
-    return (status, not judged.full, goal.education_indexes is not None)
+    other = judged.other_score is not None
+    return (status, other, not judged.full, goal.education_indexes is not None)
+
+
+def _other_score(job: Job, conditions: list[Condition], profile: Profile) -> str | None:
+    """The score type a placement row needs when the person has other ones only."""
+    have = {k.type for k in profile.kpss}
+    if job.source != SourceName.osym or not have:
+        return None
+    needed = [  # a placement row carries it as ("kpss", "P94")
+        x
+        for c in conditions
+        if c.kind == ConditionKind.qualification and c.value.options[:1] == ["kpss"]
+        for x in c.value.options[1:]
+    ]
+    return None if not needed or have & set(needed) else "/".join(needed)
 
 
 def _choice(goal: Goal, profile: Profile) -> _Choice:
@@ -398,6 +416,7 @@ def _judge(
                 conditions=conditions,
                 missing=missing,
                 fit=fit,
+                other_score=_other_score(job.view.job, conditions, profile),
             )
     return found, broken
 
@@ -557,7 +576,8 @@ def _sort_key(entry: _Entry, order: str) -> tuple[Any, ...]:
         return (closes, entry.job.merged.id)
     rank = min(entry.rank(p) for p in entry.positions)
     partial = not any(entry.best[p][0].full for p in entry.positions)
-    return (rank, partial, -max(entry.positions.values()), closes, entry.job.merged.id)
+    other = all(entry.best[p][0].other_score for p in entry.positions)
+    return (rank, other, partial, -max(entry.positions.values()), closes, entry.job.merged.id)
 
 
 def _cluster(entries: list[_Entry]) -> list[tuple[_Entry, str | None]]:
@@ -582,8 +602,27 @@ def _cluster(entries: list[_Entry]) -> list[tuple[_Entry, str | None]]:
     return ordered
 
 
+def _take_turns(
+    ordered: list[tuple[_Entry, str | None]], goals: Sequence[Goal]
+) -> list[tuple[_Entry, str | None]]:
+    """Each goal's next best job in turn, so that no goal is pushed off the first page."""
+    queues = [iter([x for x in ordered if goal in x[0].goals]) for goal in goals]
+    taken: dict[str, tuple[_Entry, str | None]] = {}
+    while len(taken) < len(ordered):
+        for queue in queues:
+            if found := next((x for x in queue if x[0].job.merged.id not in taken), None):
+                taken[found[0].job.merged.id] = found
+    return list(taken.values())
+
+
+# A note that speaks of one row must not appear beside another row's title.
+_ONE_ROW = "Bu kadro "
+
+
 def _notes(
     entry: _Entry,
+    lead: str,
+    profile: Profile,
     verdicts: dict[str, set[Status | None]],
     listed: set[str],
     notices: dict[str, Job],
@@ -597,6 +636,11 @@ def _notes(
         notes.append("Aynı ilan olabilir")
     notes += related_notes(merged, notices)
     notes += partial_notes(merged)
+    if needed := entry.best[lead][0].other_score:
+        have = ", ".join(sorted({k.type for k in profile.kpss}))
+        notes.append(
+            f"Bu kadro için KPSS {needed} puanı gerekiyor; profilinizde yok (kayıtlı: {have})."
+        )
     for position in entry.positions:
         item, chosen = entry.best[position]
         if chosen.education_indexes is not None and len(verdicts[position]) > 1:
@@ -607,7 +651,11 @@ def _notes(
             for f in goal.filters:
                 if f.active and f.effect != "exclude":
                     found = filter_notes(f, candidate.job, candidate.position, book)
-                    notes += [short(note, 300) for note in found]
+                    notes += [
+                        short(note, 300)
+                        for note in found
+                        if position == lead or not note.startswith(_ONE_ROW)
+                    ]
     return list(dict.fromkeys(notes))
 
 
@@ -736,12 +784,16 @@ def search(
         return sum(1 for e in found if not (only_new and e.job.ids & seen))
 
     ordered = _cluster(entries)
+    if len(active) > 1 and job_id is None:
+        ordered = _take_turns(ordered, active)
 
     def position_order(entry: _Entry) -> list[str]:
-        return sorted(
-            entry.positions,
-            key=lambda p: (entry.rank(p), not entry.best[p][0].full, -entry.positions[p], p),
-        )
+        def key(p: str) -> tuple[int, bool, bool, int, str]:
+            item = entry.best[p][0]
+            other = item.other_score is not None
+            return (entry.rank(p), other, not item.full, -entry.positions[p], p)
+
+        return sorted(entry.positions, key=key)
 
     # One row per item: a whole announcement, or with job_id one of its positions.
     listing: list[tuple[_Entry, str | None, list[str]]] = []
@@ -751,7 +803,8 @@ def search(
         else:
             listing += [(entry, head, [p]) for p in position_order(entry)]
 
-    size = min(limit or active[0].limit, MAX_LIMIT)
+    wanted = sum(any(g in e.goals for e, _ in ordered) for g in active)
+    size = min(limit or max(active[0].limit, wanted), MAX_LIMIT)
     page = listing[offset : offset + size]
     groups: dict[str, SearchGroup] = {
         g.id: SearchGroup(goal_id=g.id or None, goal_name=g.name) for g in active
@@ -780,11 +833,24 @@ def search(
                 goal_names=[g.name for g in entry.goals],
                 is_new=not entry.job.ids & seen,
                 tracking=state_of(entry.job),
-                notes=_notes(entry, verdicts, listed, by_id, book),
+                notes=_notes(entry, positions[0], profile, verdicts, listed, by_id, book),
                 common_reasons=list(entry.best[positions[0]][0].missing),
                 details_from=entry.job.view.details_from,
                 rows=len(entry.positions) if job_id is None else 0,
                 full_rows=sum(entry.best[p][0].full for p in entry.positions),
+            )
+        )
+
+    for goal in active:
+        group = groups[goal.id]
+        mine = [(e, rows) for e, _, rows in listing if goal in e.goals]
+        group.total = len(mine)
+        group.shown = sum(goal in e.goals for e, _, _ in page)
+        group.status_counts = dict(
+            Counter(
+                status
+                for e, rows in mine
+                if (status := e.best[rows[0]][0].candidate.status) is not None
             )
         )
 
@@ -828,8 +894,17 @@ def search(
         if f.field in ("code", "osym_code") or f.op in ("all", "only"):
             unusable += filter_notes(f, probe, Position(id="-", title="-"), book)
     end = offset + len(page)
+    notes = [note for g in groups.values() for i in g.items for note in i.notes]
+    if any("KPSS şartı yazmıyor" in note for note in notes):
+        unusable.append(
+            "Listede KPSS şartı yazmayan ilanlar da var; bu, KPSS istenmediği anlamına "
+            "gelmez, resmî ilandan kontrol edin."
+        )
+    every_goal = len(active) > 1 and offset == 0 and job_id is None
     return SearchResult(
-        groups=[g for g in groups.values() if g.items],
+        groups=sorted(
+            (g for g in groups.values() if g.items or every_goal), key=lambda g: not g.items
+        ),
         total=len(listing),
         has_more=end < len(listing),
         next_offset=end if end < len(listing) and not only_new else None,
@@ -863,6 +938,8 @@ def _filter_warnings(found: list[tuple[str, str, int]], name_goal: bool) -> list
         prefix = f"{goal} – " if name_goal else ""
         if name == "text":
             why = "ilan metni okunamadığı için kelime aranamadı"
+        elif name == "kpss_required":
+            why = "KPSS şartı anlaşılamadığı için listeye alınmadı"
         else:
             why = f"{lower(FIELD_LABELS.get(name, name))} bilgisi yazmıyor"
         lines.append(f"{prefix}{count} kadroda {why}; bunları da görmek isterseniz söyleyin.")
