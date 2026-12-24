@@ -364,3 +364,28 @@ def test_a_missing_profile_field_of_many_jobs_is_reported_once(store):
     out = render_search(search_output(result, NOW))
     assert out.count("Doğum tarihi") == 1
     assert "Doğum tarihinizi eklerseniz 2 ilanda sonuç netleşir." in out
+
+
+def test_an_unattached_open_extension_is_listed_as_its_own_item(store):
+    save(
+        store,
+        make("uzat", title="Sözleşmeli Personel Alımı Süre Uzatım İlanı", closes=NOW.date()),
+        make("iptal", title="Personel Alımı İptal İlanı"),
+        make("eski", title="Süre Uzatım İlanı", closes=date(2026, 12, 1)),
+    )
+    result = search(store, [ALL], NOW)
+    assert keys(result) == ["uzat"]
+    assert "Bu bir süre uzatma duyurusu; şartlar ilk ilanda." in result.groups[0].items[0].notes
+
+
+def test_an_extension_is_never_shown_as_certainly_suitable(store):
+    job = make("uzat", title="Süre Uzatım İlanı", text="1. Lise mezunu olmak.")
+    save(store, job)
+    profile = Profile(educations=[Education(level=EducationLevel.lise)])
+    store.save_profile(profile)
+    position = job.positions[0]
+    version = text_version_of(job, position)
+    save_review(store, job, position, profile, version, [], now=NOW)
+    assert evaluate(store, job, position, profile, NOW).status == "eligible"
+    item = search(store, [ALL], NOW).groups[0].items[0]
+    assert item.positions[0].eligibility.status == "maybe"

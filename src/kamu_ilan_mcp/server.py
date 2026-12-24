@@ -19,7 +19,7 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.shared.exceptions import MCPError
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .eligibility import expand_groups, save_review, text_version_of
 from .filters import FIELDS, filter_options
@@ -74,9 +74,11 @@ from .render import (
     without_quote,
 )
 from .search import (
+    EXTENSION_NOTE,
     MAX_LIMIT,
     OpenJob,
     Section,
+    capped,
     closing_moment,
     evaluate,
     is_expired,
@@ -136,7 +138,33 @@ _GENERAL_CONDITIONS = [
 _ID_REFUSAL = "T.C. kimlik numarası ve şifre kaydedilmez."
 
 
+_KPSS_NUMBERS = frozenset([*range(1, 49), 93, 94, *range(120, 125)])
+
+
+def _kpss_type(written: str) -> str:
+    """ "KPSS P-93", "p 93" and "KPSSP93" are all P93."""
+    squashed = re.sub(r"[\s().\-_]", "", written).upper()
+    found = re.fullmatch(r"(?:KPSS)*P0*(\d{1,3})", squashed)
+    if not found or int(found[1]) not in _KPSS_NUMBERS:
+        raise ToolError(
+            f"“{short(written, 30)}” bilinen bir KPSS puan türü değil. Lisans için P3, "
+            "ön lisans için P93, ortaöğretim için P94 gibi yazın."
+        )
+    return f"P{int(found[1])}"
+
+
 # --- input models ------------------------------------------------------------
+
+
+def _without_blanks(value: object) -> object:
+    """Empty strings inside a value become null; in a list they are dropped."""
+    if isinstance(value, str):
+        return value if value.strip() else None
+    if isinstance(value, dict):
+        return {key: _without_blanks(inner) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [kept for item in value if (kept := _without_blanks(item)) is not None]
+    return value
 
 
 class _Input(BaseModel):
@@ -167,6 +195,18 @@ class ProfilePatch(_Input):
     facts: dict[str, str] | None = Field(
         None, description='Other reusable answers, merged in; "" removes one.'
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blank_is_not_given(cls, data: object) -> object:
+        """An empty string never replaces or clears anything; null clears."""
+        if not isinstance(data, dict):
+            return data
+        return {
+            name: value if name == "facts" else _without_blanks(value)
+            for name, value in data.items()
+            if not (isinstance(value, str) and not value.strip())
+        }
 
 
 class FilterInput(_Input):
@@ -396,7 +436,10 @@ def _filter(given: FilterInput, *, may_be_empty: bool = False) -> Filter:
     return Filter(
         field=given.field,
         op=given.op,
-        values=[_value(given.field, v) for v in given.values],
+        values=[
+            _kpss_type(v) if given.field == "kpss_type" else _value(given.field, v)
+            for v in given.values
+        ],
         effect=given.effect,
         include_unknown=given.include_unknown,
     )
@@ -495,6 +538,8 @@ def _job_notes(job: OpenJob, row_from_elsewhere: bool, now: datetime) -> list[st
     notes = []
     if merged.cancelled:
         notes.append("BU İLAN İPTAL EDİLMİŞ.")
+    if job.is_extension:
+        notes.append(EXTENSION_NOTE)
     if is_expired(shown, now):
         notes.append("BAŞVURU SÜRESİ DOLMUŞ.")
     if shown.source == SourceName.kamu_ik:
@@ -516,7 +561,7 @@ def _closed(job: Job, owner: OpenJob | None, now: datetime) -> str | None:
     """Why this record must not be judged, in Turkish; None when it is open."""
     if job.cancelled or (owner and owner.merged.cancelled):
         return "İlan iptal edilmiş"
-    if owner and owner.is_notice:
+    if owner and owner.is_notice and not owner.is_extension:
         return "Bu bir duyuru, açık ilan değil"
     if is_expired(job, now):
         return "Başvuru süresi dolmuş"
@@ -649,6 +694,8 @@ def create_server(
     def update_profile(changes: ProfilePatch) -> CallToolResult:
         today = clock().astimezone(ISTANBUL).date()
         _check_patch(changes, today)
+        if changes.kpss:
+            changes.kpss = [k.model_copy(update={"type": _kpss_type(k.type)}) for k in changes.kpss]
         had_reviews = store.user_data_counts()["reviews"]
         try:
             old, new = store.update_profile(lambda p: _apply_patch(p, changes, today))
@@ -983,7 +1030,7 @@ def create_server(
             closed = _closed(job, owner, now)
             for position, _ in rows:
                 state = review_state(store, job, position, profile, now)
-                found = None if closed else state.eligibility
+                found = None if closed else capped(owner, state.eligibility)
                 needed = [] if closed else [c.id for c in state.needed]
                 wanted.update(needed)
                 if not closed:
@@ -1102,7 +1149,8 @@ def create_server(
             raise ToolError("Önce kamu_update_profile ile profili kaydedin.")
         ((_, job, position, _),) = locate([position_id])
         index = {ident: j for j in load_jobs(store, now, disabled()) for ident in j.ids}
-        if closed := _closed(job, index.get(job.id), now):
+        owner = index.get(job.id)
+        if closed := _closed(job, owner, now):
             raise ToolError(f"{closed}; bu kayıt için değerlendirme kaydedilmez.")
         state = review_state(store, job, position, profile, now)
         order = [c.id for c in job.clauses + position.clauses]
@@ -1118,7 +1166,7 @@ def create_server(
             saved = save_review(store, job, position, profile, version, answers, now=now)
         except ValueError as error:
             raise ToolError(short(str(error), 1500)) from None
-        found = saved.eligibility or evaluate(store, job, position, profile, now)
+        found = capped(owner, saved.eligibility or evaluate(store, job, position, profile, now))
         assert found is not None  # noqa: S101  (the profile is not empty)
         reasons = list(dict.fromkeys(short(without_quote(r), 200) for r in found.reasons))[:8]
         by = "sunucu kontrolü" if found.decided_by == "server" else "yapay zekâ değerlendirmesi"

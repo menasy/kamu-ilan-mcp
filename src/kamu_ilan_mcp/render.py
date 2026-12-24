@@ -8,7 +8,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Collection, Iterable, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from pydantic import BaseModel, Field
 
@@ -487,20 +487,42 @@ def item_output(item: SearchItem, now: datetime) -> ItemOut:
     )
 
 
+def _age_text(passed: timedelta) -> str | None:
+    """None for less than a minute."""
+    minutes = max(0, int(passed.total_seconds() // 60))
+    if minutes < 1:
+        return None
+    if minutes < 120:
+        return f"{minutes} dakika"
+    if minutes < 2880:
+        return f"{minutes // 60} saat"
+    return f"{minutes // 1440} gün"
+
+
+def _unreadable(sources: Sequence[SourceStatus], now: datetime) -> str | None:
+    """What to say when no source could be read, so "nothing is open" is unknown."""
+    enabled = [s for s in sources if s.enabled]
+    if not enabled or any(s.ok is not False for s in enabled):
+        return None
+    names = ", ".join(SOURCE_LABELS[s.name] for s in enabled)
+    ages = [now - s.last_success for s in enabled if s.last_success]
+    if ages:
+        age = _age_text(max(ages)) or "1 dakikadan az"
+        known = f"Elimdeki veriler {age} öncesine ait ve bu ölçütlere uyan bir ilan içermiyor"
+    else:
+        known = "Elimde daha önce alınmış veri de yok"
+    return (
+        f"{names} şu anda okunamıyor. {known}; açık ilan olup olmadığını söyleyemiyorum. "
+        "Biraz sonra tekrar deneyin."
+    )
+
+
 def source_lines(sources: Sequence[SourceStatus], now: datetime) -> list[str]:
     enabled = [s for s in sources if s.enabled]
     lines = []
     ages = [now - s.last_success for s in enabled if s.last_success]
     if ages:
-        minutes = max(0, int(max(ages).total_seconds() // 60))
-        if minutes < 1:
-            age = None
-        elif minutes < 120:
-            age = f"{minutes} dakika"
-        elif minutes < 2880:
-            age = f"{minutes // 60} saat"
-        else:
-            age = f"{minutes // 1440} gün"
+        age = _age_text(max(ages))
         lines.append(f"Kaynaklar {f'{age} önce' if age else 'az önce'} güncellendi.")
     for status in enabled:
         if status.ok is False and status.error:
@@ -576,7 +598,7 @@ def search_output(result: SearchResult, now: datetime) -> SearchOut:
         groups.append(GroupOut(goal=group.goal_name, summary=summary, items=items))
     message = result.message
     if not groups and not message:
-        message = "Bu ölçütlere uyan açık ilan bulunamadı."
+        message = _unreadable(result.sources, now) or "Bu ölçütlere uyan açık ilan bulunamadı."
     return SearchOut(
         message=message,
         section=SECTION_LABELS.get(result.section),

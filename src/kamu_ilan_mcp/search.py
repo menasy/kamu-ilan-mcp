@@ -73,6 +73,12 @@ class OpenJob:
     def is_notice(self) -> bool:
         return self.merged.primary.id in {n.id for n in self.merged.notices}
 
+    @property
+    def is_extension(self) -> bool:
+        """An extension notice attached to no announcement; its own item while open."""
+        title = fold(self.view.job.title)
+        return self.is_notice and "sure uzat" in title and "iptal" not in title
+
 
 def load_jobs(store: Store, now: datetime, exclude: Collection[SourceName] = ()) -> list[OpenJob]:
     """Every merged record, notices included, without switched-off sources."""
@@ -112,6 +118,15 @@ def is_expired(job: Job, now: datetime) -> bool:
 
 
 # --- one position ------------------------------------------------------------
+
+EXTENSION_NOTE = "Bu bir süre uzatma duyurusu; şartlar ilk ilanda."
+
+
+def capped(owner: OpenJob | None, found: Eligibility | None) -> Eligibility | None:
+    """An extension notice does not carry the conditions, so it is never certain."""
+    if owner and owner.is_extension and found and found.status == Status.eligible:
+        return found.model_copy(update={"status": Status.maybe})
+    return found
 
 
 def evaluate(
@@ -222,7 +237,7 @@ def _judge(
     found = {}
     for job in jobs:
         for position in job.view.positions:
-            eligibility = evaluate(store, job.view.job, position, profile, now)
+            eligibility = capped(job, evaluate(store, job.view.job, position, profile, now))
             missing = _missing(job.view.job, position, profile, now) if eligibility else {}
             found[position.id] = _Judged(
                 candidate=Candidate(
@@ -345,6 +360,8 @@ def _notes(
 ) -> list[str]:
     merged = entry.job.merged
     notes: list[str] = []
+    if entry.job.is_extension:
+        notes.append(EXTENSION_NOTE)
     if listed & set(merged.possible_duplicates):
         notes.append("Aynı ilan olabilir")
     for ident in merged.related_notices:
@@ -387,7 +404,7 @@ def search(
     listable = [
         j
         for j in jobs
-        if not j.is_notice
+        if (not j.is_notice or j.is_extension)
         and not j.merged.cancelled
         and not is_expired(j.view.job, now)
         and state_of(j) != TrackState.ignored

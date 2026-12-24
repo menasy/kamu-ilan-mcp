@@ -475,3 +475,94 @@ async def test_continuing_a_list_is_explained_without_offsets(ctx):
     assert "offset=10" not in text_of(result)
     assert "only_new=true" in instructions
     assert "include_unknown" in tools["kamu_search_jobs"].description
+
+
+async def test_an_open_extension_can_be_read_but_stays_uncertain(ctx):
+    job = ctx.add("uzat", title="Süre Uzatım İlanı")
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        position = shown.structured_content["jobs"][0]["positions"][0]
+        saved = await call(
+            client,
+            "kamu_save_review",
+            position_id=ident,
+            text_version=position["text_version"],
+            answers=[{"verdict": "met", "clause_ids": ["c1"]}],
+        )
+    assert position["status"] == "Uygun olabilir"
+    assert saved.structured_content["status"] == "Uygun olabilir"
+    assert "Bu bir süre uzatma duyurusu; şartlar ilk ilanda." in text_of(shown)
+
+
+async def test_blank_profile_values_are_not_stored(ctx):
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"residence_province": "Ankara"})
+        await call(
+            client,
+            "kamu_update_profile",
+            changes={
+                "residence_province": "",
+                "residence_district": "  ",
+                "birth_date": "",
+                "gender": "",
+                "educations": [{"level": "lise", "department": "", "graduated_on": ""}],
+                "driving_licences": [""],
+            },
+        )
+    profile = ctx.store.get_profile()
+    assert profile.residence_province == "Ankara"
+    assert profile.residence_district is None
+    assert profile.birth_date is None
+    assert profile.educations[0].department is None
+    assert profile.driving_licences == []
+
+
+@pytest.mark.parametrize("written", ["KPSS P93", "P-93", "p 93", "KPSSP93", "kpss (p93)"])
+async def test_kpss_types_are_normalised(ctx, written):
+    async with Client(ctx.server) as client:
+        await call(
+            client,
+            "kamu_update_profile",
+            changes={"kpss": [{"year": 2026, "type": written, "score": 74}]},
+        )
+        await call(
+            client,
+            "kamu_save_goal",
+            name="KPSS",
+            add_filters=[{"field": "kpss_type", "values": [written]}],
+        )
+    assert ctx.store.get_profile().kpss[0].type == "P93"
+    assert ctx.store.list_goals()[0].filters[0].values == ["P93"]
+
+
+async def test_an_unknown_kpss_type_is_refused_with_the_right_form(ctx):
+    async with Client(ctx.server) as client:
+        message = await error(
+            client,
+            "kamu_update_profile",
+            changes={"kpss": [{"type": "ön lisans", "score": 74}]},
+        )
+    assert "P93" in message
+    assert ctx.store.get_profile().kpss == []
+
+
+async def test_unreadable_sources_are_not_reported_as_no_open_jobs(ctx):
+    ctx.sync.status = lambda now: [
+        SourceStatus(
+            name=name,
+            ok=False,
+            error="Siteye ulaşılamadı.",
+            last_attempt=now,
+            last_success=now - timedelta(days=3),
+        )
+        for name in SourceName
+    ]
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_search_jobs")
+    message = result.structured_content["message"]
+    assert "açık ilan bulunamadı" not in text_of(result)
+    assert "okunamıyor" in message
+    assert "Kariyer Kapısı" in message
+    assert "3 gün" in message
