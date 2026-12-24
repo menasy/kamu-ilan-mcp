@@ -1,0 +1,1013 @@
+"""Hard conditions: read only sentences that are understood completely, then check them.
+
+A sentence is read by patterns that must match all of it, so negations,
+alternatives and preferences that were not foreseen stay for AI review.
+"""
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime
+
+from .models import (
+    ISTANBUL,
+    Check,
+    Clause,
+    Condition,
+    ConditionKind,
+    ConditionValue,
+    Education,
+    EducationLevel,
+    Job,
+    Position,
+    PositionDetails,
+    Profile,
+    SourceName,
+    Verdict,
+)
+from .places import parse_places, provinces
+from .text import fold
+
+K = ConditionKind
+
+Builder = Callable[[re.Match[str]], "list[Condition] | None"]
+
+UNIVERSAL_KINDS = frozenset(
+    {K.citizenship, K.public_rights, K.conviction, K.pension, K.contract_termination}
+)
+
+
+@dataclass(frozen=True)
+class Analysis:
+    """``complete``: the conditions account for every word of the text."""
+
+    conditions: list[Condition]
+    complete: bool
+
+
+def _condition(kind: ConditionKind, **value: object) -> Condition:
+    return Condition(kind=kind, value=ConditionValue.model_validate(value))
+
+
+# --- Sentences ---------------------------------------------------------------
+
+_MARKER = re.compile(
+    r"^\s*(?:[•·●▪■◦❖➢►✓✔*\uf0b7\uf0a7\uf0d8\-–—]"
+    r"|\(?(?:\d{1,3}|[a-zçğıöşü]|[IVX]{1,4})\s?[.)\-–](?!\d))\s*"
+)
+_SENTENCE_BREAK = re.compile(r"(?<=[.;!?])\s+(?=[A-ZÇĞİÖŞÜ(])")
+_ALTERNATIVE_VERBS = re.compile(r"m[ae]k[,;]? (?:veya|ya da|yahut)\b")
+_CONJUNCTION = re.compile(r"(?<=m[ae]k)(?:, ve | ve |, )")
+_TRAILING = re.compile(r"[\s.,;:]+(?:ve)?[\s.,;:]*$|(?<= olmak) ve$")
+_MUST_BE = re.compile(
+    r" (?:olmalari|olmasi|olmak)? ?(?:gerekmektedir|gerekir|gereklidir|sarttir|zorunludur)$"
+)
+
+
+def _strip_marker(text: str) -> str:
+    previous = None
+    while previous != text:
+        previous = text
+        text = _MARKER.sub("", text, count=1)
+    return text
+
+
+def _sentences(text: str) -> list[str]:
+    """Folded sentences without their list marker and closing punctuation."""
+    found = []
+    for raw in _SENTENCE_BREAK.split(_strip_marker(text)):
+        sentence = fold(raw).replace("’", "'").replace("‘", "'")
+        sentence = _TRAILING.sub("", sentence)
+        sentence = _MUST_BE.sub(" olmak", sentence)
+        if sentence:
+            found.append(sentence)
+    return found
+
+
+# --- Patterns ----------------------------------------------------------------
+
+_LEVELS = {
+    "ilkokul": EducationLevel.ilkokul,
+    "ortaokul": EducationLevel.ortaokul,
+    "lise": EducationLevel.lise,
+    "ortaogretim": EducationLevel.lise,
+    "on lisans": EducationLevel.onlisans,
+    "onlisans": EducationLevel.onlisans,
+    "on-lisans": EducationLevel.onlisans,
+    "lisans": EducationLevel.lisans,
+    "yuksek lisans": EducationLevel.yuksek_lisans,
+    "doktora": EducationLevel.doktora,
+}
+_LEVEL = "|".join(sorted(_LEVELS, key=len, reverse=True))
+
+_EDUCATION = re.compile(
+    rf"(?P<mode>en az |asgari |yalniz |yalnizca |sadece )?(?P<level>{_LEVEL})"
+    r"(?: \((?:lise ve dengi(?: okul)?|ortaogretim)\))?"
+    r"(?: (?:ve|veya) dengi(?: okul(?:u|lar)?)?)?(?: duzeyinde)?"
+    r"(?: (?:kurum(?:u|undan|lar(?:i|in)?(?:dan)?)|okul(?:u|undan|lari(?:ndan)?)?"
+    r"|programindan))?"
+    r"(?: herhangi bir (?:alanindan|bolumunden))?"
+    r" (?:mezunu(?: (?:olmak|olmasi))?|mezun (?:olmak|olmasi))"
+)
+_EDUCATION_EXCLUDED = re.compile(
+    rf"(?:herhangi bir )?(?P<levels>(?:{_LEVEL})(?: (?:ve/veya|veya|ve|ya da) (?:{_LEVEL}))*)"
+    r" mezuniyeti (?:bulunmamak|olmamak)"
+)
+_DEPARTMENT = re.compile(
+    r"(?:(?:universitelerin|yuksekogretim kurumlarinin) )?(?P<level>on lisans|lisans)"
+    r"(?: duzeyinde(?: egitim veren)?)? (?P<names>[a-z ,]+?) "
+    r"(?:bolumunden|programindan|bolumlerinden birinden|bolumlerinin birinden"
+    r"|programlarinin birinden) mezun olmak"
+)
+
+_WORD_NUMBERS = {
+    "on sekiz": 18,
+    "yirmi bes": 25,
+    "otuz bes": 35,
+    "otuz": 30,
+    "kirk bes": 45,
+    "kirk": 40,
+    "elli": 50,
+}
+_AGE_WORDS = "|".join(sorted(_WORD_NUMBERS, key=len, reverse=True))
+
+
+def _age_number(name: str) -> str:
+    return rf"(?P<{name}>\d{{2}}|{_AGE_WORDS})(?: \((?:[a-z ]+|\d{{2}})\))?"
+
+
+_APPLICATION = (
+    r"(?:(?:son )?basvuru (?:tarihi|gunu|suresinin son gunu)(?: itibari(?:yla|yle))?[,]? )?"
+)
+_AGE_MAX = _age_number("max") + r" yasini (?:doldurmamis|bitirmemis|tamamlamamis)"
+_AGE_MIN = _age_number("min") + r" yasini (?:doldurmus|bitirmis|tamamlamis)"
+_AGE = re.compile(rf"{_APPLICATION}(?:{_AGE_MIN}(?: olmak)?(?:,| ve)? )?{_AGE_MAX}(?: olmak)?")
+_AGE_LOWER = re.compile(rf"{_APPLICATION}{_AGE_MIN}(?: olmak)?")
+_AGE_NEW_YEAR = re.compile(
+    r"(?:(?:merkezi )?sinavin yapil(?:acagi|digi) yilin|(?P<year>\d{4}) yili(?:nin)?) "
+    r"ocak ayinin (?:birinci|ilk|1) gunu(?:nde)?(?: itibari(?:yla|yle))? "
+    rf"{_AGE_MAX}(?: olmak)?"
+)
+_BORN = re.compile(
+    r"(?P<day>\d{1,2})[./](?P<month>\d{1,2})[./](?P<year>\d{4})(?: (?:tarihi|tarihinde))?"
+    r"(?: (?:ve|veya)(?: bu tarihten)?)? (?:daha )?sonra(?:ki tarihlerde)? "
+    r"(?:dogmus olmak|doganlar|dogmus olanlar)"
+)
+
+_KPSS_TYPE = r"(?:kpss ?)?\(?(?:kpss ?)?p ?\d{1,3}\)?"
+_KPSS_TYPES = rf"{_KPSS_TYPE}(?:(?:, ?| veya | ya da ){_KPSS_TYPE})*"
+_KPSS_NAME = r"(?:kpss|kamu personeli? secme sinav[a-z]*(?: \(kpss\))?)"
+_KPSS = re.compile(
+    r"(?:(?P<years>\d{4}(?: (?:veya|ya da) \d{4})*)(?: yili(?:nda)?)?"
+    r"(?: yapil(?:an|mis olan))? )?"
+    rf"{_KPSS_NAME}(?: \(?b\)? grubu)?(?: icin| sinavindan| sinavinda| sinavinin)? "
+    rf"(?P<types>{_KPSS_TYPES})(?: puan(?:i)?)?(?: turu(?:nden|nde))?"
+    r"(?: (?:en az|asgari) (?P<min>\d{2}(?:,\d+)?)(?: \([a-z ]+\))?"
+    r"(?: ve (?:uzeri|daha yukari|ustu))?(?: puan)?)?"
+    r"(?P<verb> (?:almis olmak|almak|olmak|almis olmalari))?"
+)
+_KPSS_NOT_MANDATORY = re.compile(
+    r"kpss (?:puani )?(?:olmayan|sinavina girme(?:mis|yen))[a-z]*.*?"
+    r"(?:kabul edil|sayil|degerlendiril)"
+)
+
+_CITIZENSHIP = re.compile(
+    r"(?:turk(?:iye cumhuriyeti)?|t\. ?c\.?) vatandasi olmak(?: veya mavi kart sahibi olmak)?"
+)
+_PUBLIC_RIGHTS = re.compile(r"kamu haklarindan mahrum (?:olmamak|bulunmamak)")
+_CONVICTION = re.compile(
+    r"(?:(?:26[./]0?9[./]2004 tarihli(?: ve)? )?(?:5237 sayili )?turk ceza kanunu"
+    r"|affa ugramis|kasten islenen).*(?:mahkum|hukumlu) (?:olmamak|bulunmamak)"
+)
+_ANY_VERB = re.compile(r"\b(?:olmak|olmamak|bulunmamak)\b|\bsahip\b")
+_PENSION = re.compile(
+    r"(?:(?:herhangi bir )?(?:sosyal guvenlik kurum[a-z]* )?(?:\([a-z ,]+\) )?(?:dan )?)?"
+    r"(?:emeklilik|yaslilik|emekli)(?:(?:,| ve| veya)? (?:emeklilik|yaslilik|malulluk|emekli))*"
+    r" ayligi (?:almamak|almiyor olmak)(?: \(dul ve yetim ayligi haric\))?"
+)
+_TERMINATION = re.compile(
+    r"(?:gorev yapmakta iken, )?hizmet sozlesmesi esaslarina aykiri hareket etmesi nedeniyle "
+    r"kurumlarinca sozlesmesinin feshedilmesi veya sozlesme donemi icinde sozlesmeyi tek "
+    r"tarafli feshetmesi halinde.*(?:bir yillik bekleme suresini tamamlamis olmak"
+    r"|bir yil gecmedikce.*istihdam edilemez)"
+)
+
+_GENDER = re.compile(
+    r"(?:cinsiyeti )?(?P<gender>erkek|kadin|bayan)(?: aday(?:lar)?)? olmak"
+    r"|(?P<bare>erkek|kadin|bayan) aday(?:lar)?"
+)
+
+_MALE_PREFIX = r"(?:erkek adaylar(?:in)?(?: icin)?[,:;]? )?"
+_MILITARY_BARE = re.compile(
+    rf"{_MALE_PREFIX}{_APPLICATION}askerlik(?:le)? (?:hizmetini )?(?:ilisigi|ilgisi) "
+    r"(?:bulunmamak|olmamak)(?: \((?P<list>[^)]*)\))?"
+)
+_MILITARY_LIST = re.compile(
+    rf"{_MALE_PREFIX}(?:askerlik (?:gorevini|hizmetini)|askerligini|muvazzaf askerlik hizmetini) "
+    r"(?P<list>[a-z ,]+?) olmak"
+)
+_MILITARY_WORDS = {
+    "yapmis": "completed",
+    "tamamlamis": "completed",
+    "muaf": "exempt",
+    "tecilli": "postponed",
+    "tecil": "postponed",
+    "ertelenmis": "postponed",
+    "ertelettirmis": "postponed",
+}
+_MILITARY_FILLER = frozenset({"olmak", "veya", "ya", "da", "yahut"})
+UNCLEAR_POSTPONEMENT = "unclear_postponed"
+
+_LICENCE_CLASS = r"(?:a1|a2|a|b1|be|b|c1e|c1|ce|c|d1e|d1|de|d|e|f|g|m)"
+_LICENCE_LIST = (
+    rf"{_LICENCE_CLASS}(?: sinifi)?"
+    rf"(?:(?:(?:, ?{_LICENCE_CLASS}(?: sinifi)?)*)(?: veya | ya da ){_LICENCE_CLASS}(?: sinifi)?)*"
+)
+_LICENCE = re.compile(
+    rf"(?:en az )?(?P<list>{_LICENCE_LIST}) (?:surucu belgesi(?:ne)?|ehliyet(?:i|e|ine)?)"
+    r"(?: sahibi)?(?: (?:sahip )?olmak)?"
+)
+_LICENCE_SHORT = re.compile(rf"(?P<list>{_LICENCE_CLASS} veya {_LICENCE_CLASS}) sinifi")
+
+
+def _province_names() -> dict[str, str]:
+    return {fold(name): name for name in provinces()}
+
+
+_PROVINCE = "|".join(sorted(_province_names(), key=len, reverse=True))
+_RESIDENCE = re.compile(
+    rf"{_APPLICATION}(?P<list>(?:{_PROVINCE})(?:(?:, ?| veya | ya da )(?:{_PROVINCE}))*)"
+    r"(?:'(?:da|de|ta|te)| (?:ili(?:nde)?|il sinirlari (?:icerisinde|icinde|dahilinde)"
+    r"|illerinde|illerinden birinde)) ikamet (?:etmek|ediyor olmak)"
+)
+
+_ALES = re.compile(
+    r"(?:akademik personel ve lisansustu egitimi? giris sinav[a-z]* )?\(?ales\)?"
+    r"(?:'?(?:ten|den))?(?: (?P<type>sayisal|sozel|esit agirlik) puan turunden)?"
+    r" en az (?P<min>\d{2}(?:,\d+)?)(?: \([a-z ]+\))?(?: puan)? (?:almis olmak|almak|olmak)"
+)
+_LANGUAGE = re.compile(
+    r"(?P<exam>yds|yokdil|yok dil|yabanci dil bilgisi seviye tespit sinavi(?: \(yds\))?)"
+    r"(?:'?(?:den|dan|ten))? en az (?P<min>\d{2})(?: \([a-z ]+\))?(?: puan)?"
+    r" (?:almis olmak|almak|olmak)"
+)
+_EXPERIENCE = re.compile(
+    r"(?:(?P<field>[a-z ]+?) alaninda )?en az (?P<years>\d{1,2})(?: \([a-z]+\))? yil(?:lik)?"
+    r" (?:(?:mesleki|is|fiili) )?(?:tecrube|deneyim)(?:ye|e|i)? sahip olmak"
+)
+_DISABLED = re.compile(r"(?P<percent>en az (?:% ?|yuzde )\d+ (?:oraninda )?)?engelli olmak")
+_FORMER_CONVICT = re.compile(r"eski hukumlu olmak")
+
+
+def _education(m: re.Match[str]) -> list[Condition]:
+    mode = (m["mode"] or "").strip()
+    kind = {"en az": "at_least", "asgari": "at_least", "": "graduate"}.get(mode, "exactly")
+    return [_condition(K.education, levels=[_LEVELS[m["level"]]], mode=kind)]
+
+
+def _education_excluded(m: re.Match[str]) -> list[Condition]:
+    levels = [_LEVELS[x] for x in re.findall(rf"\b(?:{_LEVEL})\b", m["levels"])]
+    return [_condition(K.education_excluded, levels=levels)]
+
+
+def _department(m: re.Match[str]) -> list[Condition] | None:
+    names = [n.strip() for n in re.split(r", | veya | ya da ", m["names"]) if n.strip()]
+    if not names or any(re.search(r"\b(?:herhangi|ilgili|bolum|program)", n) for n in names):
+        return None
+    return [
+        _condition(K.education, levels=[_LEVELS[m["level"]]], mode="graduate"),
+        _condition(K.department, options=names),
+    ]
+
+
+def _number(text: str) -> int:
+    return _WORD_NUMBERS.get(text) or int(text)
+
+
+def _age(m: re.Match[str]) -> list[Condition]:
+    found = m.groupdict()
+    minimum = found.get("min")
+    maximum = found.get("max")
+    return [
+        _condition(
+            K.age,
+            minimum=_number(minimum) if minimum else None,
+            maximum=_number(maximum) if maximum else None,
+        )
+    ]
+
+
+def _age_new_year(m: re.Match[str]) -> list[Condition]:
+    reference = date(int(m["year"]), 1, 1) if m["year"] else None
+    return [
+        _condition(
+            K.age, maximum=_number(m["max"]), reference_date=reference, boundary_inclusive=True
+        )
+    ]
+
+
+def _born(m: re.Match[str]) -> list[Condition] | None:
+    try:
+        born = date(int(m["year"]), int(m["month"]), int(m["day"]))
+    except ValueError:
+        return None
+    return [_condition(K.age, born_on_or_after=born)]
+
+
+def _score(text: str | None) -> float | None:
+    return float(text.replace(",", ".")) if text else None
+
+
+def _kpss(m: re.Match[str]) -> list[Condition] | None:
+    if not (m["min"] or m["verb"]):
+        return None
+    types = [f"P{n}" for n in re.findall(r"p ?(\d{1,3})", m["types"])]
+    years = [int(y) for y in re.findall(r"\d{4}", m["years"] or "")]
+    return [_condition(K.kpss, options=types, minimum=_score(m["min"]), exam_years=years)]
+
+
+def _universal(kind: ConditionKind) -> Builder:
+    return lambda _: [_condition(kind)]
+
+
+def _conviction(m: re.Match[str]) -> list[Condition] | None:
+    body = m.string[: m.string.rfind(" ")]
+    return None if _ANY_VERB.search(body) else [_condition(K.conviction)]
+
+
+def _gender(m: re.Match[str]) -> list[Condition]:
+    word = m["gender"] or m["bare"]
+    return [_condition(K.gender, options=["male" if word == "erkek" else "female"])]
+
+
+def _military_options(text: str) -> list[str] | None:
+    options: list[str] = []
+    for word in re.findall(r"[a-z]+", text):
+        if word in _MILITARY_WORDS:
+            options.append(_MILITARY_WORDS[word])
+        elif word not in _MILITARY_FILLER:
+            return None
+    return sorted(set(options)) or None
+
+
+def _military(m: re.Match[str]) -> list[Condition] | None:
+    listed = m["list"]
+    if listed is None:
+        options: list[str] | None = ["completed", "exempt", UNCLEAR_POSTPONEMENT]
+    else:
+        options = _military_options(listed)
+    return None if options is None else [_condition(K.military, options=options)]
+
+
+def _licence(m: re.Match[str]) -> list[Condition]:
+    classes = re.findall(rf"\b{_LICENCE_CLASS}\b", m["list"])
+    return [_condition(K.licence, options=[c.upper() for c in classes])]
+
+
+def _residence(m: re.Match[str]) -> list[Condition]:
+    names = _province_names()
+    found = re.findall(rf"\b(?:{_PROVINCE})\b", m["list"])
+    return [_condition(K.residence, options=[names[x] for x in found])]
+
+
+def _ales(m: re.Match[str]) -> list[Condition]:
+    types = [m["type"].replace(" ", "_")] if m["type"] else []
+    return [_condition(K.ales, options=types, minimum=_score(m["min"]))]
+
+
+def _language(m: re.Match[str]) -> list[Condition]:
+    exam = "YÖKDİL" if "dil" in m["exam"] and "yok" in m["exam"] else "YDS"
+    return [_condition(K.language, options=[exam], minimum=_score(m["min"]))]
+
+
+def _experience(m: re.Match[str]) -> list[Condition]:
+    field = [m["field"].strip()] if m["field"] else []
+    return [_condition(K.experience, options=field, minimum=float(m["years"]))]
+
+
+def _disabled(_: re.Match[str]) -> list[Condition]:
+    return [_condition(K.quota_type, options=["engelli"])]
+
+
+_PATTERNS: tuple[tuple[re.Pattern[str], Builder], ...] = (
+    (_EDUCATION, _education),
+    (_EDUCATION_EXCLUDED, _education_excluded),
+    (_DEPARTMENT, _department),
+    (_AGE, _age),
+    (_AGE_LOWER, _age),
+    (_AGE_NEW_YEAR, _age_new_year),
+    (_BORN, _born),
+    (_KPSS, _kpss),
+    (_CITIZENSHIP, _universal(K.citizenship)),
+    (_PUBLIC_RIGHTS, _universal(K.public_rights)),
+    (_CONVICTION, _conviction),
+    (_PENSION, _universal(K.pension)),
+    (_TERMINATION, _universal(K.contract_termination)),
+    (_GENDER, _gender),
+    (_MILITARY_BARE, _military),
+    (_MILITARY_LIST, _military),
+    (_LICENCE, _licence),
+    (_LICENCE_SHORT, _licence),
+    (_RESIDENCE, _residence),
+    (_ALES, _ales),
+    (_LANGUAGE, _language),
+    (_EXPERIENCE, _experience),
+    (_DISABLED, _disabled),
+    (_FORMER_CONVICT, lambda _: [_condition(K.quota_type, options=["eski_hukumlu"])]),
+)
+
+
+def _match(sentence: str) -> list[Condition] | None:
+    for pattern, build in _PATTERNS:
+        if found := pattern.fullmatch(sentence):
+            return build(found)
+    return None
+
+
+def _analyse_sentence(sentence: str) -> Analysis:
+    if (whole := _match(sentence)) is not None:
+        percent = _DISABLED.fullmatch(sentence)
+        return Analysis(whole, not (percent and percent["percent"]))
+    if _KPSS_NOT_MANDATORY.search(sentence):
+        return Analysis([_condition(K.kpss, not_mandatory=True)], False)
+    if _ALTERNATIVE_VERBS.search(sentence):
+        return Analysis([], False)
+    parts = _CONJUNCTION.split(sentence)
+    if len(parts) < 2:
+        return Analysis([], False)
+    conditions: list[Condition] = []
+    complete = True
+    for part in parts:
+        matched = _match(_TRAILING.sub("", part))
+        if matched is None:
+            complete = False
+        else:
+            conditions.extend(matched)
+    return Analysis(conditions, complete)
+
+
+_ENDS_OPEN = re.compile(r"\b(?:veya|ya da|yahut|ve/veya)[\s,;:]*$")
+_EXCEPTION = re.compile(
+    r"\b(?:aranmaz|aranmayacak|aranmamaktadir|aranmaksizin|haric|muaf|muaftir|istisna[a-z]*"
+    r"|basvurabilir|basvurabilecek[a-z]*|sayilir)\b|^\(?ancak\b"
+)
+
+
+def analyse(text: str) -> Analysis:
+    """Read one clause on its own, without the rest of the announcement."""
+    if _ENDS_OPEN.search(fold(text)) or text.rstrip().endswith(":"):
+        return Analysis([], False)
+    conditions: list[Condition] = []
+    complete = True
+    exception = False
+    for sentence in _sentences(text):
+        found = _analyse_sentence(sentence)
+        conditions.extend(found.conditions)
+        if not found.complete:
+            complete = False
+            if not found.conditions and _EXCEPTION.search(sentence):
+                exception = True
+    if exception:
+        conditions = [c for c in conditions if c.kind in UNIVERSAL_KINDS]
+        complete = False
+    return Analysis(conditions, complete and bool(conditions))
+
+
+# --- The announcement around a clause ----------------------------------------
+
+_SUB_ITEM = re.compile(
+    r"^\s*(?:\(?[a-zçğıöşü]\s?[.)\-](?!\d)|[•·●▪■◦❖➢►✓✔*\uf0b7\uf0a7\uf0d8\-–—])"
+)
+_NUMBERED = re.compile(r"^\s*(?:\(?\d{1,3}|[IVX]{1,4})\s?[.)\-–](?!\d)")
+_HEADING_WORDS = re.compile(
+    r"(?:sartlar[a-z]*|kosullar[a-z]*|nitelikler[a-z]*|hususlar|sebebi|bilgiler|belgeler)[\W]*$"
+)
+_ONE_OF = re.compile(r"\b(?:birine|birinden|birini|herhangi biri)\b")
+_CONDITIONAL_LEAD = re.compile(r"\b(?:icin|adaylar|olanlar|olanlarin|pozisyon|unvan)\b")
+_GENERAL = re.compile(r"\bgenel (?:basvuru )?(?:sart|kosul|nitelik)")
+_SPECIAL = re.compile(
+    r"\b(?:ozel (?:sart|kosul|nitelik)|aranan nitelik|pozisyon[a-z]* icin|kadro[a-z]* icin"
+    r"|unvan[a-z]* icin|tablo)"
+)
+
+
+def is_heading(text: str, folded: str) -> bool:
+    if len(folded) > 100:
+        return False
+    if re.search(r"(?:olmak|olmamak|bulunmamak)[\s.,;:]*$", folded):
+        return False
+    letters = [ch for ch in text if ch.isalpha()]
+    capitals = bool(letters) and all(ch.isupper() for ch in letters) and len(folded.split()) > 1
+    return capitals or folded.endswith(":") or bool(_HEADING_WORDS.search(folded))
+
+
+@dataclass(frozen=True)
+class _Read:
+    clause: Clause
+    analysis: Analysis
+    general: bool
+    strict: bool
+
+
+def _marker_style(text: str) -> str:
+    if _SUB_ITEM.match(text):
+        return "sub"
+    return "number" if _NUMBERED.match(text) else "none"
+
+
+def _read(clauses: list[Clause], strict: bool) -> list[_Read]:
+    """Read each clause in its place: under preferences and alternatives nothing counts."""
+    found: list[_Read] = []
+    general = False
+    preference = False
+    lead: str | None = None  # marker style of a lead-in whose items are conditional
+    open_end = False
+    for clause in clauses:
+        folded = fold(clause.text)
+        style = _marker_style(clause.text)
+        heading = is_heading(clause.text, folded)
+        if lead is not None and (heading or style == lead != "none"):
+            lead = None
+        if heading or folded.endswith(":"):
+            if "tercih sebe" in folded or "tercih neden" in folded:
+                preference = True
+            elif re.search(r"sart|kosul|aranan", folded):
+                preference = False
+        if heading or len(folded) < 100:
+            if _SPECIAL.search(folded):
+                general = False
+            elif _GENERAL.search(folded):
+                general = True
+            elif heading and style != "sub":
+                general = False
+        elif _SPECIAL.search(folded):
+            general = False
+        analysis = analyse(clause.text)
+        ignored = preference or lead is not None or open_end or "tercih" in folded
+        if ignored:
+            analysis = Analysis([], False)
+        found.append(_Read(clause, analysis, general, strict))
+        introduces = _ONE_OF.search(folded) or _CONDITIONAL_LEAD.search(folded)
+        if lead is None and folded.endswith((":", ";")) and introduces:
+            lead = style
+        open_end = bool(_ENDS_OPEN.search(folded))
+    return found
+
+
+_MENTIONS: dict[ConditionKind, re.Pattern[str]] = {
+    kind: re.compile(pattern)
+    for kind, pattern in {
+        K.education: r"mezun|ogrenim",
+        K.education_excluded: r"mezun",
+        K.department: r"mezun",
+        K.kpss: r"kpss|kamu personel",
+        K.age: r"\byas(?:i|in|ini|inda|indan)?\b|\bdogum|\bdogan",
+        K.gender: r"\b(?:erkek|kadin|bayan|cinsiyet)",
+        K.military: r"asker",
+        K.licence: r"ehliyet|surucu",
+        K.residence: r"ikamet",
+        K.ales: r"\bales\b",
+        K.experience: r"tecrube|deneyim",
+        K.language: r"\byds\b|yokdil|yabanci dil",
+        K.quota_type: r"engelli|hukumlu",
+    }.items()
+}
+
+
+def _mentioned_elsewhere(kind: ConditionKind, reads: list[_Read], strict: bool) -> bool:
+    """Is there unread wording that might limit or cancel a condition of this kind?"""
+    pattern = _MENTIONS[kind]
+    for read in reads:
+        if read.analysis.complete:
+            continue
+        for sentence in _sentences(read.clause.text):
+            if not pattern.search(sentence):
+                continue
+            if _analyse_sentence(sentence).complete and not (strict and not read.general):
+                continue
+            if strict or _EXCEPTION.search(sentence):
+                return True
+    return False
+
+
+def _bounds(condition: Condition) -> list[tuple[str, str]]:
+    """What must agree when a kind is stated twice."""
+    value = condition.value
+    if condition.kind == K.age:
+        parts = {
+            "min": value.minimum,
+            "max": None
+            if value.maximum is None
+            else (value.maximum, value.reference_date, value.boundary_inclusive),
+            "born": value.born_on_or_after,
+        }
+        return [(f"age:{name}", str(part)) for name, part in parts.items() if part is not None]
+    return [(condition.kind.value, value.model_dump_json())]
+
+
+def _exam_year(reads: list[_Read]) -> int | None:
+    pattern = re.compile(
+        r"\b(\d{4}) yilinda yapil(?:acak|an) (?:[a-z]+ ){0,4}?(?:giris|sozlu|yazili|yarisma) sinav"
+    )
+    years = {int(y) for read in reads for y in pattern.findall(fold(read.clause.text))}
+    return years.pop() if len(years) == 1 else None
+
+
+def _from_text(job: Job, position: Position) -> list[Condition]:
+    whole = job.source == SourceName.sbb
+    reads = _read(job.clauses, whole or len(job.positions) > 1) + _read(position.clauses, whole)
+    year = _exam_year(reads)
+    deadline = None if job.closes_at is None else job.closes_at.astimezone(ISTANBUL).date()
+    found: list[Condition] = []
+    for read in reads:
+        for condition in read.analysis.conditions:
+            if read.strict and not read.general and condition.kind not in UNIVERSAL_KINDS:
+                continue
+            value = condition.value
+            if condition.kind == K.age and value.born_on_or_after is None:
+                reference = value.reference_date
+                if value.boundary_inclusive and reference is None:
+                    if year is None:
+                        continue
+                    reference = date(year, 1, 1)
+                value = value.model_copy(update={"reference_date": reference or deadline})
+            found.append(condition.model_copy(update={"value": value, "clause_id": read.clause.id}))
+
+    stated: dict[str, set[str]] = {}
+    for condition in found:
+        for key, part in _bounds(condition):
+            stated.setdefault(key, set()).add(part)
+    merged = {K.education_excluded, *UNIVERSAL_KINDS}
+    conflicting = {
+        condition.kind
+        for condition in found
+        if condition.kind not in merged
+        and any(len(stated[key]) > 1 for key, _ in _bounds(condition))
+    }
+    strict = any(read.strict for read in reads)
+    doubtful = {
+        kind
+        for kind in {c.kind for c in found} - UNIVERSAL_KINDS
+        if _mentioned_elsewhere(kind, reads, strict)
+    }
+    if any(c.value.not_mandatory for c in found if c.kind == K.kpss):
+        found = [c for c in found if c.kind != K.kpss or c.value.not_mandatory]
+        conflicting.discard(K.kpss)
+        doubtful.discard(K.kpss)
+    return [c for c in found if c.kind not in conflicting | doubtful]
+
+
+def _from_structured(details: PositionDetails, deadline: date | None) -> list[Condition]:
+    found: list[Condition] = []
+
+    def add(kind: ConditionKind, **value: object) -> None:
+        found.append(_condition(kind, **value).model_copy(update={"source": "structured"}))
+
+    if details.education is not None:
+        add(K.education, levels=[details.education], mode="graduate")
+    requirement = details.kpss_requirement
+    if requirement == "girmeyen_puani_sayilir":
+        add(K.kpss, not_mandatory=True)
+    elif requirement != "gerekmez" and (
+        requirement == "gerekli" or details.kpss_types or details.kpss_min is not None
+    ):
+        add(K.kpss, options=[t.upper() for t in details.kpss_types], minimum=details.kpss_min)
+    if details.age_min is not None or details.age_max is not None:
+        add(K.age, minimum=details.age_min, maximum=details.age_max, reference_date=deadline)
+    if details.gender:
+        add(K.gender, options=[details.gender])
+    if details.licences:
+        add(K.licence, options=[x.upper() for x in details.licences])
+    if details.experience_required or details.experience_years:
+        add(K.experience, minimum=details.experience_years)
+    if details.residence:
+        places = sorted(parse_places(details.residence).provinces)
+        if places:
+            add(K.residence, options=places)
+    if details.departments:
+        add(K.department, options=[fold(x) for x in details.departments])
+    if details.language_min is not None:
+        add(K.language, minimum=details.language_min)
+    if details.ales is not None and details.ales.required:
+        add(K.ales, options=details.ales.types, minimum=details.ales.min_score)
+    if details.military:
+        add(K.military)  # the source codes' meaning is unconfirmed
+    if details.quota_type:
+        add(K.quota_type, options=[details.quota_type])
+    return found
+
+
+def extract(job: Job, position: Position) -> list[Condition]:
+    """Conditions that may decide eligibility; anything doubtful is left out."""
+    found = _from_text(job, position)
+    if job.source == SourceName.kamu_ik:
+        deadline = None if job.closes_at is None else job.closes_at.astimezone(ISTANBUL).date()
+        written = {c.kind for c in found}
+        found += [
+            c for c in _from_structured(position.structured, deadline) if c.kind not in written
+        ]
+    return found
+
+
+# --- Checking ----------------------------------------------------------------
+
+Result = tuple[Verdict, str]
+_MET, _NOT_MET, _UNKNOWN = Verdict.met, Verdict.not_met, Verdict.unknown
+_RANK = {_NOT_MET: 0, _UNKNOWN: 1, _MET: 2}
+
+_LEVEL_NAMES = {
+    EducationLevel.okur_yazar: "okuryazar",
+    EducationLevel.ilkokul: "ilkokul",
+    EducationLevel.ortaokul: "ortaokul",
+    EducationLevel.lise: "lise",
+    EducationLevel.onlisans: "ön lisans",
+    EducationLevel.lisans: "lisans",
+    EducationLevel.yuksek_lisans: "yüksek lisans",
+    EducationLevel.doktora: "doktora",
+}
+_ORDER = list(EducationLevel)
+_DEGREE_TYPES = {
+    EducationLevel.lise: "P94",
+    EducationLevel.onlisans: "P93",
+    EducationLevel.lisans: "P3",
+}
+
+
+def _check_education(value: ConditionValue, own: Education, profile: Profile) -> Result:
+    wanted = value.levels[0]
+    name = _LEVEL_NAMES[wanted]
+    have, need = _ORDER.index(own.level), _ORDER.index(wanted)
+    higher = any(_ORDER.index(e.level) > need for e in profile.educations)
+    if value.mode == "at_least":
+        if have >= need:
+            return _MET, f"En az {name} isteniyor; diplomanız yeterli."
+        return _NOT_MET, f"En az {name} isteniyor."
+    if have == need:
+        if value.mode == "exactly" and higher:
+            return _NOT_MET, f"Yalnız {name} mezunları isteniyor; daha üst diplomanız var."
+        return _MET, f"{name.capitalize()} mezuniyeti isteniyor; diplomanız var."
+    if have > need:
+        if value.mode == "exactly":
+            return _NOT_MET, f"Yalnız {name} mezunları isteniyor."
+        return (
+            _UNKNOWN,
+            f"{name.capitalize()} isteniyor; üst diploma sayılıyor mu belli değil.",
+        )
+    return _NOT_MET, f"{name.capitalize()} mezuniyeti isteniyor."
+
+
+def _check_excluded(value: ConditionValue, profile: Profile) -> Result:
+    names = ", ".join(_LEVEL_NAMES[x] for x in value.levels)
+    if not profile.educations:
+        return _UNKNOWN, "Öğrenim bilginiz kayıtlı değil."
+    if any(e.level in value.levels for e in profile.educations):
+        return _NOT_MET, f"Şu mezuniyetlerin bulunmaması isteniyor: {names}."
+    lowest = min(_ORDER.index(x) for x in value.levels)
+    if any(_ORDER.index(e.level) > lowest for e in profile.educations):
+        return _UNKNOWN, f"{names} mezuniyeti istenmiyor; üst diplomanız için ilana bakın."
+    return _MET, f"İstenmeyen mezuniyet ({names}) sizde yok."
+
+
+def _check_department(value: ConditionValue, own: Education) -> Result:
+    if own.department and fold(own.department) in value.options:
+        return _MET, f"Bölümünüz ({own.department}) ilanda sayılıyor."
+    return _UNKNOWN, "İlan belirli bölümler istiyor; bölümünüzün uyup uymadığı okunmalı."
+
+
+def _check_kpss(
+    value: ConditionValue, profile: Profile, now: datetime, own: Education | None
+) -> Result:
+    if value.not_mandatory:
+        return _MET, "KPSS puanı zorunlu değil."
+    if not profile.kpss:
+        return _UNKNOWN, "KPSS sonucunuz kayıtlı değil."
+    types = value.options
+    if not types:
+        return _UNKNOWN, "İlan KPSS istiyor ama puan türünü belirtmiyor."
+    if own and len(types) > 1 and set(types) <= set(_DEGREE_TYPES.values()):
+        matching_type = _DEGREE_TYPES.get(own.level)
+        if matching_type in types:
+            types = [matching_type]
+    label = "/".join(types)
+    matching = [k for k in profile.kpss if k.type in types]
+    if not matching:
+        return _NOT_MET, f"KPSS {label} puanı isteniyor."
+    if value.exam_years:
+        years = "/".join(str(y) for y in value.exam_years)
+        undated = [k for k in matching if k.year is None]
+        matching = [k for k in matching if k.year in value.exam_years]
+        if not matching:
+            if undated:
+                return _UNKNOWN, f"İlan {years} KPSS istiyor; sonucunuzun yılı kayıtlı değil."
+            return _NOT_MET, f"İlan {years} yılı KPSS {label} sonucunu istiyor."
+    if value.minimum is not None:
+        matching = [k for k in matching if k.score >= value.minimum]
+        if not matching:
+            return _NOT_MET, f"KPSS {label} en az {value.minimum:g} puan isteniyor."
+    if not value.exam_years and all(k.year and now.year - k.year > 2 for k in matching):
+        return _UNKNOWN, "KPSS sonucunuz eski ve ilan sınav yılını belirtmiyor."
+    return _MET, f"KPSS {label} şartını sağlıyorsunuz."
+
+
+def _birthday(born: date, age: int) -> date:
+    try:
+        return born.replace(year=born.year + age)
+    except ValueError:  # born on 29 February
+        return date(born.year + age, 3, 1)
+
+
+def _check_age(value: ConditionValue, profile: Profile, structured: bool) -> Result:
+    born = profile.birth_date
+    if born is None:
+        return _UNKNOWN, "Doğum tarihiniz kayıtlı değil."
+    if value.born_on_or_after:
+        limit = f"{value.born_on_or_after:%d.%m.%Y}"
+        if born >= value.born_on_or_after:
+            return _MET, f"{limit} ve sonrası doğumlu olma şartını sağlıyorsunuz."
+        return _NOT_MET, f"{limit} ve sonrasında doğmuş olmak gerekiyor."
+    reference = value.reference_date
+    if reference is None:
+        return _UNKNOWN, "Yaşın hangi tarihe göre hesaplanacağı belli değil."
+    results: list[Result] = []
+    if value.maximum is not None:
+        age = int(value.maximum)
+        if structured:
+            # "up to 35" and "under 35" cannot be told apart from the number alone.
+            years = (
+                reference.year
+                - born.year
+                - ((reference.month, reference.day) < (born.month, born.day))
+            )
+            verdict = _NOT_MET if years > age else _UNKNOWN if years == age else _MET
+        else:
+            day = _birthday(born, age)
+            if day == reference:
+                verdict = _MET if value.boundary_inclusive else _UNKNOWN
+            else:
+                verdict = _NOT_MET if day < reference else _MET
+        results.append((verdict, f"Üst yaş sınırı {age} ({reference:%d.%m.%Y} itibarıyla)."))
+    if value.minimum is not None:
+        age = int(value.minimum)
+        day = _birthday(born, age)
+        verdict = _MET if day < reference else _UNKNOWN if day == reference else _NOT_MET
+        results.append((verdict, f"En az {age} yaşında olmak gerekiyor."))
+    return min(results, key=lambda result: _RANK[result[0]])
+
+
+def _check_military(value: ConditionValue, profile: Profile, structured: bool) -> Result:
+    status = profile.military_status
+    if structured:
+        return _UNKNOWN, "Askerlikle ilgili bir şart var."
+    if profile.gender == "female":
+        return _MET, "Askerlik şartı erkek adaylar içindir."
+    if status in value.options:
+        return _MET, "Askerlik durumunuz şartı sağlıyor."
+    if profile.gender is None or status is None:
+        return _UNKNOWN, "Cinsiyet veya askerlik durumunuz kayıtlı değil."
+    if status == "postponed" and UNCLEAR_POSTPONEMENT in value.options:
+        return _UNKNOWN, "Tecilli adayların kabul edilip edilmediği belli değil."
+    return _NOT_MET, "Askerlik durumunuz ilandaki şartı sağlamıyor."
+
+
+def _check_licence(value: ConditionValue, profile: Profile) -> Result:
+    held = set(profile.driving_licences)
+    wanted = set(value.options)
+    label = " veya ".join(value.options)
+    if not held:
+        return _UNKNOWN, "Ehliyet bilginiz kayıtlı değil."
+    if "*" in wanted or held & wanted:
+        return _MET, "İstenen sürücü belgesine sahipsiniz."
+    # A higher class may cover a lower one; that is not decided here.
+    higher = {"B": "BCD", "BE": "CD", "C": "C", "C1": "C", "D": "D", "D1": "D", "A2": "A"}
+    if any(h[0] in higher.get(w, w[0]) for w in wanted for h in held):
+        return _UNKNOWN, f"{label} sınıfı isteniyor; belgenizin yerine geçip geçmediği belli değil."
+    return _NOT_MET, f"{label} sınıfı sürücü belgesi isteniyor."
+
+
+def _check_language(value: ConditionValue, profile: Profile) -> Result:
+    for language in profile.languages:
+        exam = fold(language.exam or "")
+        if (
+            value.minimum is not None
+            and language.score is not None
+            and language.score >= value.minimum
+            and exam in {fold(x) for x in value.options}
+        ):
+            return _MET, "Yabancı dil puanınız yeterli."
+    return _UNKNOWN, "Yabancı dil şartı var; belgeniz ve eşdeğerliği kontrol edilmeli."
+
+
+def _check_ales(value: ConditionValue, profile: Profile, now: datetime) -> Result:
+    scores = [
+        a
+        for a in profile.ales
+        if not value.options or (a.type and fold(a.type).replace(" ", "_") in value.options)
+    ]
+    if not scores:
+        return _UNKNOWN, "İstenen ALES sonucunuz kayıtlı değil."
+    if value.minimum is None:
+        return _UNKNOWN, "ALES şartı var."
+    passing = [a for a in scores if a.score >= value.minimum]
+    if not passing:
+        return _NOT_MET, f"ALES en az {value.minimum:g} puan isteniyor."
+    if all(a.year and now.year - a.year > 4 for a in passing):
+        return _UNKNOWN, "ALES sonucunuzun geçerlilik süresi dolmuş olabilir."
+    return _MET, "ALES puanınız yeterli."
+
+
+def _check_experience(value: ConditionValue, profile: Profile) -> Result:
+    wanted = value.options[0] if value.options else None
+    years = sum(e.years for e in profile.experience if wanted and fold(e.field) == wanted)
+    if wanted and value.minimum is not None and years >= value.minimum:
+        return _MET, "Kayıtlı deneyiminiz yeterli."
+    return _UNKNOWN, "Deneyim şartı var; belgeleriniz kontrol edilmeli."
+
+
+def _check_quota(value: ConditionValue, profile: Profile) -> Result:
+    if value.options == ["engelli"]:
+        own, label = profile.disability, "Engelli"
+    else:
+        own, label = profile.former_convict, "Eski hükümlü"
+    if own is None:
+        return _UNKNOWN, f"{label} kontenjanı; durumunuz kayıtlı değil."
+    if own:
+        return _MET, f"{label} kontenjanı şartını sağlıyorsunuz."
+    return _NOT_MET, f"Kadro yalnız {label.lower()} adaylar içindir."
+
+
+def _check_one(
+    condition: Condition, profile: Profile, now: datetime, own: Education | None
+) -> Result:
+    value = condition.value
+    structured = condition.source == "structured"
+    match condition.kind:
+        case K.education:
+            if own is None:
+                return _UNKNOWN, "Öğrenim bilginiz kayıtlı değil."
+            return _check_education(value, own, profile)
+        case K.education_excluded:
+            return _check_excluded(value, profile)
+        case K.department:
+            if own is None:
+                return _UNKNOWN, "Öğrenim bilginiz kayıtlı değil."
+            return _check_department(value, own)
+        case K.kpss:
+            return _check_kpss(value, profile, now, own)
+        case K.age:
+            return _check_age(value, profile, structured)
+        case K.gender:
+            if profile.gender is None:
+                return _UNKNOWN, "Cinsiyet bilginiz kayıtlı değil."
+            if profile.gender in value.options:
+                return _MET, "Cinsiyet şartını sağlıyorsunuz."
+            label = "erkek" if value.options == ["male"] else "kadın"
+            return _NOT_MET, f"Yalnız {label} adaylar alınacak."
+        case K.military:
+            return _check_military(value, profile, structured)
+        case K.licence:
+            return _check_licence(value, profile)
+        case K.residence:
+            home = profile.residence_province
+            if home is None:
+                return _UNKNOWN, "İkamet iliniz kayıtlı değil."
+            if fold(home) in {fold(x) for x in value.options}:
+                return _MET, f"İkamet şartını sağlıyorsunuz ({home})."
+            return _NOT_MET, f"İkamet şartı: {', '.join(value.options)}."
+        case K.ales:
+            return _check_ales(value, profile, now)
+        case K.experience:
+            return _check_experience(value, profile)
+        case K.language:
+            return _check_language(value, profile)
+        case K.quota_type:
+            return _check_quota(value, profile)
+        case _:
+            if profile.general_conditions_confirmed_on:
+                return _MET, "Genel şartları sağladığınızı onayladınız."
+            return _UNKNOWN, "Genel şartları sağladığınız henüz onaylanmadı."
+
+
+# Each diploma is one alternative, judged together with its department and KPSS type.
+_PER_DIPLOMA = frozenset({K.education, K.department, K.kpss})
+
+
+def check(conditions: list[Condition], profile: Profile, now: datetime) -> list[Check]:
+    today = now.astimezone(ISTANBUL)
+    per_diploma = [i for i, c in enumerate(conditions) if c.kind in _PER_DIPLOMA]
+    diplomas: list[Education | None] = [*profile.educations] or [None]
+
+    def judged(own: Education | None) -> dict[int, Result]:
+        return {i: _check_one(conditions[i], profile, today, own) for i in per_diploma}
+
+    def strength(results: dict[int, Result]) -> tuple[int, int]:
+        ranks = [_RANK[verdict] for verdict, _ in results.values()]
+        return (min(ranks, default=2), sum(ranks))
+
+    best = max((judged(own) for own in diplomas), key=strength)
+    checks = []
+    for i, condition in enumerate(conditions):
+        verdict, reason = best[i] if i in best else _check_one(condition, profile, today, None)
+        if condition.source == "structured" and verdict == _NOT_MET:
+            reason += " Bu bilgi Kamu İK kaydından geliyor; resmî ilandan kontrol edin."
+        checks.append(Check(condition=condition, verdict=verdict, reason=reason))
+    return checks

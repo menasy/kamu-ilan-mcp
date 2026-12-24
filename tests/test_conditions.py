@@ -1,0 +1,380 @@
+from datetime import date, datetime
+
+import pytest
+
+from kamu_ilan_mcp.conditions import analyse, check, extract
+from kamu_ilan_mcp.models import (
+    ISTANBUL,
+    AlesScore,
+    ConditionKind,
+    Education,
+    EducationLevel,
+    Experience,
+    Job,
+    Kpss,
+    Language,
+    PlaceSet,
+    Position,
+    PositionDetails,
+    Profile,
+    SourceName,
+    Verdict,
+)
+from kamu_ilan_mcp.text import split_clauses
+
+NOW = datetime(2026, 12, 24, 12, 0, tzinfo=ISTANBUL)
+DEADLINE = datetime(2027, 1, 7, 23, 59, tzinfo=ISTANBUL)
+
+
+def make(
+    text="",
+    *,
+    job_text="",
+    source=SourceName.kariyer_kapisi,
+    structured=None,
+    closes_at=DEADLINE,
+    positions=1,
+):
+    items = [
+        Position(
+            id=f"{source.value}:1#{n}",
+            title="Büro Personeli",
+            text=text,
+            clauses=split_clauses(text, prefix=f"p{n}c"),
+            places=PlaceSet(provinces={"Ankara"}),
+            structured=structured or PositionDetails(),
+        )
+        for n in range(1, positions + 1)
+    ]
+    job = Job(
+        id=f"{source.value}:1",
+        source=source,
+        source_key="1",
+        institution="Kurum",
+        title="Personel Alımı",
+        official_url="https://example.test",
+        closes_at=closes_at,
+        text=job_text,
+        clauses=split_clauses(job_text),
+        positions=items,
+    )
+    return job, items[0]
+
+
+def verdicts(text, profile, **kwargs):
+    job, position = make(text, **kwargs)
+    return {c.condition.kind.value: c.verdict for c in check(extract(job, position), profile, NOW)}
+
+
+def overall(text, profile, **kwargs):
+    found = verdicts(text, profile, **kwargs).values()
+    if not found:
+        return None
+    if Verdict.not_met in found:
+        return Verdict.not_met
+    return Verdict.unknown if Verdict.unknown in found else Verdict.met
+
+
+def edu(*levels, department=None):
+    return [Education(level=EducationLevel(x), department=department) for x in levels]
+
+
+def born(value):
+    return Profile(birth_date=date.fromisoformat(value))
+
+
+def kpss(kind, score, year=None):
+    return Profile(kpss=[Kpss(type=kind, score=score, year=year)])
+
+
+CONFIRMED = Profile(general_conditions_confirmed_on=date(2026, 12, 1))
+EXAM_2027 = (
+    "1- Sınavın yapılacağı yılın Ocak ayının birinci günü itibarıyla otuz beş yaşını "
+    "doldurmamış olmak.\n2- 2027 yılında yapılacak giriş sınavına başvurmak."
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "profile", "expected"),
+    [
+        ("En az lise mezunu olmak.", Profile(educations=edu("lisans")), Verdict.met),
+        ("Lise mezunu olmak.", Profile(educations=edu("lisans")), Verdict.unknown),
+        (
+            "1- Lise mezunu olmak.\n2- Herhangi bir önlisans mezuniyeti bulunmamak.",
+            Profile(educations=edu("onlisans")),
+            Verdict.not_met,
+        ),
+        ("KPSS P93 en az 70", kpss("P93", 74), Verdict.met),
+        ("KPSS P93 en az 70", kpss("P3", 85), Verdict.not_met),
+        ("35 yaşını doldurmamış olmak.", born("1992-01-07"), Verdict.unknown),
+        ("35 yaşını doldurmamış olmak.", born("1992-01-06"), Verdict.not_met),
+        ("01.01.1992 ve daha sonra doğanlar", born("1991-12-31"), Verdict.not_met),
+        ("01.01.1992 ve daha sonra doğanlar", born("1992-01-01"), Verdict.met),
+        (EXAM_2027, born("1992-01-01"), Verdict.met),
+        (EXAM_2027, born("1991-12-31"), Verdict.not_met),
+        (
+            "2026 yılı KPSS (B) grubu P3 puan türünden en az 70 puan almış olmak.",
+            kpss("P3", 80, 2024),
+            Verdict.not_met,
+        ),
+        ("KPSS P3 en az 70", kpss("P3", 80, 2022), Verdict.unknown),
+        ("Kamu haklarından mahrum bulunmamak.", CONFIRMED, Verdict.met),
+        ("Kamu haklarından mahrum bulunmamak.", Profile(), Verdict.unknown),
+        ("B sınıfı sürücü belgesine sahip olmak.", Profile(), Verdict.unknown),
+        ("B veya E sınıfı", Profile(driving_licences=["E"]), Verdict.met),
+        ("Kadın adaylar", Profile(), Verdict.unknown),
+        (
+            "Ankara ilinde ikamet ediyor olmak.",
+            Profile(residence_province="Konya"),
+            Verdict.not_met,
+        ),
+        ("Tercihen İngilizce bilmek.", Profile(), None),
+    ],
+)
+def test_plan_outcomes(text, profile, expected):
+    assert overall(text, profile) == expected
+
+
+def test_structured_girmeyen_puani_sayilir_needs_no_kpss():
+    details = PositionDetails(kpss_requirement="girmeyen_puani_sayilir", kpss_min=70)
+    assert overall("", Profile(), source=SourceName.kamu_ik, structured=details) == Verdict.met
+
+
+def test_structured_quota_is_unknown_without_disability_information():
+    details = PositionDetails(quota_type="engelli")
+    assert overall("", Profile(), source=SourceName.kamu_ik, structured=details) == Verdict.unknown
+
+
+def test_structured_not_met_says_it_comes_from_kamu_ik():
+    details = PositionDetails(gender="female")
+    job, position = make(source=SourceName.kamu_ik, structured=details)
+    (result,) = check(extract(job, position), Profile(gender="male"), NOW)
+    assert result.verdict == Verdict.not_met
+    assert result.condition.source == "structured"
+    assert "Kamu İK" in result.reason
+    assert "resmî ilan" in result.reason
+
+
+@pytest.mark.parametrize("code", ["tamam", "tecil"])
+@pytest.mark.parametrize("status", ["completed", "exempt", "postponed", "not_completed", None])
+def test_kamu_ik_military_codes_are_never_decisive(code, status):
+    details = PositionDetails(military=code)
+    profile = Profile(gender="male", military_status=status)
+    assert overall("", profile, source=SourceName.kamu_ik, structured=details) == Verdict.unknown
+
+
+def test_not_stated_structured_fields_give_no_condition():
+    job, position = make(source=SourceName.kamu_ik)
+    assert extract(job, position) == []
+
+
+def test_compound_clause_is_checked_but_not_complete():
+    text = "En az lise mezunu olmak ve 5188 sayılı Kanuna göre güvenlik kartına sahip olmak."
+    found = analyse(text)
+    assert [c.kind for c in found.conditions] == [ConditionKind.education]
+    assert not found.complete
+    assert overall(text, Profile(educations=edu("ilkokul"))) == Verdict.not_met
+
+
+def test_compound_of_two_known_conditions_is_complete():
+    found = analyse("En az lise mezunu olmak ve Türkiye Cumhuriyeti vatandaşı olmak.")
+    assert {c.kind for c in found.conditions} == {
+        ConditionKind.education,
+        ConditionKind.citizenship,
+    }
+    assert found.complete
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Lise mezunu olmak veya 5 yıl deneyime sahip olmak.",
+        "En az lise mezunu olmak ve güvenlik kartı almak veya askerliğini güvenlikte yapmak.",
+        "Daha önce kamuda çalışanlar hariç 35 yaşını doldurmamış olmak.",
+        "Lise mezunu olmamak.",
+        "B sınıfı sürücü belgesine sahip olmak tercih sebebidir.",
+        "35 yaşından gün almamış olmak.",
+    ],
+)
+def test_unclear_sentences_stay_for_review(text):
+    found = analyse(text)
+    assert not found.complete
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Tercih Sebebi Nitelikler\n\n• En az lisans mezunu olmak.",
+        "Aşağıdaki şartlardan birine sahip olmak:\na) En az lisans mezunu olmak.\nb) Usta olmak.",
+        "a) En az lisans mezunu olmak veya\nb) En az lise mezunu olmak.",
+        "Kadın adaylar için;\na) En az lisans mezunu olmak.",
+        "Kadın adaylar:",
+    ],
+)
+def test_preferences_and_alternatives_never_reject(text):
+    profile = Profile(educations=edu("ortaokul"), gender="male")
+    assert overall(text, profile) is None
+
+
+def test_exception_elsewhere_drops_the_condition():
+    text = "1- 35 yaşını doldurmamış olmak.\n2- Kamuda çalışmakta olanlar için yaş şartı aranmaz."
+    assert overall(text, born("1970-01-01")) is None
+
+
+def test_conflicting_values_drop_the_kind():
+    text = "1- En az lisans mezunu olmak.\n2- En az lise mezunu olmak."
+    assert overall(text, Profile(educations=edu("ilkokul"))) is None
+
+
+SBB_TWO_ROWS = """GENEL ŞARTLAR
+a) Türkiye Cumhuriyeti vatandaşı olmak.
+UZMAN İÇİN ÖZEL ŞARTLAR
+a) En az lisans mezunu olmak.
+b) B sınıfı sürücü belgesine sahip olmak.
+DESTEK PERSONELİ İÇİN ÖZEL ŞARTLAR
+a) En az ön lisans mezunu olmak.
+"""
+
+
+@pytest.mark.parametrize("level", ["lise", "onlisans"])
+def test_announcement_with_several_positions_is_never_rejected_by_one_row(level):
+    profile = Profile(educations=edu(level), driving_licences=["M"])
+    result = verdicts(SBB_TWO_ROWS, profile, source=SourceName.sbb)
+    assert Verdict.not_met not in result.values()
+
+
+def test_sbb_general_section_still_counts():
+    text = "GENEL ŞARTLAR\na) 35 yaşını doldurmamış olmak."
+    assert overall(text, born("1980-01-01"), source=SourceName.sbb) == Verdict.not_met
+
+
+def test_sbb_general_condition_with_a_different_row_is_dropped():
+    text = (
+        "GENEL ŞARTLAR\na) 35 yaşını doldurmamış olmak.\n"
+        "ÖZEL ŞARTLAR\na) Uzman için 30 yaşından büyük olmamak, yaş şartı aranmaz."
+    )
+    assert overall(text, born("1980-01-01"), source=SourceName.sbb) is None
+
+
+def test_parent_text_of_a_multi_position_job_is_read_strictly():
+    parent = "Büro için:\na) En az lisans mezunu olmak."
+    job, position = make("", job_text=parent, positions=2)
+    assert extract(job, position) == []
+
+
+def test_each_diploma_is_checked_with_its_own_department():
+    text = "Üniversitelerin lisans düzeyinde Mimarlık bölümünden mezun olmak."
+    profile = Profile(
+        educations=[
+            Education(level=EducationLevel.lisans, department="İşletme"),
+            Education(level=EducationLevel.onlisans, department="Mimarlık"),
+        ]
+    )
+    assert overall(text, profile) == Verdict.unknown
+    profile.educations[0].department = "Mimarlık"
+    assert overall(text, profile) == Verdict.met
+
+
+def test_kpss_type_follows_the_diploma():
+    text = "KPSS P3, P93 veya P94 puan türünden en az 70 puan almış olmak."
+    profile = Profile(educations=edu("lisans"), kpss=[Kpss(type="P94", score=90)])
+    assert overall(text, profile) == Verdict.not_met
+    profile.educations.append(Education(level=EducationLevel.lise))
+    assert overall(text, profile) == Verdict.met
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        (
+            "Türk Ceza Kanununun 53 üncü maddesinde belirtilen süreler geçmiş olsa bile; "
+            "kasten işlenen bir suçtan dolayı bir yıl veya daha fazla süreyle hapis cezasına "
+            "mahkûm olmamak.",
+            ConditionKind.conviction,
+        ),
+        (
+            "Sosyal Güvenlik Kurumundan emeklilik, yaşlılık veya malullük aylığı almamak "
+            "(dul ve yetim aylığı hariç).",
+            ConditionKind.pension,
+        ),
+        ("2) Kamu haklarından mahrum olmamak,", ConditionKind.public_rights),
+        ("a) Türk vatandaşı olmak,", ConditionKind.citizenship),
+        (
+            "Erkek adaylar için askerlikle ilişiği bulunmamak (yapmış olmak, tecilli olmak "
+            "veya muaf olmak).",
+            ConditionKind.military,
+        ),
+        (
+            "Son başvuru tarihi itibarıyla 35 (otuz beş) yaşını doldurmamış olmak.",
+            ConditionKind.age,
+        ),
+        (
+            "2026 yılı KPSS P94 puanı türünden en az 60 (altmış) puan almış olmak.",
+            ConditionKind.kpss,
+        ),
+        ("B veya E sınıfı sürücü belgesine sahip olmak.", ConditionKind.licence),
+        ("Ortaöğretim (lise ve dengi) kurumlarından mezun olmak.", ConditionKind.education),
+        ("Cinsiyeti erkek olmak.", ConditionKind.gender),
+        ("En az 2 (iki) yıl deneyime sahip olmak.", ConditionKind.experience),
+        ("ALES'ten en az 70 puan almış olmak.", ConditionKind.ales),
+        ("YDS'den en az 50 puan almış olmak.", ConditionKind.language),
+    ],
+)
+def test_common_sentences_are_complete(text, kind):
+    found = analyse(text)
+    assert [c.kind for c in found.conditions] == [kind]
+    assert found.complete
+
+
+@pytest.mark.parametrize(
+    ("text", "profile", "expected"),
+    [
+        ("En az 2 yıl deneyime sahip olmak.", Profile(), Verdict.unknown),
+        (
+            "En az 2 yıl deneyime sahip olmak.",
+            Profile(experience=[Experience(field="x", years=1)]),
+            Verdict.unknown,
+        ),
+        (
+            "ALES'ten en az 70 puan almış olmak.",
+            Profile(ales=[AlesScore(score=60, year=2025)]),
+            Verdict.not_met,
+        ),
+        (
+            "YDS'den en az 50 puan almış olmak.",
+            Profile(languages=[Language(name="İngilizce", exam="YDS", score=60)]),
+            Verdict.met,
+        ),
+        (
+            "Askerliğini yapmış veya muaf olmak.",
+            Profile(gender="male", military_status="postponed"),
+            Verdict.not_met,
+        ),
+        ("Askerliğini yapmış veya muaf olmak.", Profile(gender="female"), Verdict.met),
+        (
+            "B sınıfı sürücü belgesine sahip olmak.",
+            Profile(driving_licences=["C"]),
+            Verdict.unknown,
+        ),
+        (
+            "B sınıfı sürücü belgesine sahip olmak.",
+            Profile(driving_licences=["A2"]),
+            Verdict.not_met,
+        ),
+    ],
+)
+def test_checks(text, profile, expected):
+    assert overall(text, profile) == expected
+
+
+def test_age_without_deadline_is_unknown():
+    assert overall("35 yaşını doldurmamış olmak.", born("1960-01-01"), closes_at=None) == (
+        Verdict.unknown
+    )
+
+
+def test_reasons_are_turkish_and_present():
+    job, position = make("En az lise mezunu olmak.")
+    (result,) = check(extract(job, position), Profile(), NOW)
+    assert result.reason
+    assert result.condition.clause_id == "p1c1"
