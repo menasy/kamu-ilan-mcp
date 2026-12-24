@@ -151,6 +151,27 @@ async def test_connection_error_is_not_retried():
 
 
 @pytest.mark.anyio
+async def test_a_dropped_connection_is_tried_again():
+    dropped = httpx.RemoteProtocolError("Server disconnected without sending a response.")
+    handler, seen = counting(dropped, ok(b"done"))
+    async with make(handler) as client:
+        assert (await client.request("GET", SBB)).content == b"done"
+    handler, seen = counting(dropped)
+    async with make(handler) as client:
+        assert (await error_of(client, SBB)).kind == "network"
+    assert len(seen) == 3
+
+
+@pytest.mark.anyio
+async def test_a_dropped_connection_does_not_repeat_a_post():
+    handler, seen = counting(httpx.RemoteProtocolError("dropped"))
+    async with make(handler) as client:
+        with pytest.raises(SourceError):
+            await client.request("POST", SBB)
+    assert len(seen) == 1
+
+
+@pytest.mark.anyio
 async def test_missing_page_reports_a_changed_site():
     handler, seen = counting((404, {}, b"<html>404</html>"))
     async with make(handler) as client:

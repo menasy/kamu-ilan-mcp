@@ -24,6 +24,8 @@ ALLOWED_HOSTS = frozenset(
         "kariyerkapisi.gov.tr",
         "api.kariyerkapisi.gov.tr",
         "www.kamuik.com",
+        "osym.gov.tr",
+        "dokuman.osym.gov.tr",
     }
 )
 MAX_BYTES = 20 * 1024 * 1024
@@ -132,7 +134,11 @@ class PoliteClient:
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
             # Output defangs "www.", which would read as "www .kamuik.com".
             name = host.removeprefix("www.")
-            raise SourceError("network", f"{name} adresine bağlanılamadı.") from error
+            failure = SourceError("network", f"{name} adresine bağlanılamadı.")
+            # A server may close a connection it kept open; reading again is safe.
+            if isinstance(error, httpx.RemoteProtocolError) and request.method == "GET":
+                raise _Retryable(failure) from error
+            raise failure from error
         finally:
             self._finished[host] = self._clock()
         if response.status_code >= 500:
