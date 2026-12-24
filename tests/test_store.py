@@ -1,0 +1,298 @@
+import sqlite3
+import stat
+import subprocess
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from kamu_ilan_mcp.models import (
+    ISTANBUL,
+    ClauseReview,
+    Goal,
+    Job,
+    Position,
+    Profile,
+    Review,
+    SourceName,
+    TrackState,
+    Verdict,
+)
+from kamu_ilan_mcp.store import Store, default_db_path
+
+NOW = datetime(2026, 12, 24, 12, 0, tzinfo=ISTANBUL)
+KK = SourceName.kariyer_kapisi
+
+
+def job(key: str, source: SourceName = KK, **changes: object) -> Job:
+    ident = f"{source.value}:{key}"
+    return Job(
+        id=ident,
+        source=source,
+        source_key=key,
+        institution="Kurum",
+        title=f"İlan {key}",
+        official_url="https://kariyerkapisi.gov.tr/x",
+        closes_at=NOW + timedelta(days=7),
+        positions=[Position(id=f"{ident}#1", title="Kadro")],
+        fingerprint=f"fp-{key}",
+    ).model_copy(update=changes)
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Path:
+    return tmp_path / "data" / "kamu.sqlite3"
+
+
+@pytest.fixture
+def store(path: Path) -> Store:
+    return Store(path)
+
+
+def test_profile_survives_reopen(path: Path) -> None:
+    profile = Profile(birth_date=date(1995, 3, 1), driving_licences=["B"], facts={"5188": "yok"})
+    first = Store(path)
+    assert first.get_profile() == Profile()
+    first.save_profile(profile)
+    first.close()
+    assert Store(path).get_profile() == profile
+
+
+def test_two_connections_do_not_lose_different_goals(path: Path) -> None:
+    first, second = Store(path), Store(path)
+    first.save_goal(Goal(id="a", name="Temizlik"))
+    second.save_goal(Goal(id="b", name="Muhasebe"))
+    assert [g.name for g in first.list_goals()] == ["Temizlik", "Muhasebe"]
+    assert [g.name for g in second.list_goals()] == ["Temizlik", "Muhasebe"]
+
+
+_WRITER = """
+import sys
+from kamu_ilan_mcp.models import Goal
+from kamu_ilan_mcp.store import Store
+store = Store(__import__("pathlib").Path(sys.argv[1]))
+for n in range(25):
+    store.save_goal(Goal(id=f"{sys.argv[2]}{n}", name="x"))
+"""
+
+
+def test_two_processes_can_create_and_write_the_same_database(path: Path) -> None:
+    writers = [
+        subprocess.Popen([sys.executable, "-c", _WRITER, str(path), name])  # noqa: S603
+        for name in ("a", "b", "c")
+    ]
+    assert [w.wait(timeout=60) for w in writers] == [0, 0, 0]
+    assert len(Store(path).list_goals()) == 75
+
+
+def test_goal_is_updated_in_place_and_deleted(store: Store) -> None:
+    store.save_goal(Goal(id="a", name="Eski"))
+    store.save_goal(Goal(id="b", name="İki"))
+    store.save_goal(Goal(id="a", name="Yeni"))
+    assert [g.name for g in store.list_goals()] == ["Yeni", "İki"]
+    assert store.delete_goal("a") is True
+    assert store.delete_goal("a") is False
+    assert [g.id for g in store.list_goals()] == ["b"]
+
+
+def test_only_one_process_gets_sync_lease(path: Path) -> None:
+    first, second = Store(path), Store(path)
+    assert not first.sync_running(NOW)
+    assert first.try_sync_lease("one", NOW, 60)
+    assert not second.try_sync_lease("two", NOW + timedelta(seconds=59), 60)
+    assert second.sync_running(NOW)
+    assert first.try_sync_lease("one", NOW + timedelta(seconds=30), 60)  # renewal
+    assert not second.try_sync_lease("two", NOW + timedelta(seconds=89), 60)
+    assert second.try_sync_lease("two", NOW + timedelta(seconds=90), 60)
+
+
+def test_only_the_owner_releases_the_lease(store: Store) -> None:
+    assert store.try_sync_lease("one", NOW, 60)
+    store.release_sync_lease("two")
+    assert store.sync_running(NOW)
+    store.release_sync_lease("one")
+    assert not store.sync_running(NOW)
+
+
+def test_delete_user_data_keeps_public_jobs(store: Store) -> None:
+    store.upsert_jobs(KK, [job("1")], True, NOW)
+    store.save_profile(Profile(residence_province="Ankara"))
+    store.save_goal(Goal(name="x"))
+    store.set_tracking(f"{KK.value}:1", TrackState.saved, "not", NOW)
+    store.mark_seen([f"{KK.value}:1"], NOW)
+    store.save_review(Review(position_id="p", profile_hash="h", text_version="v", answers=[]))
+    expected = {"profile": 1, "goals": 1, "tracking": 1, "seen": 1, "reviews": 1}
+    assert store.user_data_counts() == expected
+    assert store.delete_user_data() == expected
+    assert store.user_data_counts() == dict.fromkeys(expected, 0)
+    assert store.get_profile() == Profile()
+    assert store.list_goals() == []
+    assert store.list_tracking() == []
+    assert store.seen_ids() == set()
+    assert store.get_review("p", "h", "v") is None
+    assert [j.source_key for j in store.list_jobs()] == ["1"]
+
+
+def test_deleted_profile_is_not_left_in_the_files(store: Store, path: Path) -> None:
+    store.save_profile(Profile(facts={"ek": "gizli-cevap-7319"}))
+    store.delete_user_data()
+    for file in path.parent.iterdir():
+        assert b"gizli-cevap-7319" not in file.read_bytes(), file.name
+
+
+def test_database_file_mode_is_0600(store: Store, path: Path) -> None:
+    store.save_goal(Goal(name="x"))
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    files = list(path.parent.iterdir())
+    assert path in files
+    for file in files:
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600, file.name
+
+
+def test_existing_loose_permissions_are_tightened(path: Path) -> None:
+    path.parent.mkdir(mode=0o755)
+    path.touch(mode=0o644)
+    Store(path)
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_schema_is_versioned_and_newer_files_are_refused(path: Path) -> None:
+    Store(path).close()
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        db.execute("PRAGMA user_version=99")
+    db.close()
+    with pytest.raises(RuntimeError):
+        Store(path)
+
+
+def test_default_path_follows_the_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("KAMU_ILAN_DATA_DIR", str(tmp_path))
+    assert default_db_path() == tmp_path / "kamu.sqlite3"
+    monkeypatch.delenv("KAMU_ILAN_DATA_DIR")
+    assert default_db_path().parts[-2:] == ("kamu-ilan-mcp", "kamu.sqlite3")
+
+
+def test_upsert_saves_and_replaces_jobs(store: Store) -> None:
+    store.upsert_jobs(KK, [job("1"), job("2")], False, NOW)
+    later = NOW + timedelta(hours=2)
+    store.upsert_jobs(KK, [job("1", title="Yeni", fingerprint="fp-new")], False, later)
+    saved = store.get_job(f"{KK.value}:1")
+    assert saved is not None
+    assert (saved.title, saved.fetched_at, saved.missing) == ("Yeni", later, False)
+    assert [j.source_key for j in store.list_jobs()] == ["1", "2"]
+    assert store.fingerprints(KK) == {"1": "fp-new", "2": "fp-2"}
+    assert store.fingerprints(SourceName.sbb) == {}
+    assert store.get_job("yok") is None
+
+
+def test_upsert_refuses_another_sources_job(store: Store) -> None:
+    with pytest.raises(ValueError, match="sbb"):
+        store.upsert_jobs(KK, [job("1", SourceName.sbb)], False, NOW)
+    assert store.list_jobs() == []
+
+
+def test_position_is_found_by_id(store: Store) -> None:
+    store.upsert_jobs(KK, [job("1")], False, NOW)
+    found = store.get_position(f"{KK.value}:1#1")
+    assert found is not None
+    assert (found[0].source_key, found[1].title) == ("1", "Kadro")
+    assert store.get_position(f"{KK.value}:1#9") is None
+    assert store.get_position("yok") is None
+
+
+def test_job_is_missing_after_two_complete_lists_without_it(store: Store) -> None:
+    ident = f"{KK.value}:1"
+    store.upsert_jobs(KK, [job("1"), job("2")], True, NOW)
+    store.upsert_jobs(SourceName.sbb, [job("9", SourceName.sbb)], True, NOW)
+    assert store.mark_missing(KK, {"2"}, NOW) == []
+    assert [j.source_key for j in store.list_jobs()] == ["1", "2", "9"]
+    assert store.mark_missing(KK, {"2"}, NOW) == [ident]
+    assert store.mark_missing(KK, {"2"}, NOW) == []
+    assert [j.source_key for j in store.list_jobs()] == ["2", "9"]
+    assert len(store.list_jobs(include_missing=True)) == 3
+    gone = store.get_job(ident)
+    assert gone is not None
+    assert gone.missing
+    store.mark_missing(KK, {"1", "2"}, NOW)  # listed again
+    assert len(store.list_jobs()) == 3
+
+
+def test_one_absence_is_forgotten_when_the_job_returns(store: Store) -> None:
+    store.upsert_jobs(KK, [job("1")], True, NOW)
+    store.upsert_jobs(KK, [], True, NOW)
+    store.upsert_jobs(KK, [job("1")], True, NOW)
+    store.upsert_jobs(KK, [], True, NOW)
+    assert len(store.list_jobs()) == 1
+    store.upsert_jobs(KK, [], True, NOW)
+    assert store.list_jobs() == []
+
+
+def test_partial_upsert_never_counts_absence(store: Store) -> None:
+    store.upsert_jobs(KK, [job("1")], False, NOW)
+    store.upsert_jobs(KK, [], False, NOW)
+    store.upsert_jobs(KK, [], False, NOW)
+    assert len(store.list_jobs()) == 1
+
+
+def test_tracking_stores_a_snapshot(store: Store) -> None:
+    ident = f"{KK.value}:1"
+    store.upsert_jobs(KK, [job("1")], False, NOW)
+    saved = store.set_tracking(ident, TrackState.applied, "gönderildi", NOW)
+    assert (saved.deadline, saved.cancelled) == (NOW + timedelta(days=7), False)
+    store.upsert_jobs(KK, [job("1", cancelled=True, closes_at=None)], False, NOW)
+    assert store.list_tracking() == [saved]
+    moved = NOW + timedelta(days=9)
+    store.acknowledge_tracking(ident, moved, True)
+    [updated] = store.list_tracking()
+    assert (updated.deadline, updated.cancelled, updated.note) == (moved, True, "gönderildi")
+    store.set_tracking(ident, TrackState.concluded, "", NOW)
+    [again] = store.list_tracking()
+    assert (again.state, again.deadline, again.cancelled) == (TrackState.concluded, None, True)
+
+
+def test_tracking_an_unknown_job_fails(store: Store) -> None:
+    with pytest.raises(KeyError):
+        store.set_tracking("yok", TrackState.saved, "", NOW)
+
+
+def test_seen_ids_accumulate(store: Store) -> None:
+    store.mark_seen(["a", "b"], NOW)
+    store.mark_seen(["b", "c"], NOW)
+    assert store.seen_ids() == {"a", "b", "c"}
+
+
+def test_review_is_bound_to_position_profile_and_text(store: Store) -> None:
+    review = Review(
+        position_id="p",
+        profile_hash="h",
+        text_version="v",
+        answers=[ClauseReview(clause_id="c1", verdict=Verdict.met)],
+        saved_at=NOW,
+    )
+    store.save_review(review)
+    store.save_review(review)
+    assert store.get_review("p", "h", "v") == review
+    assert store.get_review("p", "other", "v") is None
+    assert store.get_review("p", "h", "other") is None
+    assert store.get_review("q", "h", "v") is None
+
+
+def test_first_alias_wins(store: Store) -> None:
+    assert store.resolve_alias("sbb:1") == "sbb:1"
+    store.save_alias("sbb:1", "kariyer_kapisi:1")
+    store.save_alias("sbb:1", "kamu_ik:5")
+    assert store.resolve_alias("sbb:1") == "kariyer_kapisi:1"
+
+
+def test_source_health_keeps_last_success(store: Store) -> None:
+    assert store.source_health() == []
+    store.record_source(KK, True, None, NOW, 3)
+    later = NOW + timedelta(hours=1)
+    store.record_source(KK, False, "changed", later, 4)
+    [health] = store.source_health()
+    assert (health.name, health.ok, health.error, health.unread) == (KK, False, "changed", 4)
+    assert (health.last_success, health.last_attempt) == (NOW, later)
