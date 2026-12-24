@@ -139,6 +139,7 @@ SORT_LABELS = {"best": "en uygun önce", "deadline": "son güne göre", "newest"
 PROFILE_LABELS = {
     "educations": "Öğrenim",
     "kpss": "KPSS",
+    "kpss_none": "KPSS puanım yok",
     "birth_date": "Doğum tarihi",
     "residence_province": "İkamet ili",
     "residence_district": "İkamet ilçesi",

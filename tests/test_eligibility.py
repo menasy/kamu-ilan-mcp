@@ -38,6 +38,7 @@ from kamu_ilan_mcp.models import (
     Status,
     Verdict,
 )
+from kamu_ilan_mcp.render import describe_profile
 from kamu_ilan_mcp.store import Store
 from kamu_ilan_mcp.text import split_clauses
 
@@ -1065,3 +1066,117 @@ def test_a_server_rejection_says_nothing_about_the_guide():
     job, position, checks = judged(["3249"], unwilling)
     found = final_status(job, position, unwilling, checks, None)
     assert found.status == Status.not_eligible and not set(found.reasons) & set(GUIDE_NOTES)
+
+
+# --- a person who says they have no KPSS score ----------------------------------
+
+NO_SCORE = Profile(
+    educations=[Education(level=EducationLevel.lisans)],
+    kpss_none=True,
+    general_conditions_confirmed_on=date(2026, 12, 1),
+)
+NOT_TOLD = NO_SCORE.model_copy(update={"kpss_none": False})
+
+
+def kamu_ik_row(**details):
+    position = Position(
+        id="kamu_ik:1#1", title="Büro Personeli", structured=PositionDetails(**details)
+    )
+    job = Job(
+        id="kamu_ik:1",
+        source=SourceName.kamu_ik,
+        source_key="1",
+        institution="Kurum",
+        title="Alım",
+        official_url="https://example.test",
+        positions=[position],
+    )
+    return job, position
+
+
+def status_and_checks(job, position, profile):
+    checks = check(extract(job, position), profile, NOW)
+    found = final_status(job, position, profile, checks, None)
+    return found, [c for c in checks if c.verdict == Verdict.not_met]
+
+
+def test_saying_no_score_is_not_the_same_as_not_telling():
+    job, position = kamu_ik_row(kpss_requirement="gerekli", kpss_types=["P3"])
+    silent, _ = status_and_checks(job, position, NOT_TOLD)
+    assert silent.status == Status.maybe and "kpss" in silent.missing_profile_fields
+    told, failed = status_and_checks(job, position, NO_SCORE)
+    assert told.status == Status.not_eligible
+    assert failed[0].reason.startswith("KPSS puanınız yok; bu kadro için KPSS P3 puanı gerekiyor.")
+    assert "kpss" not in told.missing_profile_fields
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"kpss_requirement": "gerekmez"},
+        {"kpss_requirement": "gerekmez", "kpss_types": ["P3"]},
+        {"kpss_requirement": "girmeyen_puani_sayilir", "kpss_types": ["P3"], "kpss_min": 70},
+        {"kpss_requirement": "belirtilmemis"},
+        {"kpss_requirement": "belirtilmemis", "kpss_types": ["P3"]},
+        {"kpss_requirement": "belirsiz", "kpss_min": 70},
+        {"kpss_types": ["P3"]},
+        {},
+    ],
+)
+def test_no_score_never_rejects_where_the_requirement_is_not_clear(details):
+    job, position = kamu_ik_row(**details)
+    found, failed = status_and_checks(job, position, NO_SCORE)
+    assert found.status != Status.not_eligible and not failed
+    assert "kpss" not in found.missing_profile_fields
+
+
+@pytest.mark.parametrize(
+    ("text", "rejected"),
+    [
+        ("KPSS P3 puan türünden en az 70 puan almış olmak.", True),
+        ("KPSS puanı olmayanlar 60 puan almış sayılacaktır.", False),
+        ("KPSS sonucu ile ilgili hususlar kılavuzda belirtilmiştir.", False),
+    ],
+)
+def test_no_score_against_an_announcement_sentence(text, rejected):
+    job = make(f"1- {text}", parent="")
+    found, _ = status_and_checks(job, job.positions[0], NO_SCORE)
+    assert (found.status == Status.not_eligible) == rejected
+
+
+def test_no_score_rejects_a_placement_table_row():
+    job, position, checks = judged(
+        ["3249"], PROGRAMMER.model_copy(update={"kpss": [], "kpss_none": True})
+    )
+    found = final_status(job, position, PROGRAMMER, checks, None)
+    assert found.status == Status.not_eligible
+    assert any("KPSS P93 puanı gerekiyor" in r for r in found.reasons)
+
+
+def test_a_score_added_later_clears_the_statement():
+    later = Profile.model_validate(NO_SCORE.model_dump() | {"kpss": [{"type": "P3", "score": 75}]})
+    assert later.kpss_none is False
+    # The default is not stored or hashed, so older reviews stay valid.
+    assert "kpss_none" not in Profile().model_dump()
+    assert Profile.model_validate_json(NO_SCORE.model_dump_json()).kpss_none is True
+    assert any("KPSS puanım yok" in line for line in describe_profile(NO_SCORE))
+
+
+@pytest.mark.parametrize(
+    ("title", "certificate", "warned"),
+    [
+        ("Koruma ve Güvenlik Görevlisi (Silahlı)", "Özel güvenlik kimlik kartı (silahsız)", True),
+        ("Koruma ve Güvenlik Görevlisi (Silahlı)", "Özel güvenlik kimlik kartı (silahlı)", False),
+        ("Güvenlik Görevlisi (Silahlı/Silahsız)", "Silahsız özel güvenlik kimlik kartı", False),
+        ("Güvenlik Görevlisi", "Silahsız özel güvenlik kimlik kartı", False),
+    ],
+)
+def test_an_unarmed_card_is_pointed_out_on_an_armed_post(title, certificate, warned):
+    job = make("1- Kamu haklarından mahrum bulunmamak.", parent="")
+    position = job.positions[0].model_copy(update={"title": title})
+    plain = Profile(general_conditions_confirmed_on=date(2026, 12, 1))
+    carded = plain.model_copy(update={"certificates": [certificate]})
+    without, _ = status_and_checks(job, position, plain)
+    found, _ = status_and_checks(job, position, carded)
+    assert found.status == without.status
+    assert any("silahsız" in r for r in found.reasons) == warned

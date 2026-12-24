@@ -416,6 +416,9 @@ def _check_input(model: BaseModel) -> None:
 class Profile(_UserModel):
     educations: list[Education] = Field(default_factory=list)
     kpss: list[Kpss] = Field(default_factory=list)
+    # The user said they have no score; an empty list alone means "not told". Left out
+    # while false, so stored profiles and their review hashes do not change.
+    kpss_none: bool = Field(default=False, exclude_if=lambda value: not value)
     birth_date: date | None = None
     residence_province: str | None = None
     residence_district: str | None = None
@@ -446,6 +449,8 @@ class Profile(_UserModel):
 
     @model_validator(mode="after")
     def _safe(self, info: ValidationInfo) -> "Profile":
+        if self.kpss:
+            self.kpss_none = False
         if _is_stored(info):
             return self
         from .text import fold  # text imports this module
@@ -547,6 +552,8 @@ class ConditionValue(BaseModel):
     born_on_or_after: date | None = None
     boundary_inclusive: bool = False  # birthday on the reference date is still accepted
     not_mandatory: bool = False  # "girmeyen puani sayilir"
+    # A structured KPSS entry that does not clearly require a score.
+    not_stated: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class Condition(BaseModel):

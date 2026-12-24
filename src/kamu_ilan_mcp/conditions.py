@@ -1028,7 +1028,12 @@ def _from_structured(details: PositionDetails, deadline: date | None) -> list[Co
     elif requirement != "gerekmez" and (
         requirement == "gerekli" or details.kpss_types or details.kpss_min is not None
     ):
-        add(K.kpss, options=[kpss_code(t) for t in details.kpss_types], minimum=details.kpss_min)
+        add(
+            K.kpss,
+            options=[kpss_code(t) for t in details.kpss_types],
+            minimum=details.kpss_min,
+            not_stated=requirement != "gerekli",
+        )
     minimum, maximum = age_limit(details.age_min), age_limit(details.age_max)
     if minimum is not None or maximum is not None:
         add(K.age, minimum=minimum, maximum=maximum, reference_date=deadline)
@@ -1304,9 +1309,15 @@ def _check_kpss(
 ) -> Result:
     if value.not_mandatory:
         return _MET, "KPSS puanı zorunlu değil."
-    if not profile.kpss:
-        return _UNKNOWN, "KPSS sonucunuz kayıtlı değil."
     types = [kpss_code(t) for t in value.options]
+    if not profile.kpss:
+        if not profile.kpss_none:
+            return _UNKNOWN, "KPSS sonucunuz kayıtlı değil."
+        if value.not_stated:
+            return _UNKNOWN, "Bu kadroda KPSS şartı net değil; resmî ilandan kontrol edin."
+        if own and _DEGREE_TYPES.get(own.level) in types:
+            types = [_DEGREE_TYPES[own.level]]
+        return _NOT_MET, _no_score("/".join(types))
     if not types:
         return _UNKNOWN, "İlan KPSS istiyor ama puan türünü belirtmiyor."
     if own and len(types) > 1 and set(types) <= set(_DEGREE_TYPES.values()):
@@ -1332,6 +1343,11 @@ def _check_kpss(
     if not value.exam_years and all(k.year and now.year - k.year > 2 for k in matching):
         return _UNKNOWN, "KPSS sonucunuz eski ve ilan sınav yılını belirtmiyor."
     return _MET, f"KPSS {label} şartını sağlıyorsunuz."
+
+
+def _no_score(label: str) -> str:
+    needed = f"KPSS {label}".rstrip()
+    return f"KPSS puanınız yok; bu kadro için {needed} puanı gerekiyor."
 
 
 def _birthday(born: date, age: int) -> date:
@@ -1485,6 +1501,8 @@ def _check_code_fact(
     if tag == "kpss":
         if not rest:
             return _UNKNOWN, "Bu kadro KPSS puanıyla yerleştirme; puan türü okunamadı."
+        if profile.kpss_none and not profile.kpss:
+            return _NOT_MET, _no_score(rest[0])
         verdict, reason = _check_kpss(ConditionValue(options=rest), profile, now, None)
         if verdict == _MET:
             return _MET, reason
@@ -1637,6 +1655,11 @@ def check(
         return (min(ranks, default=2), sum(ranks))
 
     best = max((judged(own) for own in diplomas), key=strength)
+    # A sentence nobody could read, or one that lets them in, keeps "no score" open.
+    doubtful = any(
+        c.kind == K.kpss and (c.value.options == [UNCLEAR] or c.value.not_mandatory)
+        for c in conditions
+    )
     checks = []
     for i, condition in enumerate(conditions):
         code = code_of(condition)
@@ -1648,6 +1671,11 @@ def check(
             verdict, reason = _check_code_fact(condition, profile, today, diplomas)
         else:
             verdict, reason = best[i] if i in best else _check_one(condition, profile, today, None)
+        if condition.kind == K.kpss and verdict == _NOT_MET and doubtful and not profile.kpss:
+            verdict, reason = (
+                _UNKNOWN,
+                "İlandaki KPSS ifadeleri net değil; resmî ilandan kontrol edin.",
+            )
         if condition.source == "structured" and not code and verdict == _NOT_MET:
             reason += " Bu bilgi Kamu İK kaydından geliyor; resmî ilandan kontrol edin."
         checks.append(Check(condition=condition, verdict=verdict, reason=reason))

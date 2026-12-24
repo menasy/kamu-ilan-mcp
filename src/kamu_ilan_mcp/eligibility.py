@@ -542,6 +542,24 @@ def _missing_field(condition: Condition, profile: Profile) -> str | None:
     return name if value is None or value == [] else None
 
 
+_ARMED = re.compile(r"\bsilahli\b(?! kuvvet)")
+
+
+def _unarmed_card(job: Job, position: Position, profile: Profile) -> str | None:
+    """An armed post, and the only security card on record is the unarmed one."""
+    cards = [f for c in profile.certificates if "guvenlik" in (f := fold(c))]
+    if not any("silahsiz" in c for c in cards) or any(_ARMED.search(c) for c in cards):
+        return None
+    codes = {f"k{code}" for code in position.codes}
+    written = [fold(c.text) for c in position.clauses if c.id in codes]
+    said = [fold(position.title), *(t for t in written if "guvenlik" in t)]
+    if not any(_ARMED.search(t) and "silahsiz" not in t for t in said):
+        return None
+    return (
+        "Bu kadro silahlı güvenlik görevi; kayıtlı belgeniz “silahsız”, uygunluğunu kontrol edin."
+    )
+
+
 def _quoted(texts: dict[str, str], clause_id: str | None, reason: str) -> str:
     text = texts.get(clause_id or "")
     return reason if text is None else f"{reason} İlandaki cümle: “{text}”"
@@ -564,7 +582,13 @@ def final_status(
         }
     )
 
+    if profile.kpss_none:  # they have told us: there is nothing to add
+        missing = [name for name in missing if name != "kpss"]
+    warning = _unarmed_card(job, position, profile)
+
     def result(status: Status, by: str, reasons: list[str]) -> Eligibility:
+        if warning and status != Status.not_eligible:
+            reasons = [warning, *reasons]
         return Eligibility.model_validate(
             {
                 "status": status,
