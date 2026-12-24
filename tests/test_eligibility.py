@@ -1,0 +1,256 @@
+from datetime import date, datetime
+
+import pytest
+
+from kamu_ilan_mcp.conditions import check, extract
+from kamu_ilan_mcp.eligibility import (
+    clauses_to_review,
+    expand_groups,
+    final_status,
+    load_review,
+    save_review,
+    text_version_of,
+)
+from kamu_ilan_mcp.models import (
+    ISTANBUL,
+    ClauseReview,
+    Education,
+    EducationLevel,
+    Job,
+    Position,
+    Profile,
+    ReviewGroup,
+    SourceName,
+    Status,
+    Verdict,
+)
+from kamu_ilan_mcp.store import Store
+from kamu_ilan_mcp.text import split_clauses
+
+NOW = datetime(2026, 12, 24, 12, 0, tzinfo=ISTANBUL)
+PARENT = "1- Vardiyalı çalışabilmek."
+TEXT = "1- En az lise mezunu olmak.\n2- Seyahate engeli bulunmamak."
+PROFILE = Profile(educations=[Education(level=EducationLevel.lisans)])
+
+
+def make(text=TEXT, *, parent=PARENT, source=SourceName.kariyer_kapisi, status="ok", count=1):
+    positions = [
+        Position(
+            id=f"{source.value}:1#{n}",
+            title="Büro Personeli",
+            text=text,
+            clauses=split_clauses(text, prefix=f"p{n}c"),
+        )
+        for n in range(1, count + 1)
+    ]
+    return Job(
+        id=f"{source.value}:1",
+        source=source,
+        source_key="1",
+        institution="Kurum",
+        title="Alım",
+        official_url="https://example.test",
+        closes_at=datetime(2027, 1, 7, 23, 59, tzinfo=ISTANBUL),
+        text=parent,
+        clauses=split_clauses(parent),
+        positions=positions,
+        text_status=status,
+    )
+
+
+@pytest.fixture
+def store(tmp_path):
+    value = Store(tmp_path / "db.sqlite3")
+    yield value
+    value.close()
+
+
+def answers(*pairs):
+    return [
+        ClauseReview(clause_id=ident, verdict=Verdict(v), reason="gerekçe") for ident, v in pairs
+    ]
+
+
+def save(store, job, given, profile=PROFILE, position=0, version=None):
+    target = job.positions[position]
+    return save_review(
+        store,
+        job,
+        target,
+        profile,
+        version or text_version_of(job, target),
+        given,
+        now=NOW,
+    )
+
+
+def status_of(store, job, profile=PROFILE, position=0):
+    target = job.positions[position]
+    checks = check(extract(job, target), profile, NOW)
+    review = load_review(store, job, target, profile)
+    return final_status(job, target, profile, checks, review)
+
+
+GOOD = answers(("c1", "met"), ("p1c2", "met"))
+
+
+def test_fully_checked_clauses_are_not_sent_again():
+    job = make()
+    checks = check(extract(job, job.positions[0]), PROFILE, NOW)
+    found = clauses_to_review(job, job.positions[0], checks)
+    assert [c.id for c in found.review] == ["c1", "p1c2"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "En az lise mezunu olmak ve güvenlik kartına sahip olmak.",
+        "Tercih Sebebi Nitelikler\n\n• En az lise mezunu olmak.",
+    ],
+)
+def test_partly_checked_clauses_stay_in_review(text):
+    job = make(text, parent="")
+    checks = check(extract(job, job.positions[0]), PROFILE, NOW)
+    found = clauses_to_review(job, job.positions[0], checks)
+    assert job.positions[0].clauses[-1].id in [c.id for c in found.review]
+
+
+def test_unknown_server_check_keeps_the_clause_in_review():
+    job = make("En az lise mezunu olmak.", parent="")
+    checks = check(extract(job, job.positions[0]), Profile(), NOW)
+    assert [c.id for c in clauses_to_review(job, job.positions[0], checks).review] == ["p1c1"]
+
+
+def test_procedural_sections_are_separate_but_hidden_conditions_stay():
+    text = (
+        "GENEL ŞARTLAR\n1- Seyahate engeli bulunmamak.\n"
+        "BAŞVURU ŞEKLİ VE TARİHİ\n"
+        "1- Başvurular e-Devlet üzerinden yapılır.\n"
+        "2- Adayların güvenlik kartına sahip olmak zorundadır.\n"
+        "3- Posta ile yapılan başvurular dikkate alınmaz.\n"
+        "4- Mezuniyet belgesi teslim edilir."
+    )
+    job = make(text, parent="")
+    found = clauses_to_review(job, job.positions[0], [])
+    review = {c.text for c in found.review}
+    procedural = {c.text for c in found.procedural}
+    assert "1- Başvurular e-Devlet üzerinden yapılır." in procedural
+    assert "3- Posta ile yapılan başvurular dikkate alınmaz." in procedural
+    assert "2- Adayların güvenlik kartına sahip olmak zorundadır." in review
+    assert "4- Mezuniyet belgesi teslim edilir." in review
+    assert "1- Seyahate engeli bulunmamak." in review
+    assert len(review) + len(procedural) == len(job.positions[0].clauses)
+
+
+def test_grouped_answers_expand():
+    found = expand_groups(
+        [ReviewGroup(verdict=Verdict.met, clause_ids=["c1", "c2"], reason="uygun")]
+    )
+    assert [(a.clause_id, a.verdict, a.reason) for a in found] == [
+        ("c1", Verdict.met, "uygun"),
+        ("c2", Verdict.met, "uygun"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("given", "named"),
+    [
+        (answers(("c1", "met")), "p1c2"),
+        (answers(("c1", "met"), ("c1", "met"), ("p1c2", "met")), "c1"),
+        (answers(("c1", "met"), ("p1c2", "met"), ("z9", "met")), "z9"),
+    ],
+)
+def test_bad_clause_ids_are_rejected_by_name(store, given, named):
+    with pytest.raises(ValueError, match=named):
+        save(store, make(), given)
+
+
+def test_stale_text_version_is_rejected(store):
+    with pytest.raises(ValueError, match="metni değişmiş"):
+        save(store, make(), GOOD, version="000000000000")
+
+
+def test_complete_positive_review_is_eligible(store):
+    result = save(store, make(), GOOD)
+    assert result.eligibility.status == Status.eligible
+    assert result.eligibility.decided_by == "ai"
+    assert status_of(store, make()).status == Status.eligible
+
+
+def test_without_review_the_best_is_maybe(store):
+    found = status_of(store, make())
+    assert (found.status, found.decided_by) == (Status.maybe, "server")
+
+
+def test_one_unknown_answer_gives_maybe(store):
+    result = save(store, make(), answers(("c1", "met"), ("p1c2", "unknown")))
+    assert result.eligibility.status == Status.maybe
+
+
+def test_one_not_met_answer_shows_its_sentence(store):
+    result = save(store, make(), answers(("c1", "met"), ("p1c2", "not_met")))
+    assert result.eligibility.status == Status.not_eligible
+    assert "Seyahate engeli bulunmamak" in result.eligibility.reasons[0]
+
+
+def test_ai_cannot_override_a_server_rejection(store):
+    profile = Profile(educations=[Education(level=EducationLevel.ilkokul)])
+    result = save(store, make(), GOOD, profile=profile)
+    assert result.eligibility.status == Status.not_eligible
+    assert result.eligibility.decided_by == "server"
+
+
+def test_missing_profile_data_stays_maybe_and_is_named(store):
+    given = answers(("c1", "met"), ("p1c1", "met"), ("p1c2", "met"))
+    result = save(store, make(), given, profile=Profile())
+    assert result.eligibility.status == Status.maybe
+    assert result.eligibility.missing_profile_fields == ["educations"]
+
+
+def test_department_wording_can_be_settled_by_the_review(store):
+    text = "Üniversitelerin lisans düzeyinde Mimarlık bölümünden mezun olmak."
+    profile = Profile(educations=[Education(level=EducationLevel.lisans, department="Mimar")])
+    job = make(text, parent="")
+    result = save(store, job, answers(("p1c1", "met")), profile=profile)
+    assert result.eligibility.status == Status.eligible
+
+
+@pytest.mark.parametrize(
+    "job", [make(source=SourceName.kamu_ik), make(status="unreadable"), make(status="missing")]
+)
+def test_unofficial_or_unread_text_is_never_eligible(store, job):
+    result = save(store, job, GOOD)
+    assert result.eligibility.status == Status.maybe
+
+
+def test_profile_change_invalidates_the_review(store):
+    save(store, make(), GOOD)
+    changed = PROFILE.model_copy(update={"birth_date": date(1990, 1, 1)})
+    assert load_review(store, make(), make().positions[0], changed) is None
+    assert status_of(store, make(), profile=changed).status == Status.maybe
+
+
+def test_text_change_invalidates_the_review(store):
+    save(store, make(), GOOD)
+    changed = make(TEXT.replace("Seyahate", "Geceleri seyahate"))
+    assert status_of(store, changed).status == Status.maybe
+
+
+def test_parent_answers_are_reused_for_sibling_positions(store):
+    job = make(count=2, parent=PARENT)
+    save(store, job, answers(("c1", "met"), ("p1c2", "met"), ("p1c1", "met")))
+    checks = check(extract(job, job.positions[1]), PROFILE, NOW)
+    needed = [c.id for c in clauses_to_review(job, job.positions[1], checks).review]
+    given = answers(*[(ident, "met") for ident in needed if ident != "c1"])
+    result = save(store, job, given, position=1)
+    assert result.eligibility.status == Status.eligible
+
+
+def test_position_specific_parent_wording_is_not_reused(store):
+    parent = "1- Tercih edilen pozisyonun özel niteliklerini taşımak."
+    job = make(count=2, parent=parent)
+    checks = check(extract(job, job.positions[0]), PROFILE, NOW)
+    needed = [c.id for c in clauses_to_review(job, job.positions[0], checks).review]
+    save(store, job, answers(*[(ident, "met") for ident in needed]))
+    with pytest.raises(ValueError, match="c1"):
+        save(store, job, answers(("p2c1", "met"), ("p2c2", "met")), position=1)
