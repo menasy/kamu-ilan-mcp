@@ -43,7 +43,7 @@ Depo: https://github.com/menasy/kamu-ilan-mcp
    Ayar dosyasını değiştirmeden veya komutu çalıştırmadan önce ne yapacağını göster ve onayımı al.
 6. Kontrol et: sunucuyu 5. maddedeki komut ve argümanlarla başlat, stdin'den MCP `initialize`,
    `notifications/initialized` ve `tools/list` mesajlarını gönder, cevap gelene kadar stdin'i açık
-   tut. 13 araç görmelisin. Claude Code için ayrıca `claude mcp list` çıktısına bak.
+   tut. 14 araç görmelisin. Claude Code için ayrıca `claude mcp list` çıktısına bak.
 7. Uygulamayı tamamen kapatıp açmamı ve şunu yazmamı iste: Kamu ilanı kaynaklarının durumunu göster
 
 Kurallar:
@@ -158,7 +158,7 @@ Bazı ilanların metni okunamaz; program bunu söyler. Kamu İK'yı kapatmak iç
 ## Araçlar
 
 <details>
-<summary>13 araç</summary>
+<summary>14 araç</summary>
 
 | Araç | Görevi |
 |---|---|

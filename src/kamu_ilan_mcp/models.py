@@ -719,12 +719,29 @@ class TrackedChange(BaseModel):
     new_deadline: AwareDatetime | None = None
 
 
+class CodeFit(BaseModel):
+    """The qualification codes of one row against the profile."""
+
+    codes: list[str] = Field(default_factory=list)
+    met: list[str] = Field(default_factory=list)
+    open: list[str] = Field(default_factory=list)
+    failed: list[str] = Field(default_factory=list)
+    reasons: dict[str, str] = Field(default_factory=dict)  # why a code is open
+    meanings: dict[str, str] = Field(default_factory=dict)
+    known: bool = True  # False: there is no profile to compare with
+
+    @property
+    def full(self) -> bool:
+        return self.known and bool(self.codes) and not (self.open or self.failed)
+
+
 class PositionResult(BaseModel):
     position: Position
     eligibility: Eligibility | None = None  # None without a profile
     conditions: list[Condition] = Field(default_factory=list)
     prefer_hits: int = 0
     goal_id: str | None = None  # the goal whose diploma choice this was judged with
+    codes: CodeFit | None = None
 
 
 class SearchItem(BaseModel):
@@ -738,6 +755,8 @@ class SearchItem(BaseModel):
     details_from: dict[str, SourceName] = Field(default_factory=dict)
     # Reasons that only say a profile field is empty; reported once for the whole list.
     common_reasons: list[str] = Field(default_factory=list)
+    rows: int = 0  # positions of the announcement that fit the search, all of them
+    full_rows: int = 0  # of those, rows whose codes the profile meets completely
 
 
 class SearchGroup(BaseModel):
@@ -775,3 +794,5 @@ class SearchResult(BaseModel):
     missing_profile_counts: dict[str, int] = Field(default_factory=dict)
     unreadable_count: int = 0  # announcements skipped because reading them failed
     warnings: list[str] = Field(default_factory=list)  # Turkish, user-visible
+    code_rows: int = 0  # positions with codes in the whole section
+    full_code_rows: int = 0

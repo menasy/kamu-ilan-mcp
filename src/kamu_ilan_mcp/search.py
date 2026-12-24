@@ -15,12 +15,15 @@ from typing import Any, Literal
 
 from .conditions import check, extract
 from .eligibility import clauses_to_review, diploma_choice, final_status, load_review
+from .explain import position_fit
 from .filters import apply_filters, filter_notes
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
     ISTANBUL,
     Candidate,
     Clause,
+    CodeBook,
+    CodeFit,
     Condition,
     ConditionKind,
     EducationLevel,
@@ -257,17 +260,47 @@ def _open_to_all(
 # --- goals -------------------------------------------------------------------
 
 
-def with_temporary(goal: Goal, temporary: Sequence[Filter]) -> Goal:
+def with_temporary(goal: Goal, temporary: Sequence[Filter], add: bool = False) -> Goal:
     """This search only: a filter replaces the goal's filters of the same field and
-    effect; one without values drops every goal filter on its field."""
+    effect, or with ``add`` widens them; one without values drops every goal
+    filter on its field."""
     if not temporary:
         return goal
     cleared = {f.field for f in temporary if not f.values}
-    replaced = {(f.field, f.effect) for f in temporary}
+    replaced = set() if add else {(f.field, f.effect) for f in temporary}
     kept = [
         f for f in goal.filters if f.field not in cleared and (f.field, f.effect) not in replaced
     ]
-    return goal.model_copy(update={"filters": kept + [f for f in temporary if f.values]})
+    given = [f for f in temporary if f.values]
+    if add:
+        return goal.model_copy(update={"filters": _widened(kept, given, saved=bool(goal.id))})
+    return goal.model_copy(update={"filters": kept + given})
+
+
+def _widened(kept: list[Filter], given: list[Filter], *, saved: bool) -> list[Filter]:
+    """ "Also İzmir": more values for what the goal already asks. A saved goal that
+    does not limit a field takes every value of it already and is left alone."""
+    filters = list(kept)
+    for f in given:
+        if f.effect != "must":
+            filters.append(f)
+            continue
+        same = [
+            n for n, x in enumerate(kept) if x.active and x.field == f.field and x.effect == "must"
+        ]
+        if not same:
+            if not saved:
+                filters.append(f)
+            continue
+        old = filters[same[0]]
+        if old.op == f.op == "in":
+            values = list(dict.fromkeys([*old.values, *f.values]))
+            filters[same[0]] = old.model_copy(update={"values": values})
+        else:
+            group = old.group or f"ek-{old.id}"
+            filters[same[0]] = old.model_copy(update={"group": group})
+            filters.append(f.model_copy(update={"group": group}))
+    return filters
 
 
 @dataclass
@@ -302,15 +335,22 @@ class _Judged:
     eligibility: Eligibility | None
     conditions: list[Condition]
     missing: dict[str, str]  # reason -> the empty profile field it is about
+    fit: CodeFit | None = None
+
+    @property
+    def full(self) -> bool:
+        return bool(self.fit and self.fit.full)
 
 
 _Bucket = dict[str, _Entry]
 _Choice = tuple[int, ...] | None
 
 
-def _preference(judged: _Judged, goal: Goal) -> tuple[int, bool]:
-    """Better status first; at the same status a goal without a diploma limit."""
-    return (_STATUS_RANK[judged.candidate.status], goal.education_indexes is not None)
+def _preference(judged: _Judged, goal: Goal) -> tuple[int, bool, bool]:
+    """Better status first; at the same status full codes, then a goal without a
+    diploma limit."""
+    status = _STATUS_RANK[judged.candidate.status]
+    return (status, not judged.full, goal.education_indexes is not None)
 
 
 def _choice(goal: Goal, profile: Profile) -> _Choice:
@@ -338,6 +378,7 @@ def _judge(
                     _missing(job.view.job, position, profile, now, indexes) if eligibility else {}
                 )
                 conditions = extract(job.view.job, position)
+                fit = position_fit(job.view.job, position, profile, now, indexes)
             except Exception as error:  # one bad announcement must not end the search
                 log.warning("bir ilan okunamadı (%s)", type(error).__name__)
                 broken.add(job.merged.id)
@@ -353,25 +394,30 @@ def _judge(
                 eligibility=eligibility,
                 conditions=conditions,
                 missing=missing,
+                fit=fit,
             )
     return found, broken
 
 
 def _filtered(
-    goal: Goal, candidates: list[Candidate], judged: dict[str, _Judged], broken: set[str]
+    goal: Goal,
+    candidates: list[Candidate],
+    judged: dict[str, _Judged],
+    broken: set[str],
+    book: CodeBook | None,
 ) -> FilterResult:
     """``apply_filters``, dropping for good the positions it raises on."""
     try:
-        return apply_filters(goal, candidates)
+        return apply_filters(goal, candidates, book)
     except Exception:  # find the culprits one by one
         for candidate in list(candidates):
             try:
-                apply_filters(goal, [candidate])
+                apply_filters(goal, [candidate], book)
             except Exception as error:
                 log.warning("bir ilan okunamadı (%s)", type(error).__name__)
                 broken.add(judged[candidate.position.id].job.merged.id)
                 candidates.remove(candidate)
-        return apply_filters(goal, candidates)
+        return apply_filters(goal, candidates, book)
 
 
 def _missing(
@@ -387,7 +433,11 @@ def _missing(
 
 
 def _left_out(
-    goal: Goal, filtered_ids: set[str], name: str, candidates: list[Candidate]
+    goal: Goal,
+    filtered_ids: set[str],
+    name: str,
+    candidates: list[Candidate],
+    book: CodeBook | None,
 ) -> set[str]:
     """Positions that would be listed if jobs silent about ``name`` were let in."""
     relaxed = [
@@ -398,7 +448,7 @@ def _left_out(
     ]
     if relaxed == goal.filters:
         return set()
-    found = apply_filters(goal.model_copy(update={"filters": relaxed}), candidates)
+    found = apply_filters(goal.model_copy(update={"filters": relaxed}), candidates, book)
     return _passed(found) - filtered_ids
 
 
@@ -430,6 +480,7 @@ def goal_for_position(
     if all(_choice(g, profile) is None for g in goals):
         return None
     found: list[tuple[tuple[int, bool], Goal]] = []
+    book = store.code_book()
     for goal in goals:
         choice = _choice(goal, profile)
         indexes = None if choice is None else list(choice)
@@ -442,13 +493,16 @@ def goal_for_position(
         )
         # A status filter would make the answer move as soon as a review is saved.
         filters = [f for f in goal.filters if f.field != "status"]
-        if not _passed(apply_filters(goal.model_copy(update={"filters": filters}), [candidate])):
+        narrowed = goal.model_copy(update={"filters": filters})
+        if not _passed(apply_filters(narrowed, [candidate], book)):
             departments = [f for f in filters if f.field == "department"]
             wider = [f for f in filters if f.field != "department"]
             levels = {e.level for n, e in enumerate(profile.educations) if n in (choice or ())}
             if not (
                 departments
-                and _passed(apply_filters(goal.model_copy(update={"filters": wider}), [candidate]))
+                and _passed(
+                    apply_filters(goal.model_copy(update={"filters": wider}), [candidate], book)
+                )
                 and _open_to_all(job, position, extract(job, position), levels)
             ):
                 continue
@@ -460,7 +514,10 @@ def goal_for_position(
 
 
 def _restrictive(
-    goal: Goal, candidates: list[Candidate], judged: dict[str, _Judged]
+    goal: Goal,
+    candidates: list[Candidate],
+    judged: dict[str, _Judged],
+    book: CodeBook | None,
 ) -> RestrictiveFilter | None:
     """The filter whose removal brings back the most jobs.
 
@@ -473,7 +530,7 @@ def _restrictive(
         if not f.active or f.effect == "prefer":
             continue
         without = goal.model_copy(update={"filters": [x for x in goal.filters if x is not f]})
-        kept = apply_filters(without, candidates).kept
+        kept = apply_filters(without, candidates, book).kept
         restores = len(
             {
                 judged[c.position.id].job.merged.id
@@ -496,7 +553,8 @@ def _sort_key(entry: _Entry, order: str) -> tuple[Any, ...]:
     if order == "deadline":
         return (closes, entry.job.merged.id)
     rank = min(entry.rank(p) for p in entry.positions)
-    return (rank, -max(entry.positions.values()), closes, entry.job.merged.id)
+    partial = not any(entry.best[p][0].full for p in entry.positions)
+    return (rank, partial, -max(entry.positions.values()), closes, entry.job.merged.id)
 
 
 def _cluster(entries: list[_Entry]) -> list[tuple[_Entry, str | None]]:
@@ -526,6 +584,7 @@ def _notes(
     verdicts: dict[str, set[Status | None]],
     listed: set[str],
     notices: dict[str, Job],
+    book: CodeBook | None,
 ) -> list[str]:
     merged = entry.job.merged
     notes: list[str] = []
@@ -544,7 +603,7 @@ def _notes(
         for goal in entry.goals:
             for f in goal.filters:
                 if f.active and f.effect != "exclude":
-                    found = filter_notes(f, candidate.job, candidate.position)
+                    found = filter_notes(f, candidate.job, candidate.position, book)
                     notes += [short(note, 300) for note in found]
     return list(dict.fromkeys(notes))
 
@@ -561,8 +620,13 @@ def search(
     section: Section = "main",
     exclude: Collection[SourceName] = (),
     sources: Sequence[SourceStatus] = (),
+    add_to_saved: bool = False,
+    job_id: str | None = None,
 ) -> SearchResult:
+    """With ``job_id`` the positions of that one announcement are listed, each as
+    an item of its own."""
     profile = store.get_profile()
+    book = store.code_book()
     jobs = load_jobs(store, now, exclude)
     by_id = {j.merged.id: j.view.job for j in jobs}
     tracking = {t.job_id: t.state for t in store.list_tracking()}
@@ -578,9 +642,10 @@ def search(
         and not j.merged.cancelled
         and not is_expired(j.view.job, now)
         and state_of(j) != TrackState.ignored
+        and (job_id is None or job_id in j.ids)
     ]
     active = [g for g in goals if g.active] or [Goal(id="", name=AD_HOC_NAME)]
-    active = [with_temporary(g, temporary_filters or ()) for g in active]
+    active = [with_temporary(g, temporary_filters or (), add_to_saved) for g in active]
 
     # One judgement of every position for each diploma choice the goals use.
     broken: set[str] = set()
@@ -613,7 +678,7 @@ def search(
 
     for goal in active:
         judged, candidates = by_choice[_choice(goal, profile)]
-        filtered = _filtered(goal, candidates, judged, broken)
+        filtered = _filtered(goal, candidates, judged, broken, book)
         for name, found in (
             ("main", filtered.kept),
             ("nationwide", filtered.nationwide),
@@ -633,7 +698,7 @@ def search(
                 e.level for n, e in enumerate(profile.educations) if indexes is None or n in indexes
             }
             named = {c.position.id for c in filtered.kept}
-            for candidate in apply_filters(wider, candidates).kept:
+            for candidate in apply_filters(wider, candidates, book).kept:
                 item = judged[candidate.position.id]
                 if candidate.position.id not in named and _open_to_all(
                     candidate.job, candidate.position, item.conditions, levels
@@ -642,7 +707,7 @@ def search(
         for name in filtered.unknown_counts:
             added = {
                 p
-                for p in _left_out(goal, _passed(filtered), name, candidates)
+                for p in _left_out(goal, _passed(filtered), name, candidates, book)
                 if not _hidden(goal, judged[p])
                 and not any(p in e.positions for e in buckets["open_to_all"].values())
             }
@@ -669,17 +734,27 @@ def search(
 
     ordered = _cluster(entries)
 
+    def position_order(entry: _Entry) -> list[str]:
+        return sorted(
+            entry.positions,
+            key=lambda p: (entry.rank(p), not entry.best[p][0].full, -entry.positions[p], p),
+        )
+
+    # One row per item: a whole announcement, or with job_id one of its positions.
+    listing: list[tuple[_Entry, str | None, list[str]]] = []
+    for entry, head in ordered:
+        if job_id is None:
+            listing.append((entry, head, position_order(entry)))
+        else:
+            listing += [(entry, head, [p]) for p in position_order(entry)]
+
     size = min(limit or active[0].limit, MAX_LIMIT)
-    page = ordered[offset : offset + size]
+    page = listing[offset : offset + size]
     groups: dict[str, SearchGroup] = {
         g.id: SearchGroup(goal_id=g.id or None, goal_name=g.name) for g in active
     }
     missing: set[str] = set()
-    for entry, goal_id in page:
-        positions = sorted(
-            entry.positions,
-            key=lambda p: (entry.rank(p), -entry.positions[p], p),
-        )
+    for entry, goal_id, positions in page:
         for p in positions:
             if verdict := entry.best[p][0].eligibility:
                 missing.update(verdict.missing_profile_fields)
@@ -695,15 +770,18 @@ def search(
                         goal_id=entry.best[p][1].id
                         if _choice(entry.best[p][1], profile) is not None
                         else None,
+                        codes=entry.best[p][0].fit,
                     )
                     for p in positions
                 ],
                 goal_names=[g.name for g in entry.goals],
                 is_new=not entry.job.ids & seen,
                 tracking=state_of(entry.job),
-                notes=_notes(entry, verdicts, listed, by_id),
+                notes=_notes(entry, verdicts, listed, by_id, book),
                 common_reasons=list(entry.best[positions[0]][0].missing),
                 details_from=entry.job.view.details_from,
+                rows=len(entry.positions) if job_id is None else 0,
+                full_rows=sum(entry.best[p][0].full for p in entry.positions),
             )
         )
 
@@ -721,7 +799,7 @@ def search(
         for goal in active:
             if not any(goal in e.goals for e in main.values()):
                 judged, candidates = by_choice[_choice(goal, profile)]
-                restrictive = _restrictive(goal, candidates, judged)
+                restrictive = _restrictive(goal, candidates, judged, book)
                 if restrictive:
                     break
 
@@ -737,12 +815,21 @@ def search(
             f"İlanlar ilk kez indiriliyor: {read} ilan okundu, {waiting} ilan bekliyor. "
             "Sonuç eksik olabilir; birkaç dakika sonra tekrar arayın."
         )
+    coded = [e.best[p][0] for e, _ in ordered for p in e.positions if e.best[p][0].fit]
+    # What could not be used is said even when nothing matched.
+    unusable = []
+    probe = Job(
+        id="-", source=SourceName.osym, source_key="-", institution="-", title="-", official_url="-"
+    )
+    for f in [f for g in active for f in g.filters if f.active]:
+        if f.field in ("code", "osym_code") or f.op in ("all", "only"):
+            unusable += filter_notes(f, probe, Position(id="-", title="-"), book)
     end = offset + len(page)
     return SearchResult(
         groups=[g for g in groups.values() if g.items],
-        total=len(ordered),
-        has_more=end < len(ordered),
-        next_offset=end if end < len(ordered) and not only_new else None,
+        total=len(listing),
+        has_more=end < len(listing),
+        next_offset=end if end < len(listing) and not only_new else None,
         unknown_place_count=apart("unknown_place"),
         nationwide_count=apart("nationwide"),
         unknown_deadline_count=apart("unknown_deadline"),
@@ -759,7 +846,9 @@ def search(
         missing_profile_fields=sorted(missing),
         unreadable_count=len(broken),
         missing_profile_counts=dict(sorted(counts.items(), key=lambda x: (-x[1], x[0]))),
-        warnings=_filter_warnings(warnings, len(active) > 1),
+        warnings=list(dict.fromkeys(unusable)) + _filter_warnings(warnings, len(active) > 1),
+        code_rows=len(coded),
+        full_code_rows=sum(j.full for j in coded),
     )
 
 

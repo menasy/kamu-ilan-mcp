@@ -12,13 +12,16 @@ import pytest
 from mcp import Client
 
 from kamu_ilan_mcp import models
+from kamu_ilan_mcp.eligibility import with_codes
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     Clause,
+    CodeBook,
     Job,
     PlaceSet,
     Position,
     PositionDetails,
+    QualificationCode,
     SourceName,
     SourceStatus,
     job_id,
@@ -46,6 +49,7 @@ TOOLS = {
     "kamu_list_tracked",
     "kamu_mark_seen",
     "kamu_source_status",
+    "kamu_explain_codes",
 }
 
 
@@ -140,7 +144,7 @@ async def test_exact_tools_prompts_and_instructions(ctx):
         prompts = (await client.list_prompts()).prompts
         instructions = client.instructions
     assert {t.name for t in tools} == TOOLS
-    assert len(tools) == 13
+    assert len(tools) == 14
     assert {p.name for p in prompts} == {"ilk_kurulum", "gunluk_ozet"}
     assert instructions and len(instructions) < 2500
     for tool in tools:
@@ -1244,3 +1248,288 @@ async def test_upper_casing_user_text_keeps_the_turkish_i(ctx):
         await call(client, "kamu_update_profile", changes={"driving_licences": ["iş makinesi"]})
     assert "“ÖN LİSANS”" in refused
     assert ctx.store.get_profile().driving_licences == ["İŞ MAKİNESİ"]
+
+
+# --- qualification codes and free filter combinations -------------------------
+
+ROUND = "KPSS-2026/2"
+MEANINGS = {
+    "2001": ("Herhangi bir ortaöğretim programından mezun olmak.", "ortaogretim"),
+    "4001": ("Herhangi bir lisans programından mezun olmak.", "lisans"),
+    "4611": ("Bilgisayar Mühendisliği lisans programından mezun olmak.", "lisans"),
+    "6506": ("B sınıfı sürücü belgesi sahibi olmak.", "ozel"),
+    "1101": ("Cinsiyeti erkek olmak.", "ozel"),
+    "7257": ("Bilgisayar işletmenliği sertifikasına sahip olmak.", "ozel"),
+}
+BOOK = CodeBook(
+    round=ROUND,
+    codes={c: QualificationCode(code=c, text=t, level=v) for c, (t, v) in MEANINGS.items()},
+)
+ME = {
+    "educations": [{"level": "lisans", "department": "Harita Mühendisliği"}],
+    "gender": "female",
+    "driving_licences": ["B"],
+}
+
+
+def add_rows(ctx, key: str, rows: list[tuple[str, str, list[str]]]) -> Job:
+    """One institution's ÖSYM announcement; a row is (title, province, codes)."""
+    ident = job_id(SourceName.osym, key)
+    job = Job(
+        id=ident,
+        source=SourceName.osym,
+        source_key=key,
+        institution=f"{key} Üniversitesi",
+        title="KPSS-2026/2 merkezî yerleştirme",
+        closes_at=datetime.combine(date(2027, 1, 7), time(23, 59), ISTANBUL),
+        close_time_known=True,
+        official_url="https://osym.gov.tr/x",
+        code_round=ROUND,
+        fingerprint=key,
+    )
+    positions = [
+        Position(
+            id=position_id(ident, n),
+            title=title,
+            count=1,
+            places=PlaceSet(provinces={province}),
+            codes=codes,
+            osym_code=f"30201{n:04}",
+        )
+        for n, (title, province, codes) in enumerate(rows, 1)
+    ]
+    job = job.model_copy(update={"positions": [with_codes(job, p, BOOK) for p in positions]})
+    ctx.store.upsert_jobs(job.source, [job], False, NOW)
+    ctx.store.save_code_book(BOOK)
+    return job
+
+
+def filt(field: str, *values: str, **extra: object) -> dict:
+    return {"field": field, "values": list(values), **extra}
+
+
+def items(result) -> list[dict]:
+    return [i for g in result.structured_content["groups"] for i in g["items"]]
+
+
+# --- explaining codes --------------------------------------------------------
+
+
+async def test_explaining_echoes_every_code_with_round_meaning_and_fit(ctx):
+    ctx.store.save_code_book(BOOK)  # no open rows at all
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        result = await call(
+            client, "kamu_explain_codes", codes=["4001, 6506", "kod 1101", "7257", "9999", "65"]
+        )
+    text = text_of(result)
+    assert ROUND in text
+    for code in ("4001", "6506", "1101", "7257", "9999"):
+        assert code in text
+    assert "“65”" in text
+    by_code = {c["code"]: c for c in result.structured_content["codes"]}
+    assert list(by_code) == ["4001", "6506", "1101", "7257", "9999"]
+    assert by_code["4001"]["fit"] == "sağlıyorsunuz"
+    assert by_code["6506"]["fit"] == "sağlıyorsunuz"
+    assert by_code["1101"]["fit"] == "sağlamıyorsunuz"
+    assert by_code["7257"]["fit"].startswith("belli değil")
+    assert by_code["9999"]["meaning"] is None
+    assert "kod listesinde yok" in text
+
+
+async def test_explaining_rows_gives_a_fit_per_row(ctx):
+    ctx.store.save_code_book(BOOK)
+    rows = [
+        {"title": "Harita mühendisi", "codes": ["4001", "6506"]},
+        {"title": "Bekçi", "codes": ["4001", "1101"]},
+        {"title": "Memur", "codes": ["4001", "7257"]},
+        {"title": "Alternatifli", "codes": ["4611", "4001"]},
+    ]
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        result = await call(client, "kamu_explain_codes", codes=[], positions=rows)
+    found = {r["title"]: r for r in result.structured_content["rows"]}
+    assert found["Harita mühendisi"]["result"] == "Bütün kodlar profiline uyuyor"
+    assert found["Bekçi"]["result"].startswith("Uygun değil") and "1101" in found["Bekçi"]["result"]
+    assert "7257" in found["Memur"]["result"]
+    assert found["Alternatifli"]["result"] == "Bütün kodlar profiline uyuyor"
+
+
+async def test_another_round_is_said_openly_and_nothing_is_guessed(ctx):
+    ctx.store.save_code_book(BOOK)
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_explain_codes", codes=["6506"], round="2025/1")
+        empty = await call(client, "kamu_explain_codes", codes=["6506"])
+    assert "2025/1" in text_of(result) and ROUND in text_of(result)
+    assert result.structured_content["codes"][0]["meaning"] is None
+    assert "Profil boş" in text_of(empty)
+
+
+async def test_without_any_code_book_the_codes_are_still_echoed(ctx):
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_explain_codes", codes=["6506", "7257"])
+    assert "6506" in text_of(result) and "henüz indirilmedi" in text_of(result)
+
+
+async def test_codes_are_saved_edited_and_never_cut_silently(ctx):
+    many = [str(3000 + n) for n in range(120)]
+    async with Client(ctx.server) as client:
+        first = await call(client, "kamu_update_profile", changes={"codes": many})
+        second = await call(
+            client,
+            "kamu_update_profile",
+            changes={"codes": [*many[1:], "6506"], "codes_not_met": ["7257"]},
+        )
+        bad = await error(client, "kamu_update_profile", changes={"codes": ["65066"]})
+        shown = await call(client, "kamu_get_profile")
+    assert "toplam 120" in text_of(first)
+    assert "eklenen 6506" in text_of(second) and "çıkarılan 3000" in text_of(second)
+    assert "65066" in bad
+    assert ctx.store.get_profile().codes == [*many[1:], "6506"]
+    assert "3119" in text_of(shown) and "7257" in text_of(shown)
+
+
+# --- filters -----------------------------------------------------------------
+
+
+ROWS = [
+    ("Şoför", "Ankara", ["2001", "6506"]),
+    ("Memur", "İzmir", ["4001"]),
+    ("Programcı", "İzmir", ["4611", "7257"]),
+    ("Bekçi", "Konya", ["4001", "1101"]),
+]
+
+
+async def titles(client, *filters, **arguments) -> set[str]:
+    result = await call(
+        client, "kamu_search_jobs", filters=list(filters), ignore_saved_goals=True, **arguments
+    )
+    return {i["title"].split(" — ")[1] for i in items(result)}
+
+
+async def test_codes_and_groups_combine_freely(ctx):
+    job = add_rows(ctx, "A", ROWS)
+    async with Client(ctx.server) as client:
+
+        def ask(*f):
+            return titles(client, *f, job_id=job.id)
+
+        assert await ask(filt("code", "6506, 4611")) == {"Şoför", "Programcı"}
+        assert await ask(filt("code", "4611", "7257", op="all")) == {"Programcı"}
+        assert await ask(filt("code", "2001", "6506", "4001", op="only")) == {"Şoför", "Memur"}
+        assert await ask(filt("code", "4001"), filt("code", "1101", effect="exclude")) == {"Memur"}
+        assert await ask(filt("osym_code", "302010002")) == {"Memur"}
+        either = [filt("province", "Ankara", group="x"), filt("code", "7257", group="x")]
+        assert await ask(*either) == {"Şoför", "Programcı"}
+        bad = await error(client, "kamu_search_jobs", filters=[filt("code", "4001", "12")])
+    assert "“12”" in bad
+
+
+async def test_a_saved_code_goal_is_shown_with_meanings_and_edited(ctx):
+    add_rows(ctx, "A", ROWS)
+    async with Client(ctx.server) as client:
+        saved = await call(
+            client,
+            "kamu_save_goal",
+            name="Kodlarım",
+            add_filters=[
+                filt("code", "4001 6506", group="g"),
+                filt("province", "Ankara", group="g"),
+            ],
+        )
+        goal = ctx.store.list_goals()[0]
+        assert goal.filters[0].values == ["4001", "6506"]
+        assert "B sınıfı sürücü belgesi" in text_of(saved) and "VEYA" in text_of(saved)
+        changed = await call(
+            client,
+            "kamu_save_goal",
+            goal_id=goal.id,
+            update_filters=[{"id": goal.filters[0].id, "op": "only", "group": ""}],
+        )
+    assert "yalnız bunlar" in text_of(changed)
+    assert ctx.store.list_goals()[0].filters[0].group is None
+
+
+async def test_code_search_shows_meanings_and_ranks_full_fits_first(ctx):
+    add_rows(ctx, "B", [("Programcı", "İzmir", ["4001", "7257"])])
+    add_rows(ctx, "C", [("Memur", "İzmir", ["4001", "6506"])])
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        result = await call(client, "kamu_search_jobs", filters=[filt("code", "4001")])
+    text = text_of(result)
+    first, second = items(result)
+    assert "Memur" in first["title"]
+    assert "Bütün kodlar profiline uyuyor" in " ".join(first["notes"])
+    assert first["status"] == "Uygun olabilir"
+    open_line = " ".join(second["notes"])
+    assert "Açık kalan" in open_line and "7257 (Bilgisayar işletmenliği" in open_line
+    assert "bütün kodlar profiline uyuyor" in text.lower()
+
+
+async def test_one_institution_lists_its_rows_in_pages(ctx):
+    job = add_rows(ctx, "D", [(f"Memur {n}", "Ankara", ["4001"]) for n in range(25)])
+    async with Client(ctx.server) as client:
+        summary = await call(client, "kamu_search_jobs")
+        page = await call(client, "kamu_search_jobs", job_id=job.id, limit=10)
+        last = await call(client, "kamu_search_jobs", job_id=job.id, limit=10, offset=20)
+        unknown = await error(client, "kamu_search_jobs", job_id="yok:1")
+    (one,) = items(summary)
+    assert "25 kadro" in " ".join(one["notes"]) and f"job_id={job.id}" in " ".join(one["notes"])
+    assert len(items(page)) == 10 and page.structured_content["total"] == 25
+    assert page.structured_content["next_offset"] == 10
+    assert len(items(last)) == 5
+    assert "yok:1" in unknown
+    assert len(text_of(summary)) < 3000
+
+
+async def test_unreadable_input_and_unlisted_codes_are_noted_without_a_match(ctx):
+    add_rows(ctx, "A", ROWS)
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_search_jobs", filters=[filt("code", "8888")])
+    assert not items(result)
+    assert "8888 kodu KPSS-2026/2 kod listesinde yok" in text_of(result)
+
+
+async def test_adding_to_and_replacing_a_saved_list_are_told_apart(ctx):
+    add_rows(ctx, "E", [("Temizlik", "Ankara", ["2001"])])
+    add_rows(ctx, "F", [("Temizlik", "İzmir", ["2001"])])
+    async with Client(ctx.server) as client:
+        await call(
+            client, "kamu_save_goal", name="temizlik", add_filters=[filt("province", "Ankara")]
+        )
+        izmir = [filt("province", "İzmir")]
+        more = await call(client, "kamu_search_jobs", filters=izmir, add_to_saved=True)
+        only = await call(client, "kamu_search_jobs", filters=izmir)
+        full = await call(client, "kamu_search_jobs", filters=[filt("province", "Ankara", "İzmir")])
+    assert len(items(more)) == 2 and len(items(only)) == 1
+    assert "Kayıtlı listeye eklendi: temizlik (Ankara + İzmir)" in text_of(more)
+    assert "Yerini aldığı kayıtlı filtre: temizlik (Ankara)" in text_of(only)
+    assert "Kayıtlı listeye eklendi: temizlik (Ankara + İzmir)" in text_of(full)
+    assert ctx.store.list_goals()[0].filters[0].values == ["Ankara"]
+
+
+async def test_adding_never_narrows_a_goal_that_had_no_such_filter(ctx):
+    add_rows(ctx, "E", [("Temizlik", "Ankara", ["2001"])])
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_save_goal", name="hepsi", add_filters=[filt("code", "2001")])
+        result = await call(
+            client, "kamu_search_jobs", filters=[filt("province", "İzmir")], add_to_saved=True
+        )
+    assert len(items(result)) == 1
+    assert "zaten" in text_of(result)
+
+
+async def test_filter_options_search_codes_by_word(ctx):
+    add_rows(ctx, "A", ROWS)
+    async with Client(ctx.server) as client:
+        found = await call(client, "kamu_list_filter_options", field="code", query="ehliyet")
+        closed = await call(client, "kamu_list_filter_options", field="code", query="sertifika")
+    assert "6506 — B sınıfı sürücü belgesi" in text_of(found)
+    assert "7257" in text_of(closed)
+
+
+async def test_a_word_in_the_book_is_found_when_no_row_is_open(ctx):
+    ctx.store.save_code_book(BOOK)
+    async with Client(ctx.server) as client:
+        found = await call(client, "kamu_list_filter_options", field="code", query="ehliyet")
+    assert "6506" in text_of(found)

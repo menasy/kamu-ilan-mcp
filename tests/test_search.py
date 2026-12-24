@@ -463,10 +463,10 @@ def test_a_position_the_filters_raise_on_is_dropped_too(store, monkeypatch):
     save(store, make("a"), make("bozuk"))
     real = search_module.apply_filters
 
-    def broken(goal, candidates):
+    def broken(goal, candidates, book=None):
         if any(c.job.source_key == "bozuk" for c in candidates):
             raise RuntimeError("x")
-        return real(goal, candidates)
+        return real(goal, candidates, book)
 
     monkeypatch.setattr(search_module, "apply_filters", broken)
     result = search(store, [ALL], NOW)

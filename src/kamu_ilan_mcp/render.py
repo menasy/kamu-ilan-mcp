@@ -12,8 +12,11 @@ from datetime import datetime, timedelta
 from pydantic import BaseModel, Field
 
 from .conditions import UNCLEAR
+from .explain import fit_line, meaning_of, named
 from .models import (
     ISTANBUL,
+    CodeBook,
+    CodeFit,
     Condition,
     ConditionKind,
     Eligibility,
@@ -79,6 +82,8 @@ FIELD_LABELS = {
     "status": "Uygunluk sonucu",
     "source": "Kaynak",
     "text": "İlan metninde geçen kelime",
+    "code": "Nitelik kodu",
+    "osym_code": "ÖSYM kodu",
 }
 # Stored codes, in any filter or option value.
 VALUE_LABELS = {
@@ -150,6 +155,8 @@ PROFILE_LABELS = {
     "former_convict": "Eski hükümlülük",
     "general_conditions_confirmed_on": "Genel şartlar onayı",
     "facts": "Ek bilgiler",
+    "codes": "Sağladığım nitelik kodları",
+    "codes_not_met": "Sağlamadığım nitelik kodları",
 }
 CONDITION_LABELS = {
     ConditionKind.education: "öğrenim",
@@ -254,10 +261,24 @@ def value_label(value: str) -> str:
     return VALUE_LABELS.get(value, value)
 
 
-def describe_filter(f: Filter) -> str:
-    values = [short(value_label(v), 60) for v in f.values[:10]]
-    if len(f.values) > 10:
-        values.append(f"+{len(f.values) - 10} değer")
+def code_list(codes: Sequence[str], book: CodeBook | None) -> list[str]:
+    """Every code; the first ten with their meaning."""
+    if book is None:
+        return list(codes)
+    return [named(c, meaning_of(c, book), 40) if n < 10 else c for n, c in enumerate(codes)]
+
+
+def describe_filter(f: Filter, book: CodeBook | None = None) -> str:
+    if f.field == "code":
+        values = code_list(f.values, book)
+    else:
+        values = [short(value_label(v), 60) for v in f.values[:10]]
+        if len(f.values) > 10:
+            values.append(f"+{len(f.values) - 10} değer")
+    if f.op == "all":
+        values[:1] = [f"hepsi birden: {values[0]}"] if values else []
+    elif f.op == "only":
+        values[:1] = [f"yalnız bunlar: {values[0]}"] if values else []
     if f.op == "gte":
         values = [f"en az {v}" for v in values]
     elif f.op == "lte":
@@ -265,59 +286,92 @@ def describe_filter(f: Filter) -> str:
     name = FIELD_LABELS.get(f.field, f"{f.field} (desteklenmiyor)")
     extra = ", bilgisi olmayanlar da" if f.include_unknown else ""
     closed = "" if f.active else " [kapalı]"
-    return f"{name}: {', '.join(values)} ({EFFECT_LABELS[f.effect]}{extra}){closed}"
+    either = f", VEYA grubu {short(f.group, 20)}" if f.group else ""
+    return f"{name}: {', '.join(values)} ({EFFECT_LABELS[f.effect]}{extra}{either}){closed}"
 
 
-def temporary_note(goals: Sequence[Goal], temporary: Sequence[Filter]) -> str | None:
-    """What this search filtered by for once, and which saved filters that set aside."""
+def _values(f: Filter) -> str:
+    plain = f.model_copy(update={"effect": "must", "active": True, "group": None})
+    shown = describe_filter(plain.model_copy(update={"include_unknown": False}))
+    return shown.partition(": ")[2].removesuffix(f" ({EFFECT_LABELS['must']})")
+
+
+def _field_name(f: Filter) -> str:
+    return lower(FIELD_LABELS[f.field])
+
+
+def temporary_note(
+    goals: Sequence[Goal], temporary: Sequence[Filter], add: bool = False
+) -> str | None:
+    """What this search filtered by for once, and whether that widened the saved
+    lists or took their place."""
     if not temporary:
         return None
-
-    def values(f: Filter) -> str:
-        shown = describe_filter(f.model_copy(update={"effect": "must", "active": True}))
-        return shown.partition(": ")[2].removesuffix(f" ({EFFECT_LABELS['must']})")
-
-    def name(f: Filter) -> str:
-        return lower(FIELD_LABELS[f.field])
-
     pieces = []
     for f in temporary:
         if not f.values:
-            pieces.append(f"{name(f)} filtresi kaldırıldı")
+            pieces.append(f"{_field_name(f)} filtresi kaldırıldı")
             continue
         effect = "" if f.effect == "must" else f" ({EFFECT_LABELS[f.effect]})"
-        pieces.append(f"{name(f)} {values(f)}{effect}")
+        pieces.append(f"{_field_name(f)} {_values(f)}{effect}")
     line = f"Geçici filtre (yalnız bu arama): {'; '.join(pieces)}."
 
     cleared = {f.field for f in temporary if not f.values}
-    given = {(f.field, f.effect): (f.op, f.values) for f in temporary}
+    given = {(f.field, f.effect): f for f in temporary if f.values}
     one_field = len({f.field for f in temporary}) == 1
-    replaced = []
+
+    def told(f: Filter, text: str) -> str:
+        return text if one_field else f"{_field_name(f)} {text}"
+
+    added: list[str] = []
+    replaced: list[str] = []
+    untouched: list[str] = []
     for goal in goals:
-        old = [
-            f
-            for f in goal.filters
-            if f.active
-            and (f.field in cleared or (f.field, f.effect) in given)
-            and given.get((f.field, f.effect)) != (f.op, f.values)
-        ]
-        if old:
-            was = "; ".join(values(f) if one_field else f"{name(f)} {values(f)}" for f in old)
-            replaced.append(f"{short(goal.name, 80)} ({was})")
-    if len(replaced) > 5:
-        replaced[5:] = [f"… {len(replaced) - 5} hedef daha"]
-    if replaced:
-        line += f" Yerini aldığı kayıtlı filtre: {'; '.join(replaced)}."
-    return line
+        widened, gone = [], []
+        saved = [f for f in goal.filters if f.active]
+        for f in saved:
+            new = given.get((f.field, f.effect))
+            if f.field in cleared:
+                gone.append(told(f, _values(f)))
+            elif new is None or (new.op, new.values) == (f.op, f.values):
+                continue
+            elif add or (new.op == f.op == "in" and set(f.values) < set(new.values)):
+                more = new.model_copy(
+                    update={"values": [v for v in new.values if v not in f.values]}
+                )
+                if more.values:
+                    widened.append(told(f, f"{_values(f)} + {_values(more)}"))
+            else:
+                gone.append(told(f, _values(f)))
+        name = short(goal.name, 80)
+        if widened:
+            added.append(f"{name} ({'; '.join(widened)})")
+        if gone:
+            replaced.append(f"{name} ({'; '.join(gone)})")
+        if add:
+            for f in given.values():
+                if f.effect == "must" and not any(x.field == f.field for x in saved):
+                    untouched.append(
+                        f"{name} hedefinde {_field_name(f)} filtresi yok; zaten hepsi aranıyor."
+                    )
+    for label, found in (
+        ("Kayıtlı listeye eklendi", added),
+        ("Yerini aldığı kayıtlı filtre", replaced),
+    ):
+        if len(found) > 5:
+            found[5:] = [f"… {len(found) - 5} hedef daha"]
+        if found:
+            line += f" {label}: {'; '.join(found)}."
+    return " ".join([line, *untouched[:5]])
 
 
-def describe_goal(goal: Goal, budget: int = 4_000) -> str:
+def describe_goal(goal: Goal, budget: int = 4_000, book: CodeBook | None = None) -> str:
     """Within ``budget`` characters; filters that do not fit are only counted."""
     state = "" if goal.active else " [durduruldu]"
     lines = [f"{short(goal.name, 80)}{state} (hedef id: {goal.id})"]
     used = 0
     for number, f in enumerate(goal.filters):
-        line = f"  - {describe_filter(f)} (filtre id: {f.id})"
+        line = f"  - {describe_filter(f, book)} (filtre id: {f.id})"
         used += len(line)
         if used > budget:
             lines.append(f"  - … {len(goal.filters) - number} filtre daha")
@@ -351,13 +405,18 @@ def describe_profile_value(name: str, value: object) -> str:
     return short(value_label(str(value)), 200)
 
 
-def describe_profile(profile: Profile) -> list[str]:
+def describe_profile(profile: Profile, book: CodeBook | None = None) -> list[str]:
     data = profile.model_dump(mode="json")
-    return [
-        short(f"{PROFILE_LABELS[name]}: {describe_profile_value(name, value)}", 600)
-        for name, value in data.items()
-        if value not in (None, [], {})
-    ]
+    lines = []
+    for name, value in data.items():
+        if value in (None, [], {}):
+            continue
+        if name in ("codes", "codes_not_met"):  # never shortened: each code counts
+            lines.append(f"{PROFILE_LABELS[name]}: {', '.join(code_list(value, book))}")
+        else:
+            shown = describe_profile_value(name, value)
+            lines.append(short(f"{PROFILE_LABELS[name]}: {shown}", 600))
+    return lines
 
 
 def lower(text: str) -> str:
@@ -524,19 +583,41 @@ def conflict_notes(merged: MergedJob, now: datetime) -> list[str]:
     return notes
 
 
-def item_output(item: SearchItem, now: datetime) -> ItemOut:
+_CODE_REASON = re.compile(r"[Nn]itelik kodu \d{4}|\d{4} kodunun anlamı")
+
+
+def _code_notes(item: SearchItem, fit: CodeFit) -> list[str]:
+    notes = [fit_line(fit)]
+    if item.rows > 1:
+        full = f"; {item.full_rows} tanesinde bütün kodlar profiline uyuyor" if fit.known else ""
+        notes.append(
+            f"Bu ilanda ölçütlere uyan {item.rows} kadro var{full}. Hepsi için job_id={item.job.id}"
+        )
+    return notes
+
+
+def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> ItemOut:
     best = item.positions[0]
     job = item.job.primary
     counts = [r.position.count for r in item.positions]
     status = best.eligibility.status if best.eligibility else None
-    notes = list(dict.fromkeys(item.notes))[:8] + conflict_notes(item.job, now)
+    eligibility = best.eligibility
+    notes = []
+    if best.codes:
+        notes = _code_notes(item, best.codes)
+        if eligibility:  # the code line says what the code reasons would
+            rest = [r for r in eligibility.reasons if not _CODE_REASON.search(r)]
+            eligibility = eligibility.model_copy(update={"reasons": rest})
+    if best.position.osym_code:
+        notes.append(f"ÖSYM kodu {best.position.osym_code}")
+    notes += list(dict.fromkeys(item.notes))[:8] + conflict_notes(item.job, now)
     if best.position.id in item.details_from and job.source != SourceName.kamu_ik:
         notes.append("Kadro bilgisi Kamu İK'dan (resmî metin değil)")
     if item.tracking:
         notes.append(f"Takipte: {TRACK_LABELS[item.tracking]}")
     if len(item.goal_names) > 1:
         notes.append("Hedefler: " + ", ".join(item.goal_names))
-    title = best.position.title if len(item.positions) == 1 else job.title
+    title = best.position.title if len(item.positions) == 1 or job_rows else job.title
     return ItemOut(
         position_id=best.position.id,
         title=_title(job, title),
@@ -544,7 +625,7 @@ def item_output(item: SearchItem, now: datetime) -> ItemOut:
         count=sum(c for c in counts if c) if all(counts) else None,
         deadline=deadline_text(job, now),
         status=STATUS_LABELS[status] if status else None,
-        reasons=main_reasons(best.eligibility, best.conditions, item.common_reasons),
+        reasons=main_reasons(eligibility, best.conditions, item.common_reasons),
         link=_link(job),
         notes=notes,
         other_position_ids=[r.position.id for r in item.positions[1:5]],
@@ -591,6 +672,7 @@ def source_lines(sources: Sequence[SourceStatus], now: datetime) -> list[str]:
     for status in enabled:
         if status.ok is False and status.error:
             lines.append(f"{SOURCE_LABELS[status.name]} okunamadı: {short(status.error, 200)}")
+    lines += [f"{SOURCE_LABELS[s.name]}: {s.note}." for s in enabled if s.note]
     if unread := sum(s.unread for s in enabled):
         lines.append(f"{unread} ilan henüz okunmadı.")
     return lines
@@ -648,13 +730,14 @@ def _sections_notice(result: SearchResult) -> str | None:
     )
 
 
-def _footer(result: SearchResult, now: datetime) -> list[str]:
+def _footer(result: SearchResult, now: datetime, job_rows: bool) -> list[str]:
     lines = []
     shown = sum(len(g.items) for g in result.groups)
     if result.total > shown:
         first = result.offset + 1
         last = result.offset + shown
-        lines.append(f"Toplam {result.total} ilan; {first}-{last} arası gösterildi.")
+        unit = "kadro" if job_rows else "ilan"
+        lines.append(f"Toplam {result.total} {unit}; {first}-{last} arası gösterildi.")
     if not _sections_notice(result):
         for count, text, section in _other_sections(result):
             lines.append(f"{text.format(count)} (section={section}).")
@@ -662,6 +745,11 @@ def _footer(result: SearchResult, now: datetime) -> list[str]:
         lines.append(
             f"Şartlarınıza uymayan {result.not_eligible_hidden} ilan gösterilmedi "
             "(istenirse gösterilir)."
+        )
+    if result.full_code_rows or (result.code_rows > 1 and result.missing_profile_fields):
+        lines.append(
+            f"Nitelik kodlu {result.code_rows} kadrodan {result.full_code_rows} tanesinde "
+            "bütün kodlar profiline uyuyor; diğerlerinde açık veya uymayan kod var."
         )
     lines += result.warnings[:10]
     if result.unreadable_count:
@@ -681,10 +769,10 @@ def _footer(result: SearchResult, now: datetime) -> list[str]:
     return lines + source_lines(result.sources, now)
 
 
-def search_output(result: SearchResult, now: datetime) -> SearchOut:
+def search_output(result: SearchResult, now: datetime, job_rows: bool = False) -> SearchOut:
     groups = []
     for group in result.groups:
-        items = [item_output(item, now) for item in group.items]
+        items = [item_output(item, now, job_rows) for item in group.items]
         counts = Counter(i.status for i in items if i.status)
         summary = ", ".join(f"{n} {lower(label)}" for label, n in counts.items())
         groups.append(GroupOut(goal=short(group.goal_name, 80), summary=summary, items=items))
@@ -701,7 +789,7 @@ def search_output(result: SearchResult, now: datetime) -> SearchOut:
         groups=groups,
         total=result.total,
         next_offset=result.next_offset,
-        footer=_footer(result, now),
+        footer=_footer(result, now, job_rows),
     )
 
 
