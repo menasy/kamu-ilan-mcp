@@ -1,4 +1,5 @@
-from datetime import date, datetime
+import time
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -822,16 +823,73 @@ def test_find_position_covers_attached_rows_and_earlier_ids(store: Store) -> Non
     before = find_position(store, "kamu_ik:b#1")
     assert before is not None and before[1].title == "Psikolog"
     save(store, two, sbb)
-    for ident in ("kamu_ik:b#1", "kamu_ik:c#1", "sbb:a#1"):
+    for ident in ("kamu_ik:b#1", "kamu_ik:c#1"):
         found = find_position(store, ident)
         assert found is not None
         view, position = found
         assert (view.job.id, position.id) == (sbb.id, ident)
     assert find_position(store, "sbb:a#9") is None
     assert find_position(store, "nothing") is None
+    # Its one row was replaced by two, so which one was meant cannot be told.
+    assert find_position(store, "sbb:a#1") is None
     off = find_position(store, "sbb:a#1", exclude={KIK})
     assert off is not None and off[0].positions == sbb.positions
     assert find_position(store, "kamu_ik:b#1", exclude={KIK}) is not None
+
+
+def test_a_replaced_official_row_id_gives_the_row_that_is_shown(store: Store) -> None:
+    sbb = job(SBB, "a", UNI, "3 SÖZLEŞMELİ PERSONEL ALACAK")
+    kik = detailed(KIK, "b", [("Psikolog", 3, PositionDetails(age_max=35), ())])
+    save(store, sbb, kik)
+    found = find_position(store, "sbb:a#1")
+    assert found is not None
+    assert found[1].id == "kamu_ik:b#1" and found[1].structured.age_max == 35
+
+
+def test_a_secondary_copys_row_id_never_bypasses_the_shown_rows(store: Store) -> None:
+    kk = detailed(KK, "a", [("Psikolog", 3, NOTHING, ()), ("Şoför", 2, NOTHING, ())])
+    sbb = job(SBB, "b", UNI, "5 PERSONEL ALACAK")
+    save(store, kk, sbb)
+    assert len(merge_stored(store)) == 1
+    assert find_position(store, "sbb:b#1") is None
+
+
+_HOSTILE = [
+    "(" * 200_000,
+    ")" * 200_000,
+    "()" * 100_000,
+    "1" * 200_000,
+    "1 " * 100_000,
+    "a " * 100_000,
+    "cumhurbaskanligi " * 12_000,
+    "x baskanligi" + " isletmesi" * 20_000,
+    "bakanligi " * 20_000,
+    "ankara " + "a " * 100_000,
+    "iptal edilen " * 15_000,
+    "buyuksehir belediye " * 10_000,
+    "dr " * 60_000,
+]
+
+
+@pytest.mark.parametrize("text", _HOSTILE, ids=lambda t: f"{t[:12]!r}x{len(t)}")
+def test_hostile_names_and_titles_are_handled_quickly(text: str) -> None:
+    jobs = [job(SBB, "a", text, text), job(KIK, "b", text, text)]
+    started = time.perf_counter()
+    merge_jobs(jobs)
+    assert time.perf_counter() - started < 1.0
+
+
+FAR = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)  # past the calendar once in Istanbul
+
+
+def test_one_impossible_date_does_not_lose_the_other_records(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    good = job(SBB, "a", UNI, "2 MÜHENDİS ALACAK")
+    broken = job(SBB, "b", UNI, "3 MEMUR ALACAK", closes=FAR)
+    notice = job(SBB, "c", UNI, "İPTAL İLANI", closes=FAR)
+    assert groups(merge_jobs([good, broken, notice])) == [{good.id}]
+    assert "2 kayıt" in caplog.text
 
 
 def test_find_position_of_a_row_that_only_filled_in_an_official_one(store: Store) -> None:

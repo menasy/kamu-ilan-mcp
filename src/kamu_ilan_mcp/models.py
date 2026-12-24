@@ -9,13 +9,23 @@ Identifiers, so that all sources agree:
 """
 
 import re
+import unicodedata
+from collections.abc import Iterator
 from datetime import date
 from enum import StrEnum
 from typing import Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 ISTANBUL = ZoneInfo("Europe/Istanbul")
 
@@ -276,8 +286,20 @@ _FORBIDDEN_FACT_KEYS = (
 
 
 _REFUSAL = "T.C. kimlik numarası ve şifre kaydedilmez."
-# Digits with at most one space between neighbours.
-_DIGIT_RUN = re.compile(r"\d(?:[ \xa0]?\d)*")
+# Digits with any spacing, dots or dashes between them.
+_DIGIT_RUN = re.compile(r"\d(?:[\s.\-\u2010-\u2015\u2212]*\d)*")
+_PHONE = re.compile(r"(?:00)?90[2-5]\d{9}")  # a Turkish number with its country code
+# Ids of announcements and positions, which may hold long rows of digits.
+_ANNOUNCEMENT_ID = re.compile(
+    r"\b(?:sbb:[0-9a-f]{16}|kamu_ik:[0-9a-f]{10}"
+    r"|(?:kariyer_kapisi:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
+    re.IGNORECASE,
+)
+# Folded text: "sifrem ..." or "parola: ...", not a mention of passwords as a subject.
+_SECRET = re.compile(
+    r"\b(?:sifre|parola|password|passwd)(?:m|n|niz|miz|si|msi)? ?(?:[:=]|\bis\b) ?\S"
+    r"|\b(?:sifrem|parolam|sifremiz|parolamiz|my password)\b"
+)
 
 
 def _is_national_id(number: str) -> bool:
@@ -288,17 +310,75 @@ def _is_national_id(number: str) -> bool:
     return digits[0] != 0 and digits[9] == tenth and digits[10] == sum(digits[:10]) % 10
 
 
-def refuse_national_id(value: str) -> None:
-    """Raise ValueError if the text holds a Turkish national ID; never echoes it."""
-    for run in _DIGIT_RUN.findall(value):
-        groups = run.split()
+def _holds_national_id(text: str) -> bool:
+    for run in _DIGIT_RUN.findall(_ANNOUNCEMENT_ID.sub(" ", text)):
+        groups = re.findall(r"\d+", run)
+        digits = "".join(groups)
+        if _PHONE.fullmatch(digits):
+            continue
         # The ID may sit next to another number: try every span of whole groups.
         for start in range(len(groups)):
             joined = ""
-            for group in groups[start:]:
+            for group in groups[start : start + 12]:
                 joined += group
+                if len(joined) > 12:
+                    break
                 if _is_national_id(joined):
-                    raise ValueError(_REFUSAL)
+                    return True
+                # One digit too many, where the twelve clearly belong together.
+                if (
+                    len(joined) == 12
+                    and joined in (group, digits)
+                    and (_is_national_id(joined[:11]) or _is_national_id(joined[1:]))
+                ):
+                    return True
+    return False
+
+
+def refuse_national_id(value: str) -> None:
+    """Raise ValueError if the text holds a Turkish national ID or a password.
+
+    The value is never echoed.
+    """
+    from .text import fold  # text imports this module
+
+    plain = unicodedata.normalize("NFKC", value)
+    plain = "".join(ch for ch in plain if unicodedata.category(ch) != "Cf")  # zero width
+    if _holds_national_id(plain) or _SECRET.search(fold(plain)):
+        raise ValueError(_REFUSAL)
+
+
+# --- what user data may hold -------------------------------------------------
+
+# Validation context for data that is already saved: it must always load.
+STORED = {"stored": True}
+MAX_ITEMS = 200
+MAX_TEXT = 2000
+MAX_NAME = 200  # goal and fact names
+MAX_FILTERS = 50
+
+
+def _is_stored(info: ValidationInfo) -> bool:
+    return bool(info.context and info.context.get("stored"))
+
+
+def _texts(value: object) -> Iterator[str]:
+    """Every string in dumped data; refuses oversized lists, dicts and strings."""
+    if isinstance(value, str):
+        if len(value) > MAX_TEXT:
+            raise ValueError(f"Bir metin en fazla {MAX_TEXT} karakter olabilir.")
+        yield value
+    elif isinstance(value, (dict, list, set, tuple)):
+        if len(value) > MAX_ITEMS:
+            raise ValueError(f"Bir listede en fazla {MAX_ITEMS} öğe olabilir.")
+        items = [*value, *value.values()] if isinstance(value, dict) else value
+        for item in items:
+            yield from _texts(item)
+
+
+def _check_input(model: BaseModel) -> None:
+    for text in _texts(model.model_dump(warnings=False)):
+        refuse_national_id(text)
 
 
 class Profile(_UserModel):
@@ -325,25 +405,20 @@ class Profile(_UserModel):
     def _upper_licences(cls, value: list[str]) -> list[str]:
         return [item.strip().upper() for item in value]
 
-    @field_validator("certificates")
-    @classmethod
-    def _no_id_in_certificates(cls, value: list[str]) -> list[str]:
-        for item in value:
-            refuse_national_id(item)
-        return value
-
-    @field_validator("facts")
-    @classmethod
-    def _no_secrets(cls, value: dict[str, str]) -> dict[str, str]:
+    @model_validator(mode="after")
+    def _safe(self, info: ValidationInfo) -> "Profile":
+        if _is_stored(info):
+            return self
         from .text import fold  # text imports this module
 
-        for key, answer in value.items():
-            refuse_national_id(key)
-            refuse_national_id(answer)
+        _check_input(self)
+        for key in self.facts:
+            if len(key) > MAX_NAME:
+                raise ValueError(f"Bilgi adı en fazla {MAX_NAME} karakter olabilir.")
             squashed = "".join(ch for ch in fold(key) if ch.isalnum())
             if any(word in squashed for word in _FORBIDDEN_FACT_KEYS):
                 raise ValueError(_REFUSAL)
-        return value
+        return self
 
 
 def _new_id() -> str:
@@ -366,6 +441,8 @@ class Filter(BaseModel):
 
 
 class Goal(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     id: str = Field(default_factory=_new_id)
     name: str
     active: bool = True
@@ -374,6 +451,17 @@ class Goal(BaseModel):
     sort: SortOrder = "best"
     limit: int = Field(default=10, ge=1)
     show_not_eligible: bool = False
+
+    @model_validator(mode="after")
+    def _safe(self, info: ValidationInfo) -> "Goal":
+        if _is_stored(info):
+            return self
+        _check_input(self)
+        if len(self.name) > MAX_NAME:
+            raise ValueError(f"Hedef adı en fazla {MAX_NAME} karakter olabilir.")
+        if len(self.filters) > MAX_FILTERS:
+            raise ValueError(f"Bir hedefte en fazla {MAX_FILTERS} filtre olabilir.")
+        return self
 
 
 # --- Conditions, review and status ------------------------------------------
@@ -547,12 +635,21 @@ class SyncReport(BaseModel):
 
 
 class TrackedJob(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     job_id: str
     state: TrackState
     note: str = ""
     updated_at: AwareDatetime
     deadline: AwareDatetime | None = None  # snapshot taken when saved
     cancelled: bool = False  # snapshot taken when saved
+
+    @field_validator("note")
+    @classmethod
+    def _bounded(cls, value: str, info: ValidationInfo) -> str:
+        if not _is_stored(info) and len(value) > MAX_TEXT:
+            raise ValueError(f"Not en fazla {MAX_TEXT} karakter olabilir.")
+        return value
 
 
 class TrackedChange(BaseModel):

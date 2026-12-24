@@ -4,12 +4,14 @@ Jobs are public data; profile, goals, tracking, seen ids and reviews are user
 data. Nested models are stored as JSON; ids, source, dates and state have columns.
 """
 
+import logging
 import os
 import socket
 import sqlite3
 import threading
 import time
 import weakref
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -20,6 +22,8 @@ from uuid import uuid4
 from platformdirs import user_data_path
 
 from .models import (
+    ISTANBUL,
+    STORED,
     Goal,
     Job,
     Position,
@@ -36,7 +40,9 @@ from .models import (
 from .notices import keeps_open
 from .text import fold
 
-SCHEMA_VERSION = 2
+log = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 3
 MISSES_BEFORE_MISSING = 2
 # A listing that holds less than half of the jobs still open is taken for a
 # broken one until it has lasted this long. Smaller sources are always believed.
@@ -44,6 +50,8 @@ SHRINK_MIN_OPEN = 8
 SHRINK_ACCEPT_AFTER = timedelta(hours=48)
 _REPLACEABLE_FOR = timedelta(days=7)  # after the old announcement closed
 _BUSY_SECONDS = 5.0
+_WIPE_TRIES = 5  # to clear the write-ahead log while another process reads
+_WIPE_WAIT_MS = 200
 
 _SCHEMA = (
     """CREATE TABLE jobs (
@@ -75,6 +83,9 @@ _SCHEMA_2 = (
     "CREATE TABLE shrinks (source TEXT PRIMARY KEY, since TEXT NOT NULL)",
     "CREATE TABLE enabled_sources (name TEXT PRIMARY KEY)",
 )
+
+_SCHEMA_3 = ("CREATE TABLE cooldowns (source TEXT PRIMARY KEY, until TEXT NOT NULL)",)
+_MIGRATIONS = (_SCHEMA, _SCHEMA_2, _SCHEMA_3)
 
 _USER_TABLES = ("profile", "goals", "tracking", "seen", "reviews")
 
@@ -148,8 +159,9 @@ def default_db_path() -> Path:
 
 
 def _prepare_file(path: Path) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
+    if not path.parent.is_dir():  # a folder the user chose keeps its own mode
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
     # Only a new file is opened here: closing a second descriptor of a live
     # database would drop this process's SQLite locks.
     with suppress(FileExistsError):
@@ -163,10 +175,21 @@ def _iso(value: datetime | None) -> str | None:
     return None if value is None else value.isoformat()
 
 
+class Deleted(dict[str, int]):
+    """How many records were deleted, by kind.
+
+    ``complete`` is False while another process's open read keeps old copies of
+    them in the database files; deleting again later finishes the clean-up.
+    """
+
+    complete: bool = True
+
+
 class Store:
     def __init__(self, path: Path) -> None:
         _prepare_file(path)
         self._lock = threading.RLock()
+        self._skipped: dict[str, SourceName] = {}  # stored records that cannot be read
         self._db = sqlite3.connect(
             path, timeout=_BUSY_SECONDS, isolation_level=None, check_same_thread=False
         )
@@ -201,8 +224,9 @@ class Store:
                 raise RuntimeError("Veritabanı bu sürümden daha yeni bir programla oluşturulmuş.")
             if version == SCHEMA_VERSION:
                 return
-            for statement in (*(_SCHEMA if version == 0 else ()), *_SCHEMA_2):
-                db.execute(statement)
+            for statements in _MIGRATIONS[version:]:
+                for statement in statements:
+                    db.execute(statement)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
@@ -240,11 +264,11 @@ class Store:
             for job in jobs:
                 row = db.execute("SELECT data, tries FROM jobs WHERE id=?", (job.id,)).fetchone()
                 tries = 0 if row is None else int(row[1])
-                if row is not None:
-                    old = Job.model_validate_json(row[0])
-                    if _worse(job, old):
-                        self._keep_copy(db, old, job, tries + 1, now)
-                        continue
+                old = None if row is None else self._load(job.id, source, row[0])
+                self._skipped.pop(job.id, None)
+                if old is not None and _worse(job, old):
+                    self._keep_copy(db, old, job, tries + 1, now)
+                    continue
                 tries = tries + 1 if job.text_status == "unreadable" else 0
                 saved = job.model_copy(update={"fetched_at": now, "missing": False})
                 db.execute(
@@ -327,12 +351,12 @@ class Store:
 
     def read_state(self, source: SourceName) -> dict[str, ReadState]:
         rows = self._rows(
-            "SELECT source_key, data, tries, tried_at FROM jobs WHERE source=?", source.value
+            "SELECT id, source_key, data, tries, tried_at FROM jobs WHERE source=?", source.value
         )
         found = {}
-        for key, data, tries, tried_at in rows:
-            job = Job.model_validate_json(str(data))
-            if job.fetched_at is None:  # upsert_jobs always sets it
+        for ident, key, data, tries, tried_at in rows:
+            job = self._load(str(ident), source, str(data))
+            if job is None or job.fetched_at is None:  # upsert_jobs always sets it
                 continue
             found[str(key)] = ReadState(
                 fingerprint=job.fingerprint,
@@ -367,16 +391,48 @@ class Store:
 
     def _jobs(self, where: str, *args: object) -> list[Job]:
         # ``where`` is one of the constant fragments below, never user input.
-        sql = f"SELECT data, misses FROM jobs {where} ORDER BY rowid"  # noqa: S608
+        sql = f"SELECT id, source, data, misses FROM jobs {where} ORDER BY rowid"  # noqa: S608
         jobs = []
-        for data, misses in self._rows(sql, *args):
-            job = Job.model_validate_json(str(data))
+        for ident, source, data, misses in self._rows(sql, *args):
+            job = self._load(str(ident), SourceName(str(source)), str(data))
+            if job is None:
+                continue
             job.missing = int(str(misses)) >= MISSES_BEFORE_MISSING
             # Also for rows saved before the rule knew these titles.
             if job.cancelled and keeps_open(job.title):
                 job.cancelled = False
             jobs.append(job)
         return jobs
+
+    def _load(self, ident: str, source: SourceName, data: str) -> Job | None:
+        """A stored job, or None when it is broken: one record must not stop the rest."""
+        try:
+            job = Job.model_validate_json(data)
+            for moment in (job.opens_at, job.closes_at):
+                if moment is not None:
+                    moment.astimezone(ISTANBUL)  # fails at the ends of the calendar
+        except (ValueError, OverflowError) as error:
+            if ident not in self._skipped:
+                log.warning("%s: bozuk bir kayıt atlandı (%s)", source.value, type(error).__name__)
+            self._skipped[ident] = source
+            return None
+        self._skipped.pop(ident, None)
+        return job
+
+    def skipped_counts(self) -> dict[SourceName, int]:
+        """Broken records met so far, per source."""
+        return dict(Counter(self._skipped.values()))
+
+    def block_source(self, source: SourceName, until: datetime) -> None:
+        """The site refused us: no process asks it again before ``until``."""
+        with self._write() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO cooldowns VALUES (?, ?)", (source.value, until.isoformat())
+            )
+
+    def blocked_until(self, source: SourceName) -> datetime | None:
+        rows = self._rows("SELECT until FROM cooldowns WHERE source=?", source.value)
+        return datetime.fromisoformat(str(rows[0][0])) if rows else None
 
     def get_job(self, id: str) -> Job | None:
         found = self._jobs("WHERE id=?", id)
@@ -441,7 +497,10 @@ class Store:
                 "SELECT data FROM reviews WHERE substr(position_id, 1, ?)=?", (len(prefix), prefix)
             ).fetchall()
             for (data,) in reviews:
-                review = Review.model_validate_json(data)
+                try:
+                    review = Review.model_validate_json(data)
+                except ValueError:
+                    continue
                 row_number = review.position_id.removeprefix(prefix)
                 moved = review.model_copy(update={"position_id": f"{new}#{row_number}"})
                 db.execute(
@@ -467,7 +526,9 @@ class Store:
 
     def get_profile(self) -> Profile:
         rows = self._rows("SELECT data FROM profile WHERE id=1")
-        return Profile.model_validate_json(str(rows[0][0])) if rows else Profile()
+        if not rows:
+            return Profile()
+        return Profile.model_validate_json(str(rows[0][0]), context=STORED)
 
     def save_profile(self, p: Profile) -> None:
         with self._write():
@@ -491,7 +552,7 @@ class Store:
 
     def list_goals(self) -> list[Goal]:
         rows = self._rows("SELECT data FROM goals ORDER BY rowid")
-        return [Goal.model_validate_json(str(data)) for (data,) in rows]
+        return [Goal.model_validate_json(str(data), context=STORED) for (data,) in rows]
 
     def save_goal(self, g: Goal) -> None:
         with self._write():
@@ -509,7 +570,7 @@ class Store:
             row = db.execute("SELECT data FROM goals WHERE id=?", (id,)).fetchone()
             if row is None:
                 raise KeyError(id)
-            old = Goal.model_validate_json(row[0])
+            old = Goal.model_validate_json(row[0], context=STORED)
             changed = change(old.model_copy(deep=True))
             new = Goal.model_validate(changed.model_dump(warnings=False))
             if new.id != id:
@@ -558,7 +619,14 @@ class Store:
             "FROM tracking ORDER BY rowid"
         )
         columns = ("job_id", "state", "note", "updated_at", "deadline", "cancelled")
-        return [TrackedJob.model_validate(dict(zip(columns, row, strict=True))) for row in rows]
+        found = []
+        for row in rows:
+            data = dict(zip(columns, row, strict=True))
+            try:
+                found.append(TrackedJob.model_validate(data, context=STORED))
+            except ValueError:
+                log.warning("Bozuk bir takip kaydı atlandı.")
+        return found
 
     def mark_seen(self, ids: Iterable[str], now: datetime) -> None:
         with self._write() as db:
@@ -584,7 +652,10 @@ class Store:
             profile_hash,
             text_version,
         )
-        return Review.model_validate_json(str(rows[0][0])) if rows else None
+        try:
+            return Review.model_validate_json(str(rows[0][0])) if rows else None
+        except ValueError:
+            return None  # answered again rather than breaking every search
 
     # --- sources and sync lease ---------------------------------------------
 
@@ -668,13 +739,27 @@ class Store:
                 counts[table] = int(self._db.execute(sql).fetchone()[0])
         return counts
 
-    def delete_user_data(self) -> dict[str, int]:
+    def delete_user_data(self) -> Deleted:
         """Delete everything about the user; public jobs and source state stay."""
-        counts = {}
+        counts = Deleted()
         with self._write() as db:
             for table in _USER_TABLES:
                 counts[table] = db.execute(f"DELETE FROM {table}").rowcount  # noqa: S608
-        with self._lock:
-            # Drop the deleted rows' old copies from the write-ahead log too.
-            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        counts.complete = self._empty_log()
         return counts
+
+    def _empty_log(self) -> bool:
+        """Drop the deleted rows' old copies from the write-ahead log too.
+
+        ``secure_delete`` already overwrites them in the database itself.
+        """
+        with self._lock:
+            self._db.execute(f"PRAGMA busy_timeout={_WIPE_WAIT_MS}")
+            try:
+                for _ in range(_WIPE_TRIES):
+                    with suppress(sqlite3.OperationalError):
+                        if self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0:
+                            return True
+                return False
+            finally:
+                self._db.execute(f"PRAGMA busy_timeout={int(_BUSY_SECONDS * 1000)}")

@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -156,6 +156,47 @@ def test_jobs_are_counted_by_source_without_the_missing(store: Store) -> None:
     assert store.job_counts() == {KK: 1}
 
 
+def test_a_new_data_folder_is_private(path: Path) -> None:
+    Store(path)
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_delete_says_when_old_copies_could_not_be_wiped(store: Store, path: Path) -> None:
+    marker = "cok-ozel-bilgi-7421"
+    store.save_profile(Profile(facts={"not": marker}))
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM profile").fetchall()
+    started = time.monotonic()
+    first = store.delete_user_data()
+    assert first == {"profile": 1, "goals": 0, "tracking": 0, "seen": 0, "reviews": 0}
+    assert not first.complete
+    assert time.monotonic() - started < 4
+    reader.execute("COMMIT")
+    reader.close()
+    assert store.delete_user_data().complete
+    files = [p for p in path.parent.iterdir() if p.is_file()]
+    assert not any(marker.encode() in p.read_bytes() for p in files)
+    store.save_goal(Goal(id="a", name="x"))  # the usual patience is back
+    assert store.delete_user_data().complete
+
+
+@pytest.mark.parametrize("damage", ["not json", "far_date"])
+def test_one_broken_row_is_skipped_and_counted(store: Store, path: Path, damage: str) -> None:
+    store.upsert_jobs(KK, [job("1"), job("2")], False, NOW)
+    far = job("2", closes_at=datetime(9999, 12, 31, 23, 59, tzinfo=UTC))
+    data = "{" if damage == "not json" else far.model_dump_json()
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE jobs SET data=? WHERE source_key='2'", (data,))
+    db.close()
+    assert [j.source_key for j in store.list_jobs()] == ["1"]
+    assert store.get_job(f"{KK.value}:2") is None
+    assert list(store.read_state(KK)) == ["1"]
+    assert store.skipped_counts() == {KK: 1}
+    store.upsert_jobs(KK, [job("2")], False, NOW)  # a good reading repairs it
+    assert len(store.list_jobs()) == 2 and store.skipped_counts() == {}
+
+
 def test_delete_user_data_keeps_public_jobs(store: Store) -> None:
     store.upsert_jobs(KK, [job("1")], True, NOW)
     store.save_profile(Profile(residence_province="Ankara"))
@@ -191,18 +232,19 @@ def test_database_file_mode_is_0600(store: Store, path: Path) -> None:
         assert stat.S_IMODE(file.stat().st_mode) == 0o600, file.name
 
 
-def test_existing_loose_permissions_are_tightened(path: Path) -> None:
-    path.parent.mkdir(mode=0o755)
+def test_loose_file_permissions_are_tightened_but_the_users_folder_is_left(path: Path) -> None:
+    path.parent.mkdir()
+    path.parent.chmod(0o755)
     path.touch(mode=0o644)
     Store(path)
-    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o755
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_schema_is_versioned_and_newer_files_are_refused(path: Path) -> None:
     Store(path).close()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         db.execute("PRAGMA user_version=99")
     db.close()
@@ -216,6 +258,7 @@ def test_a_version_one_database_is_migrated_with_its_data(path: Path) -> None:
         # Back to the first schema.
         db.execute("ALTER TABLE jobs DROP COLUMN tries")
         db.execute("ALTER TABLE jobs DROP COLUMN tried_at")
+        db.execute("DROP TABLE cooldowns")
         db.execute("DROP TABLE shrinks")
         db.execute("DROP TABLE enabled_sources")
         db.execute(
@@ -453,3 +496,25 @@ def test_tracking_note_with_a_national_id_is_refused(store: Store) -> None:
         store.set_tracking(f"{KK.value}:1", TrackState.saved, "no: 100 000 001 46", NOW)
     assert "100" not in str(error.value)
     assert store.list_tracking() == []
+
+
+def test_saved_data_over_the_new_limits_still_loads(store: Store, path: Path) -> None:
+    long = "x" * 3000
+    profile = Profile(facts={"a": "1"}).model_dump_json().replace('"1"', f'"{long}"')
+    goal = Goal(id="g", name="a").model_dump_json().replace('"a"', f'"{long}"')
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO profile VALUES (1, ?)", (profile,))
+        db.execute("INSERT INTO goals VALUES ('g', ?)", (goal,))
+        db.execute(
+            "INSERT INTO tracking VALUES ('sbb:1', 'saved', ?, ?, NULL, 0)",
+            (long, NOW.isoformat()),
+        )
+    db.close()
+    assert store.get_profile().facts == {"a": long}
+    assert [g.name for g in store.list_goals()] == [long]
+    assert [t.note for t in store.list_tracking()] == [long]
+    with pytest.raises(ValidationError, match="2000"):
+        store.update_profile(lambda p: p)
+    store.update_profile(lambda p: p.model_copy(update={"facts": {}}))  # it can be removed
+    store.update_goal("g", lambda g: g.model_copy(update={"name": "kısa"}))
+    assert store.get_profile().facts == {}

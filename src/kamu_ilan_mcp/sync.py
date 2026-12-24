@@ -24,6 +24,7 @@ from .store import ReadState, Store, lease_owner
 
 STALE_AFTER = timedelta(minutes=60)
 MAX_DETAIL_ATTEMPTS = 3
+COOLDOWN = timedelta(hours=1)  # after a site refused a request
 REFETCH_AFTER = timedelta(hours=24)  # an open job's details may change unannounced
 REFRESH_PER_CYCLE = 20  # such rereads per source and cycle, soonest closing first
 _CLOSING_DAY_WINDOW = timedelta(days=7)
@@ -35,6 +36,7 @@ _LEASE_SECONDS = 90.0
 _RENEW_SECONDS = 20.0
 _CRASHED = "Kaynak okunurken beklenmeyen bir hata oldu."
 _EMPTY_LIST = "Kaynak boş liste döndürdü; sayfa yapısı değişmiş olabilir. Eski ilanlar korundu."
+_COOLING = "Site isteği reddetti; bir süre sonra yeniden denenecek."
 _SHRUNK = (
     "Kaynak beklenenden çok kısa bir liste döndürdü; sayfa yapısı değişmiş olabilir. "
     "Eski ilanlar korundu."
@@ -193,6 +195,8 @@ class SyncService:
 
     async def _sync_source(self, source: Source) -> SourceSyncResult:
         name = source.name
+        if await asyncio.to_thread(self._cooling, name):
+            return SourceSyncResult(name=name, ok=False, error=_COOLING)
         result = SourceSyncResult(name=name, ok=True)
         unread = 0
         self._unread[name] = 0
@@ -241,16 +245,24 @@ class SyncService:
                     self._count_failures([*unanswered, attempt])
                 else:
                     self._count_failures(unanswered)
-                    await asyncio.to_thread(
-                        self._store.upsert_jobs, name, [job], False, self._clock()
-                    )
-                    self._failures.pop(attempt, None)
-                    result.fetched += 1
-                    if ref.key not in known:
-                        arrived.append(job.id)
-                    if ref.key in unread_keys:
-                        unread -= 1
-                        self._unread[name] = unread
+                    try:
+                        await asyncio.to_thread(
+                            self._store.upsert_jobs, name, [job], False, self._clock()
+                        )
+                    except Exception as error:
+                        result.failed += 1
+                        log.warning(
+                            "%s: bir ilan kaydedilemedi (%s)", name.value, type(error).__name__
+                        )
+                        self._count_failures([attempt])
+                    else:
+                        self._failures.pop(attempt, None)
+                        result.fetched += 1
+                        if ref.key not in known:
+                            arrived.append(job.id)
+                        if ref.key in unread_keys:
+                            unread -= 1
+                            self._unread[name] = unread
                 unanswered.clear()
             self._count_failures(unanswered)
             if result.ok and result.failed:
@@ -260,6 +272,8 @@ class SyncService:
                     result.ok = False
                     result.error = f"İlan ayrıntıları okunamadı ({result.failed} deneme başarısız)."
         except SourceError as error:
+            if error.kind == "blocked":
+                self._cool_down(name)
             result.ok, result.error = False, error.message
             log.warning("%s okunamadı (%s)", name.value, error.kind)
         except Exception as error:
@@ -275,6 +289,13 @@ class SyncService:
         )
         del self._unread[name]
         return result
+
+    def _cooling(self, name: SourceName) -> bool:
+        until = self._store.blocked_until(name)
+        return until is not None and self._clock() < until
+
+    def _cool_down(self, name: SourceName) -> None:
+        self._store.block_source(name, self._clock() + COOLDOWN)
 
     def _given_up(self, attempt: _Attempt) -> bool:
         count, last = self._failures.get(attempt, (0, self._clock()))
@@ -304,6 +325,8 @@ class SyncService:
             stored.fetched_at is not None and self._clock() - stored.fetched_at < STALE_AFTER
         ):
             return stored
+        if await asyncio.to_thread(self._cooling, stored.source):
+            return stored
         try:
             # Listed afresh: some sources' links only work within a session.
             refs = await source.list_refs()
@@ -315,6 +338,8 @@ class SyncService:
                 self._store.upsert_jobs, stored.source, [job], False, self._clock()
             )
         except Exception as error:
+            if isinstance(error, SourceError) and error.kind == "blocked":
+                self._cool_down(stored.source)
             log.warning("%s: ilan yenilenemedi (%s)", stored.source.value, type(error).__name__)
             return stored
         return await asyncio.to_thread(self._store.get_job, job_id) or stored
@@ -322,17 +347,21 @@ class SyncService:
     def status(self, now: datetime) -> list[SourceStatus]:
         health = {h.name: h for h in self._store.source_health()}
         totals = self._store.job_counts()
+        broken = self._store.skipped_counts()
         elsewhere = not self._lock.locked() and self._store.sync_running(now)
         found = []
         for name in SourceName:
             known = health.get(name) or SourceHealth(name=name, ok=False)
             enabled = name in self._sources
+            error = known.error
+            if count := broken.get(name):
+                error = f"{error or ''} {count} bozuk kayıt atlandı.".strip()
             found.append(
                 SourceStatus(
                     name=name,
                     enabled=enabled,
                     ok=known.ok if name in health else None,
-                    error=known.error,
+                    error=error,
                     last_attempt=known.last_attempt,
                     last_success=known.last_success,
                     unread=self._unread.get(name, known.unread),

@@ -16,6 +16,7 @@ joined when their counts add up to the official one. :func:`job_view` gives the
 rows to show for a merged job.
 """
 
+import logging
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
@@ -38,6 +39,8 @@ from .notices import NoticeKind, keeps_open, notice_kind
 from .places import parse_places, provinces
 from .store import Store
 from .text import fold
+
+log = logging.getLogger(__name__)
 
 _PRIORITY = {SourceName.kariyer_kapisi: 0, SourceName.sbb: 1, SourceName.kamu_ik: 2}
 
@@ -63,21 +66,19 @@ _OFFICE_SUFFIXES = (
     " baskanligi",
     " isletmesi",
 )
-_PARENTHESES = re.compile(r"\(([^)]*)\)")
+_PARENTHESES = re.compile(r"\(([^()]*)\)")
 
 
 def _institution(name: str) -> tuple[str, frozenset[str]]:
     """Comparable name and the province written in brackets or before it, if any."""
-    provinces_found: set[str] = set()
-    for inside in _PARENTHESES.findall(name):
-        provinces_found |= parse_places(inside).provinces
+    provinces_found = set(parse_places("\n".join(_PARENTHESES.findall(name))).provinces)
     text = fold(_PARENTHESES.sub(" ", name))
     text = re.sub(r"\bt\s?\.\s?c\b\.?|\ba\s?\.\s?s\b\.?", lambda m: _short(m[0]), text)
     words = " ".join(re.findall(r"[a-z0-9]+", text))
     words = " ".join(_ABBREVIATIONS.get(word, word) for word in words.split())
     for long, short in _SPELLED_OUT:
         words = re.sub(rf"\b{long}\b", short, words)
-    words = re.sub(r"^(?:tc |turkiye cumhuriyeti |cumhurbaskanligi (?=.+ ))+", "", words)
+    words = re.sub(r"^(?:tc |turkiye cumhuriyeti |cumhurbaskanligi (?=[^ ]+ ))+", "", words)
     # "Istanbul Buyuksehir Belediye Istanbul Su ... Idaresi" is the water authority.
     words = re.sub(r"^\w+ buyuksehir belediye (?=.+ idaresi$)", "", words)
     # "Antalya Akseki Belediye" is Akseki's, in Antalya.
@@ -118,7 +119,7 @@ _NOT_COUNTS = re.compile(
     r"|\b(?:19|20)\d\d(?:\s?[/\-]\s?\d{1,4})?\b"  # years and terms: 2026/2
     r"|\b4\s?/?\s?[abcd]\b"  # 657 4/B
     r"|\b\d+\s+sayili\b"
-    r"|\b\d+\s*\.(?!\d)"  # ordinals
+    r"|(?<!\d)\d+\s*\.(?!\d)"  # ordinals
 )
 _COUNT = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{3})+|\d+)(?![\w])")
 
@@ -175,7 +176,9 @@ class _Facts:
 
 def _title_count(title: str) -> int | None:
     found = _COUNT.findall(_NOT_COUNTS.sub(" ", fold(title)))
-    return int(found[0].replace(".", "")) if len(found) == 1 else None
+    if len(found) != 1 or len(found[0]) > 9:  # no announcement has so many posts
+        return None
+    return int(found[0].replace(".", ""))
 
 
 def _facts(job: Job) -> _Facts:
@@ -644,6 +647,15 @@ def merge_jobs(
         else job
         for job in jobs
     ]
+    facts: dict[str, _Facts] = {}
+    for job in jobs:
+        try:
+            facts[job.id] = _facts(job)
+        except Exception as error:  # one bad record must not lose the rest
+            log.warning("Bir kayıt işlenemedi (%s)", type(error).__name__)
+    if skipped := len(jobs) - len(facts):
+        log.warning("%d kayıt okunamadığı için atlandı.", skipped)
+        jobs = [job for job in jobs if job.id in facts]
     order = {job.id: n for n, job in enumerate(jobs)}
     known: dict[str, _Group] = {}
     groups: list[_Group] = []
@@ -651,16 +663,16 @@ def merge_jobs(
     targets = {resolve_chain(ident, aliases) for ident in aliases}
     for job in jobs:
         if _notice_kind(job):
-            notices.append(_facts(job))
+            notices.append(facts[job.id])
             continue
         root = resolve_chain(job.id, aliases)
         if root not in targets:
-            groups.append(_Group([job.id], [_facts(job)]))
+            groups.append(_Group([job.id], [facts[job.id]]))
             continue
         if root not in known:
             known[root] = _Group([root])
             groups.append(known[root])
-        known[root].members.append(_facts(job))
+        known[root].members.append(facts[job.id])
 
     groups = _join_parts(_join(groups))
     loose: list[Job] = []
@@ -674,12 +686,12 @@ def merge_jobs(
             own.append(notice.job)
         else:
             loose.append(notice.job)
-    groups += [_Group([job.id], [_facts(job)]) for job in own]
+    groups += [_Group([job.id], [facts[job.id]]) for job in own]
 
     merged = [_build(g, _merged_id(g, order, preferred)) for g in groups]
     _mark_possible_duplicates(merged, groups)
     for job in [*loose, *own]:
-        notice = _facts(job)
+        notice = facts[job.id]
         for item, group in zip(merged, groups, strict=True):
             if job.id != item.id and any(_may_concern(notice, member) for member in group.members):
                 item.related_notices.append(job.id)
@@ -864,10 +876,9 @@ def find_position(
     for row in view.positions:
         if row.id == position_id:
             return view, row
-    if raw.missing or (raw.source == SourceName.kamu_ik and view.job.source != SourceName.kamu_ik):
-        found = _same_rows(view.positions, own)
-        if len(found) == 1:
-            return view, found[0]
-    if raw.source != view.job.source:
-        view.details_from[position_id] = raw.source
-    return view, own
+    # That row is no longer shown. Judging its stored copy would leave out what
+    # the shown rows add (an age limit, say), so only the shown row may stand in.
+    found = _same_rows(view.positions, own)
+    if len(found) != 1:
+        found = view.positions
+    return (view, found[0]) if len(found) == 1 else None

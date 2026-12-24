@@ -1,10 +1,12 @@
+import time
 from datetime import date, datetime
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from kamu_ilan_mcp.models import (
     ISTANBUL,
+    STORED,
     Clause,
     ClauseReview,
     EducationLevel,
@@ -18,7 +20,9 @@ from kamu_ilan_mcp.models import (
     ReviewGroup,
     SourceName,
     Status,
+    TrackedJob,
     Verdict,
+    refuse_national_id,
 )
 from kamu_ilan_mcp.sources.base import JobRef, SourceError
 
@@ -153,8 +157,16 @@ def test_profile_rejects_a_national_id_in_values(field: str, value: str) -> None
         "+90 532 123 45 67",
         "10000000147",  # wrong last check digit
         "10000000156",  # wrong tenth digit
-        "100000001460",  # twelve digits
-        "100  00000146",  # double space
+        "0090 532 123 45 67",
+        "0 532 123 45 67",
+        "(0532) 123-45-67",
+        "12.03.1995 - 14.05.2000",
+        "kariyer_kapisi:12345678-1000-0000-0146-123456789012#2",
+        "sbb:0123456789abcdef",
+        "kamu_ik:1000000014#1",
+        "Kriptoloji ve şifreleme eğitimi",
+        "Parola yönetimi sertifikası aldım",
+        "şifre bilimi",
     ],
 )
 def test_other_numbers_stay_allowed(value: str) -> None:
@@ -165,3 +177,106 @@ def test_merged_job_warning_lists_default_to_empty() -> None:
     fields = MergedJob.model_fields
     assert fields["possible_duplicates"].get_default(call_default_factory=True) == []
     assert fields["related_notices"].get_default(call_default_factory=True) == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "100  000 001 46",
+        "100-000-001-46",
+        "100.000.001.46",
+        "100\n00000146",
+        "100\t00000146",
+        "1000\u200b0000146",
+        "100000001460",  # one digit too many
+        "010000000146",
+        VALID_ID.translate({ord(c): ord(c) + 0xFEE0 for c in "0123456789"}),  # full width
+    ],
+)
+def test_a_national_id_is_refused_however_it_is_written(value: str) -> None:
+    with pytest.raises(ValueError, match="kaydedilmez"):
+        refuse_national_id(value)
+
+
+def test_a_phone_number_with_the_country_code_is_never_taken_for_an_id() -> None:
+    start = "905321234"
+    digits = [int(c) for c in start]
+    tenth = (sum(digits[0:9:2]) * 7 - sum(digits[1:8:2])) % 10
+    looks_valid = f"{start}{tenth}{(sum(digits) + tenth) % 10}"  # an ID by its digits
+    refuse_national_id(f"+{looks_valid}7")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "şifrem: Abc123!",
+        "parola = 1234",
+        "e-devlet şifresi: xyz",
+        "Password: hunter2",
+        "şifrem abc123",
+        "my password is hunter2",
+    ],
+)
+def test_password_like_text_is_refused(value: str) -> None:
+    with pytest.raises(ValueError, match="kaydedilmez"):
+        refuse_national_id(value)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"facts": {"not": "şifrem: Abc123"}},
+        {"facts": {VALID_ID: "x"}},
+        {"certificates": ["parola: abc"]},
+        {"educations": [{"level": "lisans", "department": VALID_ID}]},
+        {"experience": [{"field": "şifrem: 12", "years": 1}]},
+        {"languages": [{"name": VALID_ID}]},
+    ],
+)
+def test_every_profile_text_is_checked(data: dict[str, object]) -> None:
+    with pytest.raises(ValidationError, match="kaydedilmez") as error:
+        Profile.model_validate(data)
+    assert VALID_ID not in str(error.value) and "Abc123" not in str(error.value)
+
+
+def test_goal_texts_are_checked() -> None:
+    for data in (
+        {"name": VALID_ID},
+        {"name": "a", "filters": [{"field": "x", "values": [VALID_ID]}]},
+    ):
+        with pytest.raises(ValidationError, match="kaydedilmez") as error:
+            Goal.model_validate(data)
+        assert VALID_ID not in str(error.value)
+
+
+def _tracked(note: str) -> dict[str, object]:
+    return {"job_id": "sbb:1", "state": "saved", "note": note, "updated_at": "2026-12-24T12:00:00Z"}
+
+
+@pytest.mark.parametrize(
+    ("model", "data", "message"),
+    [
+        (Profile, {"facts": {str(n): "x" for n in range(201)}}, "en fazla 200 öğe"),
+        (Profile, {"certificates": ["x"] * 201}, "en fazla 200 öğe"),
+        (Profile, {"facts": {"a": "x" * 2001}}, "en fazla 2000 karakter"),
+        (Profile, {"facts": {"a" * 201: "x"}}, "en fazla 200 karakter"),
+        (Goal, {"name": "x" * 201}, "en fazla 200 karakter"),
+        (Goal, {"name": "a", "filters": [{"field": "x", "values": []}] * 51}, "en fazla 50"),
+        (Goal, {"name": "a", "filters": [{"field": "x", "values": ["y"] * 201}]}, "en fazla 200"),
+        (TrackedJob, _tracked("x" * 2001), "en fazla 2000 karakter"),
+    ],
+)
+def test_user_data_has_upper_bounds(
+    model: type[BaseModel], data: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message) as error:
+        model.model_validate(data)
+    assert "xxxxxxxxxx" not in str(error.value)
+    model.model_validate(data, context=STORED)  # what is already saved still loads
+
+
+def test_hostile_text_is_checked_quickly() -> None:
+    for text in ("1" * 200_000, "1 " * 100_000, "1.-" * 60_000, "sifre " * 30_000, "a" * 200_000):
+        started = time.perf_counter()
+        refuse_national_id(text)
+        assert time.perf_counter() - started < 1.0, text[:10]

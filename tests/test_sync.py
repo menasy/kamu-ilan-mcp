@@ -1,7 +1,7 @@
 import asyncio
 import threading
 from collections.abc import Callable, Iterator
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -758,6 +758,73 @@ async def test_status_does_not_read_every_job(
     await service.refresh()
     monkeypatch.setattr(store, "list_jobs", None)
     assert status_of(service, SBB).total == 1
+
+
+# --- one bad record, and a site that says stop -------------------------------
+
+
+async def test_a_record_that_cannot_be_saved_does_not_stop_the_source(
+    make: Callable[..., SyncService], store: Store
+) -> None:
+    class Odd(FakeSource):
+        async def fetch(self, ref: JobRef) -> Job:
+            job = await super().fetch(ref)
+            # A lone surrogate cannot be written to the database.
+            return job.model_copy(update={"text": "\ud800"}) if ref.key == "b" else job
+
+    service = make(Odd(SBB, ref("a"), ref("b"), ref("c")))
+    [result] = (await service.refresh()).results
+    assert (result.ok, result.fetched, result.failed) == (True, 2, 1)
+    assert titles(store) == {"sbb:a", "sbb:c"}
+
+
+async def test_a_stored_impossible_date_is_reported_and_read_over(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    source = FakeSource(SBB, ref("a"), ref("b"))
+    source.closes = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)
+    service = make(source)
+    await service.refresh()
+    assert titles(store) == set()
+    status = status_of(service, SBB)
+    assert status.error is not None and "2 bozuk kayıt" in status.error
+    source.closes = datetime(2026, 12, 31, 23, 59, tzinfo=ISTANBUL)
+    clock.pass_minutes(61)
+    assert (await service.refresh()).results[0].ok
+    assert titles(store) == {"sbb:a", "sbb:b"}
+
+
+async def test_a_blocked_site_is_left_alone_for_a_while(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    source = FakeSource(SBB, ref("a"))
+    await make(source).refresh()
+    clock.pass_minutes(61)
+    source.list_error = SourceError("blocked", "isteği reddetti (429)")
+    service = make(source)
+    for _ in range(3):
+        job = await service.refresh_one("sbb:a")
+        assert job is not None and job.fetched_at == NOW
+    assert source.lists == 2
+    [result] = (await make(source).refresh(force=True)).results  # another process
+    assert not result.ok and source.lists == 2
+    clock.pass_minutes(61)
+    source.list_error = None
+    assert (await service.refresh()).results[0].ok
+    assert source.lists == 3
+
+
+async def test_a_block_in_the_background_also_stops_single_reads(
+    make: Callable[..., SyncService], clock: Clock
+) -> None:
+    source = FakeSource(SBB, ref("a"))
+    await make(source).refresh()
+    clock.pass_minutes(61)
+    source.list_error = SourceError("blocked", "isteği reddetti (403)")
+    service = make(source)
+    await service.refresh()
+    await service.refresh_one("sbb:a")
+    assert source.lists == 2
 
 
 # --- one job on demand -------------------------------------------------------
