@@ -832,7 +832,10 @@ def create_server(
 
     def get_profile() -> CallToolResult:
         profile = store.get_profile()
-        goals = [describe_goal(g, budget=900) for g in store.list_goals()[:_MAX_GOALS]]
+        listed = store.list_goals()[:_MAX_GOALS]
+        # Filter ids are needed to change a filter: cut only when many goals share the answer.
+        budget = max(900, 12_000 // max(len(listed), 1))
+        goals = [describe_goal(g, budget=budget) for g in listed]
         empty = profile == Profile()
         out = ProfileOut(
             empty=empty,

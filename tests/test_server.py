@@ -1100,3 +1100,14 @@ async def test_review_description_says_how_to_answer_conditions_and_headings(ctx
     text = tools["kamu_save_review"]
     for rule in ("cannot apply to this user is met", "whether it applies", "headings", "procedure"):
         assert rule in text, rule
+
+
+async def test_every_filter_of_a_goal_can_be_seen_to_be_edited(ctx):
+    filters = [{"field": "text", "values": [f"kelime{n}"], "effect": "exclude"} for n in range(40)]
+    async with Client(ctx.server) as client:
+        saved = await call(client, "kamu_save_goal", name="İş", add_filters=filters[:20])
+        goal_id = saved.structured_content["goal_id"]
+        await call(client, "kamu_save_goal", goal_id=goal_id, add_filters=filters[20:])
+        text = text_of(await call(client, "kamu_get_profile"))
+    (goal,) = ctx.store.list_goals()
+    assert [f.id for f in goal.filters if f.id not in text] == []
