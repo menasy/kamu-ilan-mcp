@@ -13,6 +13,7 @@ import secrets
 import sys
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
+from functools import partial
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -551,6 +552,40 @@ def _apply_patch(profile: Profile, patch: ProfilePatch, today: date) -> Profile:
     return Profile.model_validate(data)
 
 
+def _follow_diplomas(store: Store, old: list[Education], new: list[Education]) -> list[str]:
+    """Goals name diplomas by position: move those choices with the diplomas."""
+
+    def moved(index: int) -> int | None:
+        if index >= len(old):
+            return None
+        was = old[index]
+        for same in (
+            lambda e: (e.level, e.department) == (was.level, was.department),
+            lambda e: e.level == was.level,  # its department was filled in or corrected
+        ):
+            found = [n for n, e in enumerate(new) if same(e)]
+            if len(found) == 1:
+                return found[0]
+        return None
+
+    notes = []
+    for goal in store.list_goals():
+        if (chosen := goal.education_indexes) is None:
+            continue
+        kept = sorted({n for n in map(moved, chosen) if n is not None}) or None
+        lost = any(moved(i) is None for i in chosen)
+        if kept != chosen:
+            change = {"education_indexes": kept}
+            store.update_goal(goal.id, partial(Goal.model_copy, update=change))
+        if lost:
+            rest = "kalan seçimle" if kept else "bütün diplomalarınızla"
+            notes.append(
+                f"“{short(goal.name, 80)}” hedefinde seçili diploma listeden çıktı; "
+                f"hedef artık {rest} değerlendiriliyor."
+            )
+    return notes
+
+
 def _check_patch(patch: ProfilePatch, today: date) -> None:
     """Free text must not carry an ID number; places and dates must make sense."""
 
@@ -886,9 +921,12 @@ def create_server(
             for name in after
             if before[name] != after[name]
         ]
-        note = None
+        notes = []
+        if old.educations != new.educations:
+            notes += _follow_diplomas(store, old.educations, new.educations)
         if lines and had_reviews:
-            note = "Profil değiştiği için eski değerlendirmeler artık sayılmıyor."
+            notes.append("Profil değiştiği için eski değerlendirmeler artık sayılmıyor.")
+        note = " ".join(notes) or None
         text = "\n".join(lines or ["Değişiklik yok."]) + (f"\n{note}" if note else "")
         return _result(text, ChangesOut(changes=lines, note=note))
 

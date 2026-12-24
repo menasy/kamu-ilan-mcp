@@ -1111,3 +1111,25 @@ async def test_every_filter_of_a_goal_can_be_seen_to_be_edited(ctx):
         text = text_of(await call(client, "kamu_get_profile"))
     (goal,) = ctx.store.list_goals()
     assert [f.id for f in goal.filters if f.id not in text] == []
+
+
+@pytest.mark.parametrize(
+    ("educations", "kept"),
+    [
+        # Reordered: the goal follows its diploma.
+        ([{"level": "onlisans", "department": "Muhasebe"}, {"level": "lise"}], [1]),
+        # One added in front.
+        ([{"level": "lisans"}, {"level": "lise"}, {"level": "onlisans"}], [1]),
+        # The chosen one is gone: nothing is left to limit the goal to.
+        ([{"level": "onlisans", "department": "Muhasebe"}], None),
+    ],
+)
+async def test_a_goal_keeps_its_diploma_when_the_list_changes(ctx, educations, kept):
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=_DIPLOMAS)
+        await call(client, "kamu_save_goal", name="Lise işleri", education_indexes=[0])
+        result = await call(client, "kamu_update_profile", changes={"educations": educations})
+    (goal,) = ctx.store.list_goals()
+    assert goal.education_indexes == kept
+    # Only a diploma that left the list is worth telling the user about.
+    assert ("“Lise işleri”" in text_of(result)) == (kept is None)
