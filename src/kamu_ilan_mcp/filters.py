@@ -52,6 +52,7 @@ from .models import (
     Status,
     upper,
 )
+from .sources.osym import _job_type as osym_job_type
 from .text import fold
 
 Match = Literal["match", "no_match", "unknown"]
@@ -182,6 +183,15 @@ class _View:
         own = self.position.id.startswith(f"{self.job.id}#")
         single = own and self.job.source != SourceName.kamu_ik and len(self.job.positions) == 1
         return self.position.text or (self.job.text if single else "")
+
+    @property
+    def job_type(self) -> JobType | None:
+        """An ÖSYM row states its own type; one institution's rows may differ."""
+        if self.job.source == SourceName.osym and not self.is_row:
+            label, _, stated = self.position.text.partition("\n")[0].partition(":")
+            if label == "İstihdam şekli" and stated.strip():
+                return osym_job_type(stated)
+        return self.job.job_type
 
     @property
     def code_texts(self) -> list[str]:
@@ -441,7 +451,7 @@ def _education(view: _View, f: Filter) -> Match:
 
 
 def _job_type(view: _View, f: Filter) -> Match:
-    have = view.job.job_type
+    have = view.job_type
     if have is None:
         return "unknown"
     workers = {JobType.surekli_isci, JobType.gecici_isci}
@@ -626,7 +636,7 @@ def _durations(view: _View) -> list[str]:
     if stated:
         return [stated]
     by_type = {JobType.surekli_isci: "daimi", JobType.gecici_isci: "gecici"}
-    job_type = view.job.job_type
+    job_type = view.job_type
     return [by_type[job_type]] if job_type in by_type else []
 
 
@@ -960,7 +970,7 @@ _OPTIONS: dict[str, Callable[[_View], Iterable[str]]] = {
         if v.position.structured.education
         else [x.value for c in v.of(ConditionKind.education) for x in c.value.levels]
     ),
-    "job_type": lambda v: [v.job.job_type.value] if v.job.job_type else [],
+    "job_type": lambda v: [v.job_type.value] if v.job_type else [],
     "kpss_type": lambda v: v.position.structured.kpss_types or v.options(ConditionKind.kpss),
     "application_method": lambda v: [m.value for m in v.job.application_methods],
     "residence": lambda v: (

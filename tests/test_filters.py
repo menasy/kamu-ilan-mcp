@@ -801,3 +801,34 @@ def test_code_options_are_found_by_an_everyday_word():
     found = filter_options("code", "ehliyet", [coded(["6506", "6225"]).job], book)
     assert [o.value for o in found] == ["6506"]
     assert filter_options("code", "6225", [coded(["6506", "6225"]).job])[0].value == "6225"
+
+
+def test_an_osym_row_has_its_own_employment_type():
+    rows = [
+        coded(["4001"], ident="1"),
+        coded(["4001"], ident="2"),
+        coded(["4001"], ident="3"),
+    ]
+    stated = ("MEMUR", "SÖZLEŞMELİ PERSONEL", "KİT SÖZLEŞMELİ PERSONEL")
+    for c, kind in zip(rows, stated, strict=True):
+        c.position.text = f"İstihdam şekli: {kind}\nTeşkilat: MERKEZ"
+    job = rows[0].job
+    job.positions = [c.position for c in rows]  # mixed types: the job states none
+    for c in rows:
+        c.job = job
+
+    def kept(value):
+        goal = Goal(name="g", filters=[Filter(field="job_type", values=[value])])
+        return [c.position.id for c in apply_filters(goal, rows).kept]
+
+    assert kept("memur") == ["osym:1#1"]
+    assert kept("sozlesmeli") == ["osym:1#2", "osym:1#3"]
+    assert kept("isci") == []
+    assert (
+        apply_filters(
+            Goal(name="g", filters=[Filter(field="job_type", values=["memur"])]), rows
+        ).unknown_counts
+        == {}
+    )
+    found = {o.value: o.count for o in filter_options("job_type", None, [job])}
+    assert found == {"memur": 1, "sozlesmeli": 1}
