@@ -32,7 +32,8 @@ bağlamak. Bu, stdio ile çalışan yerel bir MCP sunucusu.
 Depo: https://github.com/menasy/kamu-ilan-mcp
 
 1. İşletim sistemini belirle (Linux, macOS veya Windows).
-2. `git` ve `uv` kurulu mu bak. Eksik olanın resmî kurulum yolunu göster ve kurmadan önce sor.
+2. `git` ve `uv` kurulu mu bak. Eksik olanın ne işe yaradığını bir cümleyle anlat, resmî
+   kurulum yolunu göster ve kurmadan önce sor.
    - uv, Linux/macOS: curl -LsSf https://astral.sh/uv/install.sh | sh
    - uv, Windows: powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
    - git: https://git-scm.com/downloads
@@ -71,8 +72,10 @@ Kurallar:
 
 ### Manuel kurulum
 
-1. [Git](https://git-scm.com/downloads) ve
-   [uv](https://docs.astral.sh/uv/getting-started/installation/) programlarını kurun.
+1. İki ücretsiz program kurun:
+   - [Git](https://git-scm.com/downloads): projeyi indirir.
+   - [uv](https://docs.astral.sh/uv/getting-started/installation/): Python'u ve gerekli paketleri kurup
+     programı çalıştırır. Python'u ayrıca kurmanız gerekmez.
 
 2. Projeyi indirin:
 
