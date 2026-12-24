@@ -12,6 +12,7 @@ from mcp import Client
 from kamu_ilan_mcp import models
 from kamu_ilan_mcp.models import (
     ISTANBUL,
+    Clause,
     Job,
     PlaceSet,
     Position,
@@ -21,7 +22,7 @@ from kamu_ilan_mcp.models import (
     job_id,
     position_id,
 )
-from kamu_ilan_mcp.server import create_server
+from kamu_ilan_mcp.server import create_server, reason_lines
 from kamu_ilan_mcp.store import Store
 from kamu_ilan_mcp.text import split_clauses
 
@@ -961,7 +962,7 @@ async def test_cut_reason_lists_say_how_many_are_left(ctx):
         again = await call(client, "kamu_get_job", position_ids=[job.positions[0].id])
     assert "- … 4 gerekçe daha" in text_of(saved)
     assert len(saved.structured_content["reasons"]) == 9
-    assert "… 6 gerekçe daha" in text_of(again)
+    assert "… 4 gerekçe daha" in text_of(again)
 
 
 async def test_a_job_without_official_text_cannot_be_reviewed(ctx):
@@ -979,3 +980,48 @@ async def test_a_job_without_official_text_cannot_be_reviewed(ctx):
     assert "text_version:" not in text and "henüz değerlendirilmedi" not in text
     assert "değerlendirme yapılamaz" in text and "resmî ilandan kontrol edin" in text.lower()
     assert "değerlendirme yapılamaz" in refused
+
+
+async def test_get_job_prints_settled_and_required_sentences(ctx):
+    text = "\n".join(
+        [
+            "1. Lise mezunu olmak.",
+            "2. 30 yaşını doldurmamış olmak.",
+            "3. Takım çalışmasına yatkın olmak.",
+            "BAŞVURU ŞEKLİ VE TARİHİ",
+            "Başvurunun kabul edilebilmesi için başvuru belgesini Genel Evrak Birimine şahsen "
+            "teslim etmeleri gerekmektedir.",
+            "Başvurular internetten alınır.",
+        ]
+    )
+    job = ctx.add("a", text)
+    async with Client(ctx.server) as client:
+        await call(
+            client,
+            "kamu_update_profile",
+            changes={"educations": [{"level": "lise"}], "birth_date": "1980-01-01"},
+        )
+        shown = await call(client, "kamu_get_job", position_ids=[job.positions[0].id])
+    entry = shown.structured_content["jobs"][0]["positions"][0]
+    assert entry["settled"] == "sağlanıyor: c1; sağlanmıyor: c2"
+    required = entry["required_actions"]
+    assert required and f"[{required}]" in text_of(shown)
+    output = text_of(shown)
+    assert "Sunucunun karara bağladığı cümleler: sağlanıyor: c1; sağlanmıyor: c2" in output
+    assert f"yapılmazsa başvuruyu geçersiz kılan cümleler: {required}" in output.lower()
+    assert "usul cümlesi gizlendi" in output
+
+
+def test_a_reason_names_the_copy_still_to_answer_and_is_listed_once():
+    clauses = [Clause(id=i, text="Aynı cümle.") for i in ("c4", "p1c1")]
+    clauses.append(Clause(id="c9", text="Başka cümle."))
+    reasons = [
+        "Belirsiz. İlandaki cümle: “Aynı cümle.”",
+        "Belirsiz. İlandaki cümle: “Başka cümle.”",
+        "Profil eksik.",
+    ]
+    assert reason_lines(reasons, clauses, [{"p1c1", "c9"}]) == [
+        ("Belirsiz.", ["p1c1", "c9"]),
+        ("Profil eksik.", []),
+    ]
+    assert reason_lines(reasons[:1], clauses, [set()]) == [("Belirsiz.", ["c4"])]

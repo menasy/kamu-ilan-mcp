@@ -30,6 +30,7 @@ from .models import (
     ISTANBUL,
     AlesScore,
     ApplicationMethod,
+    Clause,
     Education,
     EducationLevel,
     Experience,
@@ -46,10 +47,12 @@ from .models import (
     Position,
     Profile,
     ReviewGroup,
+    SettledClause,
     SortOrder,
     SourceName,
     Status,
     TrackState,
+    Verdict,
     refuse_national_id,
 )
 from .places import parse_places
@@ -295,6 +298,8 @@ class PositionOut(BaseModel):
     reasons: list[str] = Field(default_factory=list)
     answer_ids: str = ""
     structured: str | None = None
+    settled: str = ""  # sentences the server decided itself
+    required_actions: str = ""  # without these the application is void
     goal_id: str | None = None  # the goal whose diploma choice gave this status
     goal_note: str | None = None
 
@@ -654,10 +659,44 @@ _NO_TEXT = (
 )
 
 
-def _listed(reasons: Sequence[str], limit: int) -> list[str]:
-    """The first ``limit`` reasons and how many are left out."""
-    left = len(reasons) - limit
-    return [*reasons[:limit], *([f"… {left} gerekçe daha"] if left > 0 else [])]
+_MAX_REASONS = 8
+
+
+def reason_lines(
+    reasons: Sequence[str], clauses: Sequence[Clause], preferred: Sequence[set[str]] = ()
+) -> list[tuple[str, list[str]]]:
+    """Each reason once, with the sentences it quotes.
+
+    Of identical copies of a sentence, the one in the first ``preferred`` set
+    that has any is named.
+    """
+    found: dict[str, list[str]] = {}
+    for reason in reasons:
+        ids = found.setdefault(short(without_quote(reason), 200), [])
+        copies = [c.id for c in clauses if f"“{c.text}”" in reason]
+        if copies:
+            pick = next(
+                (i for group in preferred for i in copies if i in group),
+                copies[0],
+            )
+            if pick not in ids:
+                ids.append(pick)
+    return list(found.items())
+
+
+def _listed(lines: Sequence[str]) -> list[str]:
+    """The first reasons and how many are left out."""
+    left = len(lines) - _MAX_REASONS
+    return [*lines[:_MAX_REASONS], *([f"… {left} gerekçe daha"] if left > 0 else [])]
+
+
+def _settled_text(settled: Sequence[SettledClause]) -> str:
+    """ "sağlanıyor: c1-c3; sağlanmıyor: c5"."""
+    parts = []
+    for verdict, label in ((Verdict.met, "sağlanıyor"), (Verdict.not_met, "sağlanmıyor")):
+        if ids := [s.clause.id for s in settled if s.verdict == verdict]:
+            parts.append(f"{label}: {compress_ids(ids)}")
+    return "; ".join(parts)
 
 
 def _goal_note(goal: Goal) -> str:
@@ -688,6 +727,13 @@ def _render_jobs(out: JobsOut) -> str:
                 lines.append(f"  Kamu İK bilgisi (resmî metin değil): {p.structured}")
             if p.answer_ids:
                 lines.append(f"  Cevaplanacak cümleler: {p.answer_ids}")
+            if p.settled:
+                lines.append(f"  Sunucunun karara bağladığı cümleler: {p.settled}")
+            if p.required_actions:
+                lines.append(
+                    "  Yapılmazsa başvuruyu geçersiz kılan cümleler: "
+                    f"{p.required_actions} (kullanıcıya söyleyin)"
+                )
         if job.source_text:
             lines.append(job.source_text)
         blocks.append("\n".join(lines))
@@ -1187,10 +1233,12 @@ def create_server(
         jobs: list[JobOut] = []
         units: list[tuple[int, str]] = []  # job number, "[id] text"
         procedural = 0
+        elsewhere = 0
         for number, (job, rows) in enumerate(grouped.values()):
             positions = []
             wanted: set[str] = set()
             skipped: set[str] = set()
+            other: set[str] = set()
             owner = index.get(job.id)
             closed = _closed(job, owner, now)
             for position, _ in rows:
@@ -1206,33 +1254,31 @@ def create_server(
                 wanted.update(needed)
                 if not closed:
                     skipped.update(c.id for c in state.clauses.procedural)
+                    other.update(c.id for c in state.clauses.elsewhere)
+                required = [] if closed else [c.id for c in state.clauses.required_actions]
+                wanted.update(required)
                 reasons = []
                 if found:
-                    every = list(dict.fromkeys(found.reasons))
-                    for reason in every[:6]:
-                        quoted = next(
-                            (
-                                c.id
-                                for c in job.clauses + position.clauses
-                                if f"“{c.text}”" in reason
-                            ),
-                            None,
-                        )
-                        if quoted:
-                            wanted.add(quoted)
-                        where = f" (cümle {quoted})" if quoted else ""
-                        reasons.append(short(without_quote(reason), 200) + where)
-                    if len(every) > 6:
-                        reasons.append(f"… {len(every) - 6} gerekçe daha")
-                readable = bool(job.clauses or position.clauses)
-                if not readable:
-                    unusable = ("Resmî ilan metni okunamadı", "Şart cümleleri henüz")
-                    reasons = [r for r in reasons if not r.startswith(unusable)] + [_NO_TEXT]
+                    preferred = [
+                        set(needed),
+                        {c.id for c in state.clauses.review},
+                        {s.clause.id for s in state.clauses.settled},
+                    ]
+                    cited = reason_lines(found.reasons, job.clauses + position.clauses, preferred)
+                    for _, ids in cited[:_MAX_REASONS]:
+                        wanted.update(ids)
+                    reasons = _listed(
+                        [r + (f" (cümle {', '.join(ids)})" if ids else "") for r, ids in cited]
+                    )
                 places = sorted(position.places.provinces)
                 facts = [
                     ", ".join(short(x, 30) for x in places[:5]) or None,
                     f"{position.count} kişi" if position.count else None,
                 ]
+                readable = bool(job.clauses or position.clauses)
+                if not readable:
+                    unusable = ("Resmî ilan metni okunamadı", "Şart cümleleri henüz")
+                    reasons = [r for r in reasons if not r.startswith(unusable)] + [_NO_TEXT]
                 positions.append(
                     PositionOut(
                         position_id=position.id,
@@ -1243,6 +1289,8 @@ def create_server(
                         reasons=reasons,
                         answer_ids=compress_ids(needed) if found else "",
                         structured=_details(position),
+                        settled=_settled_text(state.clauses.settled) if found else "",
+                        required_actions=compress_ids(required),
                         goal_id=goal.id if goal else None,
                         goal_note=_goal_note(goal) if goal else None,
                     )
@@ -1259,6 +1307,7 @@ def create_server(
             if include_all:
                 wanted = {c.id for c in clauses}
             procedural += len(skipped - wanted)
+            elsewhere += len(other - wanted - skipped)
             for clause in clauses:
                 if clause.id in wanted:
                     for n, chunk in enumerate(_chunks(clause.text)):
@@ -1291,6 +1340,10 @@ def create_server(
         if procedural:
             profile_notes.append(
                 f"Cevap gerekmeyen {procedural} usul cümlesi gizlendi (include_all_text=true)."
+            )
+        if elsewhere:
+            profile_notes.append(
+                f"Başka kadrolarla ilgili {elsewhere} cümle gizlendi (include_all_text=true)."
             )
         out = JobsOut(
             jobs=jobs,
@@ -1367,14 +1420,11 @@ def create_server(
         verdict = saved.eligibility or evaluate(store, job, position, profile, now, indexes)
         found = capped(owner, verdict)
         assert found is not None  # noqa: S101  (the profile is not empty)
-        every = list(dict.fromkeys(short(without_quote(r), 200) for r in found.reasons))
-        reasons = _listed(every, 8)
+        reasons = _listed([r for r, _ in reason_lines(found.reasons, [])])
         unknown: list[str] = []
         if found.status == Status.not_eligible:
             open_ones = still_unknown(store, job, position, profile, now, indexes)
-            unknown = _listed(
-                list(dict.fromkeys(short(without_quote(r), 200) for r in open_ones)), 8
-            )
+            unknown = _listed([r for r, _ in reason_lines(open_ones, [])])
         by = "sunucu kontrolü" if found.decided_by == "server" else "yapay zekâ değerlendirmesi"
         status = STATUS_LABELS[found.status]
         lines = [f"Sonuç: {status} ({by})", *[f"- {r}" for r in reasons]]
