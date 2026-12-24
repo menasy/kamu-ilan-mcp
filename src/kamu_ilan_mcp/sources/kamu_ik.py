@@ -29,6 +29,7 @@ from ..models import (
     SourceName,
     job_id,
     position_id,
+    upper,
 )
 from ..places import parse_places
 from ..text import fold
@@ -156,12 +157,12 @@ def _details(row: dict[str, Any], ref: KamuIkRef, places: PlaceSet) -> PositionD
         provinces=sorted(places.provinces),
         education=_one_of(row.get("e"), {level.value: level for level in EducationLevel}),
         kpss_requirement=_one_of(row.get("kp"), same),
-        kpss_types=[name.upper() for name in _strings(row.get("pt"))],
+        kpss_types=[upper(name) for name in _strings(row.get("pt"))],
         kpss_min=_number(row.get("tb")),
         age_min=_age(row.get("ya")),
         age_max=_age(row.get("yu")),
         gender=_one_of(row.get("c"), {"kadin": "female", "erkek": "male"}),
-        licences=[name.upper() for name in _strings(row.get("eh"))],
+        licences=[upper(name) for name in _strings(row.get("eh"))],
         experience_required=True if row.get("dg") == 1 else None,
         experience_years=_number(row.get("dy"), 60),
         residence=collapse(row.get("ikr"), LABEL_CHARS) or None,

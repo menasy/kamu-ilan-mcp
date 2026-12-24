@@ -1195,3 +1195,52 @@ async def test_job_detail_points_out_an_hour_only_kamu_ik_states(ctx):
     async with Client(ctx.server) as client:
         shown = await call(client, "kamu_get_job", position_ids=[job.positions[0].id])
     assert "Kamu İK son başvuru saatini 17:00 gösteriyor" in text_of(shown)
+
+
+async def test_a_temporary_filter_is_named_with_the_goals_it_replaced(ctx):
+    ctx.add("a")
+    async with Client(ctx.server) as client:
+        for name, province in (("temizlik", "Ankara"), ("büro", "İzmir")):
+            await call(
+                client,
+                "kamu_save_goal",
+                name=name,
+                add_filters=[{"field": "province", "values": [province]}],
+            )
+        plain = await call(client, "kamu_search_jobs")
+        izmir = await call(
+            client, "kamu_search_jobs", filters=[{"field": "province", "values": ["izmir"]}]
+        )
+        dropped = await call(
+            client, "kamu_search_jobs", filters=[{"field": "province", "values": []}]
+        )
+        fresh = await call(
+            client, "kamu_search_jobs", filters=[{"field": "text", "values": ["temizlik"]}]
+        )
+    assert "Geçici filtre" not in text_of(plain)
+    assert plain.structured_content["temporary_filter"] is None
+    line = (
+        "Geçici filtre (yalnız bu arama): il İzmir. "
+        "Yerini aldığı kayıtlı filtre: temizlik (Ankara)."
+    )
+    assert line in text_of(izmir).split("\n\n")[:2]
+    assert izmir.structured_content["temporary_filter"] == line
+    assert dropped.structured_content["temporary_filter"] == (
+        "Geçici filtre (yalnız bu arama): il filtresi kaldırıldı. "
+        "Yerini aldığı kayıtlı filtre: temizlik (Ankara); büro (İzmir)."
+    )
+    assert fresh.structured_content["temporary_filter"] == (
+        "Geçici filtre (yalnız bu arama): ilan metninde geçen kelime temizlik."
+    )
+
+
+async def test_upper_casing_user_text_keeps_the_turkish_i(ctx):
+    async with Client(ctx.server) as client:
+        refused = await error(
+            client,
+            "kamu_update_profile",
+            changes={"kpss": [{"type": "ön lisans", "score": 70}]},
+        )
+        await call(client, "kamu_update_profile", changes={"driving_licences": ["iş makinesi"]})
+    assert "“ÖN LİSANS”" in refused
+    assert ctx.store.get_profile().driving_licences == ["İŞ MAKİNESİ"]

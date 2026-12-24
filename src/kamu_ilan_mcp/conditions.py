@@ -25,6 +25,7 @@ from .models import (
     Profile,
     SourceName,
     Verdict,
+    upper,
 )
 from .places import parse_places, provinces
 from .text import fold
@@ -367,7 +368,7 @@ def _kpss(m: re.Match[str]) -> list[Condition] | None:
 def kpss_code(written: str) -> str:
     """ "KPSS P93", "P-93" and "kpssp93" all name P93."""
     found = re.search(r"p[ -]?(\d{1,3})(?!\d)", fold(written))
-    return f"P{found[1]}" if found else written.strip().upper()
+    return f"P{found[1]}" if found else upper(written.strip())
 
 
 def _universal(kind: ConditionKind) -> Builder:
@@ -409,7 +410,7 @@ def _military_statute(_: re.Match[str]) -> list[Condition]:
 
 def _licence(m: re.Match[str]) -> list[Condition]:
     classes = re.findall(rf"\b{_LICENCE_CLASS}\b", m["list"])
-    return [_condition(K.licence, options=[c.upper() for c in classes])]
+    return [_condition(K.licence, options=[upper(c) for c in classes])]
 
 
 def _residence(m: re.Match[str]) -> list[Condition]:
@@ -1034,7 +1035,7 @@ def _from_structured(details: PositionDetails, deadline: date | None) -> list[Co
     if details.gender:
         add(K.gender, options=[details.gender])
     if details.licences:
-        add(K.licence, options=[x.upper() for x in details.licences])
+        add(K.licence, options=[upper(x) for x in details.licences])
     if details.experience_required or details.experience_years:
         add(K.experience, minimum=details.experience_years)
     if details.residence:

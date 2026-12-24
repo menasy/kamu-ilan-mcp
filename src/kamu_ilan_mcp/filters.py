@@ -37,6 +37,7 @@ from .models import (
     Position,
     SourceName,
     Status,
+    upper,
 )
 from .text import fold
 
@@ -520,8 +521,8 @@ def _gender(view: _View, f: Filter) -> Match:
 
 def _licence(view: _View, f: Filter) -> Match:
     have = view.position.structured.licences or view.options(ConditionKind.licence)
-    wanted = {v.strip().upper() for v in f.values}
-    hit = any(licence_covers(w, x.upper()) for w in wanted for x in have) or (
+    wanted = {upper(v.strip()) for v in f.values}
+    hit = any(licence_covers(w, upper(x)) for w in wanted for x in have) or (
         "*" in have and not _wanted(f) & _NO
     )
     return _named(view, f, "licence", have, hit)

@@ -74,6 +74,7 @@ from .render import (
     render_search,
     search_output,
     source_block,
+    temporary_note,
     value_label,
     without_quote,
 )
@@ -1214,6 +1215,7 @@ def create_server(
             sources=statuses,
         )
         out = SearchReply.model_validate(search_output(result, now).model_dump())
+        out.temporary_filter = temporary_note([g for g in goals if g.active], temporary)
         profile = store.get_profile()
         if profile != Profile() and section == "main" and offset == 0:
             for item in [i for g in result.groups for i in g.items][:3]:

@@ -228,6 +228,11 @@ class MergedJob(BaseModel):
 # --- Profile and goals -------------------------------------------------------
 
 
+def upper(text: str) -> str:
+    """Upper case the Turkish way: "lisans" becomes "LİSANS"."""
+    return text.replace("i", "İ").upper()
+
+
 class _UserModel(BaseModel):
     """User input: unknown keys are refused and values never appear in errors."""
 
@@ -248,7 +253,7 @@ class Kpss(_UserModel):
     @field_validator("type")
     @classmethod
     def _upper(cls, value: str) -> str:
-        return value.strip().upper()
+        return upper(value.strip())
 
 
 class AlesScore(_UserModel):
@@ -403,7 +408,7 @@ class Profile(_UserModel):
     @field_validator("driving_licences")
     @classmethod
     def _upper_licences(cls, value: list[str]) -> list[str]:
-        return [item.strip().upper() for item in value]
+        return [upper(item.strip()) for item in value]
 
     @model_validator(mode="after")
     def _safe(self, info: ValidationInfo) -> "Profile":

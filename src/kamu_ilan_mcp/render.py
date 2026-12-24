@@ -266,6 +266,49 @@ def describe_filter(f: Filter) -> str:
     return f"{name}: {', '.join(values)} ({EFFECT_LABELS[f.effect]}{extra}){closed}"
 
 
+def temporary_note(goals: Sequence[Goal], temporary: Sequence[Filter]) -> str | None:
+    """What this search filtered by for once, and which saved filters that set aside."""
+    if not temporary:
+        return None
+
+    def values(f: Filter) -> str:
+        shown = describe_filter(f.model_copy(update={"effect": "must", "active": True}))
+        return shown.partition(": ")[2].removesuffix(f" ({EFFECT_LABELS['must']})")
+
+    def name(f: Filter) -> str:
+        return lower(FIELD_LABELS[f.field])
+
+    pieces = []
+    for f in temporary:
+        if not f.values:
+            pieces.append(f"{name(f)} filtresi kaldırıldı")
+            continue
+        effect = "" if f.effect == "must" else f" ({EFFECT_LABELS[f.effect]})"
+        pieces.append(f"{name(f)} {values(f)}{effect}")
+    line = f"Geçici filtre (yalnız bu arama): {'; '.join(pieces)}."
+
+    cleared = {f.field for f in temporary if not f.values}
+    given = {(f.field, f.effect): (f.op, f.values) for f in temporary}
+    one_field = len({f.field for f in temporary}) == 1
+    replaced = []
+    for goal in goals:
+        old = [
+            f
+            for f in goal.filters
+            if f.active
+            and (f.field in cleared or (f.field, f.effect) in given)
+            and given.get((f.field, f.effect)) != (f.op, f.values)
+        ]
+        if old:
+            was = "; ".join(values(f) if one_field else f"{name(f)} {values(f)}" for f in old)
+            replaced.append(f"{short(goal.name, 80)} ({was})")
+    if len(replaced) > 5:
+        replaced[5:] = [f"… {len(replaced) - 5} hedef daha"]
+    if replaced:
+        line += f" Yerini aldığı kayıtlı filtre: {'; '.join(replaced)}."
+    return line
+
+
 def describe_goal(goal: Goal, budget: int = 4_000) -> str:
     """Within ``budget`` characters; filters that do not fit are only counted."""
     state = "" if goal.active else " [durduruldu]"
@@ -411,6 +454,7 @@ class GroupOut(BaseModel):
 
 class SearchOut(BaseModel):
     message: str | None = None
+    temporary_filter: str | None = None
     section: str | None = None
     groups: list[GroupOut] = Field(default_factory=list)
     total: int = 0
@@ -693,7 +737,7 @@ def _shared_warnings(out: SearchOut) -> dict[str, list[int]]:
 
 def render_search(out: SearchOut) -> str:
     shared = _shared_warnings(out)
-    blocks = [out.message] if out.message else []
+    blocks = [x for x in (out.message, out.temporary_filter) if x]
     if out.section:
         blocks.append(out.section)
     number = 0
