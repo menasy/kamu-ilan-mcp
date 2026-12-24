@@ -2026,3 +2026,26 @@ async def test_a_rejected_row_lists_no_guide_note_among_the_unknowns(ctx):
         by_server = text_of(await call(client, "kamu_get_job", position_ids=[ident]))
     for out in (by_review, by_server):
         assert "Uygun değil" in out and "kodlar profil" not in out.lower(), out
+
+
+async def test_no_kpss_score_decides_a_table_row_until_a_score_is_saved(ctx):
+    job = add_rows(ctx, "A", [("Memur", "Ankara", ["4001"])])
+    row = job.positions[0].model_copy(deep=True)
+    row.structured.education = models.EducationLevel.lisans
+    ctx.store.upsert_jobs(job.source, [job.model_copy(update={"positions": [row]})], False, NOW)
+    async with Client(ctx.server) as client:
+        tools = (await client.list_tools()).tools
+        described = next(t for t in tools if t.name == "kamu_update_profile").description
+        await call(client, "kamu_update_profile", changes=ME)
+        changed = await call(client, "kamu_update_profile", changes={"kpss": []})
+        found = await call(client, "kamu_search_jobs")
+        shown = await call(client, "kamu_get_job", position_ids=[row.id])
+        score = {"year": 2026, "type": "P3", "score": 75}
+        await call(client, "kamu_update_profile", changes={"kpss": [score]})
+        later = await call(client, "kamu_get_job", position_ids=[row.id])
+    assert "kpss []: has no score" in described
+    assert "KPSS: puanı yok" in text_of(changed)
+    assert "Durum: Uygun değil" in text_of(shown)
+    assert "KPSS puanınız yok" in text_of(shown)
+    assert "KPSS sonucunuzu eklerseniz" not in text_of(found)
+    assert "KPSS puanınız yok" not in text_of(later)

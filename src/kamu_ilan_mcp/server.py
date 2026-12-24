@@ -1206,8 +1206,8 @@ def create_server(
 
     @server.tool(
         name="kamu_update_profile",
-        description="Change only the given profile fields, after the user said yes. "
-        "Returns old and new values. Dates are YYYY-MM-DD.",
+        description="Change only the given fields, after the user's yes. Returns old and new. "
+        "Dates YYYY-MM-DD. kpss []: has no score.",
         **_hints("Profili güncelle", read=False, destructive=True),
     )
     async def kamu_update_profile(
