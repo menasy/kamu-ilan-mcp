@@ -3,7 +3,7 @@ from datetime import date, datetime, time, timedelta
 import pytest
 
 from kamu_ilan_mcp import search as search_module
-from kamu_ilan_mcp.eligibility import save_review, text_version_of
+from kamu_ilan_mcp.eligibility import load_review, profile_hash, save_review, text_version_of
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     ClauseReview,
@@ -472,3 +472,57 @@ def test_a_position_the_filters_raise_on_is_dropped_too(store, monkeypatch):
     result = search(store, [ALL], NOW)
     assert keys(result) == ["a"]
     assert result.unreadable_count == 1
+
+
+def _two_diplomas() -> Profile:
+    return Profile(
+        educations=[
+            Education(level=EducationLevel.lise),
+            Education(level=EducationLevel.onlisans, department="Muhasebe"),
+        ]
+    )
+
+
+def test_a_goal_limited_to_one_diploma_is_judged_with_it_alone(store):
+    job = make("on", text="1. Ön lisans mezunu olmak.")
+    save(store, job)
+    store.save_profile(_two_diplomas())
+    lise = Goal(name="Lise işleri", education_indexes=[0], show_not_eligible=True)
+    result = search(store, [lise], NOW)
+    assert result.groups[0].items[0].positions[0].eligibility.status == "not_eligible"
+    assert search(store, [ALL], NOW).groups[0].items[0].positions[0].eligibility.status != (
+        "not_eligible"
+    )
+
+
+def test_a_position_of_two_goals_shows_the_better_status_and_names_the_goal(store):
+    save(store, make("on", text="1. Ön lisans mezunu olmak."))
+    store.save_profile(_two_diplomas())
+    lise = Goal(name="Lise işleri", education_indexes=[0])
+    onlisans = Goal(name="Muhasebe işleri", education_indexes=[1])
+    result = search(store, [lise, onlisans], NOW)
+    (group,) = result.groups
+    assert group.goal_name == "Muhasebe işleri"
+    item = group.items[0]
+    assert item.positions[0].eligibility.status == "maybe"
+    assert item.positions[0].goal_id == onlisans.id
+    assert any("“Muhasebe işleri” hedefindeki diploma" in note for note in item.notes)
+
+
+def test_a_review_is_bound_to_the_diploma_choice(store):
+    job = make("on", text="1. Lise mezunu olmak.\n2. Takım çalışmasına yatkın olmak.")
+    save(store, job)
+    profile = _two_diplomas()
+    store.save_profile(profile)
+    position = job.positions[0]
+    version = text_version_of(job, position)
+    answers = [ClauseReview(clause_id="c2", verdict=Verdict.met)]
+    save_review(store, job, position, profile, version, answers, now=NOW, education_indexes=[0])
+    assert load_review(store, job, position, profile, education_indexes=[0])
+    assert load_review(store, job, position, profile) is None
+    assert load_review(store, job, position, profile, education_indexes=[1]) is None
+    assert evaluate(store, job, position, profile, NOW, [0]).status == "eligible"
+    assert evaluate(store, job, position, profile, NOW).status == "maybe"
+    # Choosing every diploma is no choice at all.
+    assert profile_hash(profile, [1, 0]) == profile_hash(profile)
+    assert profile_hash(profile, [0]) != profile_hash(profile)

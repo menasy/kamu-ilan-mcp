@@ -81,9 +81,11 @@ from .search import (
     capped,
     closing_moment,
     evaluate,
+    goal_for_position,
     is_expired,
     load_jobs,
     partial_notes,
+    related_notes,
     resolved,
     review_state,
     search,
@@ -246,6 +248,7 @@ class FilterChange(_Input):
 
 class SearchReply(SearchOut):
     needs_review: list[str] = Field(default_factory=list)
+    review_goal_ids: dict[str, str] = Field(default_factory=dict)  # for some of needs_review
 
 
 class ProfileOut(BaseModel):
@@ -269,6 +272,7 @@ class GoalOut(BaseModel):
 
 class DeleteOut(BaseModel):
     deleted: bool
+    complete: bool = True  # False: old copies are still on disk
     counts: dict[str, int]
     message: str
     code: str | None = None  # needed to delete
@@ -289,6 +293,8 @@ class PositionOut(BaseModel):
     reasons: list[str] = Field(default_factory=list)
     answer_ids: str = ""
     structured: str | None = None
+    goal_id: str | None = None  # the goal whose diploma choice gave this status
+    goal_note: str | None = None
 
 
 class JobOut(BaseModel):
@@ -310,6 +316,7 @@ class ReviewOut(BaseModel):
     status: str
     decided_by: str
     reasons: list[str]
+    goal_id: str | None = None
 
 
 class TrackOut(BaseModel):
@@ -553,7 +560,9 @@ def _age(moment: datetime, now: datetime) -> str:
     return f"{hours} saat önce" if hours < 48 else f"{hours // 24} gün önce"
 
 
-def _job_notes(job: OpenJob, row_from_elsewhere: bool, now: datetime) -> list[str]:
+def _job_notes(
+    job: OpenJob, row_from_elsewhere: bool, now: datetime, jobs: dict[str, OpenJob]
+) -> list[str]:
     merged, shown = job.merged, job.view.job
     notes = []
     if merged.cancelled:
@@ -575,6 +584,7 @@ def _job_notes(job: OpenJob, row_from_elsewhere: bool, now: datetime) -> list[st
     if duplicates := [i for i in merged.possible_duplicates if safe_id(i)][:3]:
         notes.append(f"Aynı ilan olabilir: {', '.join(duplicates)}")
     notes += partial_notes(merged)
+    notes += related_notes(merged, {i: j.view.job for i, j in jobs.items()})
     return notes
 
 
@@ -589,6 +599,17 @@ def _closed(job: Job, owner: OpenJob | None, now: datetime) -> str | None:
     return None
 
 
+def _goal_note(goal: Goal) -> str:
+    return (
+        f"Değerlendirme “{short(goal.name, 80)}” hedefindeki diploma seçimine göre "
+        f"(goal_id={goal.id})."
+    )
+
+
+def _indexes(goal_id: str | None, goals: Sequence[Goal]) -> list[int] | None:
+    return next((g.education_indexes for g in goals if g.id == goal_id), None)
+
+
 def _render_jobs(out: JobsOut) -> str:
     blocks = list(out.profile_notes)
     for job in out.jobs:
@@ -598,6 +619,8 @@ def _render_jobs(out: JobsOut) -> str:
             lines.append(f"  text_version: {p.text_version}")
             if p.status:
                 lines.append(f"  Durum: {p.status}")
+            if p.goal_note:
+                lines.append(f"  {p.goal_note}")
             lines += [f"  - {reason}" for reason in p.reasons]
             if p.structured:
                 lines.append(f"  Kamu İK bilgisi (resmî metin değil): {p.structured}")
@@ -891,7 +914,13 @@ def create_server(
         }
         listed = ", ".join(f"{n} {labels.get(k, k)}" for k, n in counts.items())
         issued = None
-        if confirm:
+        complete = getattr(counts, "complete", True)
+        if confirm and not complete:
+            message = (
+                f"Kayıtlar silindi ({listed}), ancak eski kopyaları diskten henüz temizlenemedi. "
+                "Açık olan diğer Claude pencerelerini kapatıp silme işlemini yeniden çalıştırın."
+            )
+        elif confirm:
             message = f"Silindi: {listed}. Herkese açık ilanlar duruyor."
         else:
             issued = secrets.token_hex(3)
@@ -901,7 +930,13 @@ def create_server(
                 f"Silinecekler: {listed}. Henüz hiçbir şey silinmedi. Kullanıcıya sorun; "
                 f"onaylarsa confirm=true ve code={issued} ile tekrar çağırın (10 dakika geçerli)."
             )
-        out = DeleteOut(deleted=confirm, counts=counts, message=message, code=issued)
+        out = DeleteOut(
+            deleted=confirm,
+            complete=complete,
+            counts=dict(counts),
+            message=message,
+            code=issued,
+        )
         return _result(message, out)
 
     @server.tool(
@@ -996,13 +1031,19 @@ def create_server(
             for item in [i for g in result.groups for i in g.items][:3]:
                 job = job_view(item.job, exclude=exclude).job
                 position = item.positions[0].position
-                if review_state(store, job, position, profile, now).pending:
+                goal_id = item.positions[0].goal_id
+                indexes = _indexes(goal_id, saved)
+                if review_state(store, job, position, profile, now, indexes).pending:
                     out.needs_review.append(position.id)
+                    if goal_id:
+                        out.review_goal_ids[position.id] = goal_id
         text = render_search(out)
         if out.needs_review:
-            text += "\n\nDeğerlendirilmesi gereken ilk ilanlar (kamu_get_job): " + ", ".join(
-                out.needs_review
-            )
+            listed = [
+                f"{i} (goal_id={out.review_goal_ids[i]})" if i in out.review_goal_ids else i
+                for i in out.needs_review
+            ]
+            text += "\n\nDeğerlendirilmesi gereken ilk ilanlar (kamu_get_job): " + ", ".join(listed)
         return _result(text, out)
 
     @server.tool(
@@ -1056,7 +1097,18 @@ def create_server(
             found.append((ident, view.job, position, set(view.details_from)))
         return found
 
-    def get_job(position_ids: list[str], offset: int, include_all: bool) -> CallToolResult:
+    def named_goal(goal_id: str | None) -> Goal | None:
+        if goal_id is None:
+            return None
+        found = next((g for g in store.list_goals() if g.id == goal_id), None)
+        if found is None:
+            raise ToolError(f"Hedef bulunamadı: {short(goal_id, 20)}. kamu_get_profile'a bakın.")
+        return found
+
+    def get_job(
+        position_ids: list[str], offset: int, include_all: bool, goal_id: str | None
+    ) -> CallToolResult:
+        asked = named_goal(goal_id)
         now = clock()
         profile = store.get_profile()
         index = {ident: j for j in load_jobs(store, now, disabled()) for ident in j.ids}
@@ -1076,7 +1128,13 @@ def create_server(
             owner = index.get(job.id)
             closed = _closed(job, owner, now)
             for position, _ in rows:
-                state = review_state(store, job, position, profile, now)
+                goal = asked
+                if goal is None and owner and not closed and profile != Profile():
+                    goal = goal_for_position(store, owner, job, position, profile, now)
+                indexes = goal.education_indexes if goal else None
+                if goal and (indexes is None or closed):
+                    goal = None
+                state = review_state(store, job, position, profile, now, indexes)
                 found = None if closed else capped(owner, state.eligibility)
                 needed = [] if closed else [c.id for c in state.needed]
                 wanted.update(needed)
@@ -1112,6 +1170,8 @@ def create_server(
                         reasons=reasons,
                         answer_ids=compress_ids(needed) if found else "",
                         structured=_details(position),
+                        goal_id=goal.id if goal else None,
+                        goal_note=_goal_note(goal) if goal else None,
                     )
                 )
             header = f"## {short(job.institution, 80)} — {short(job.title, 120)}"
@@ -1120,7 +1180,7 @@ def create_server(
                 link += f" (sitede aratın: {short(job.official_search_title or job.title, 120)})"
             header += f"\nKaynak: {SOURCE_LABELS[job.source]} {link}\n{deadline_text(job, now)}"
             borrowed_any = any(b for _, b in rows) and job.source != SourceName.kamu_ik
-            notes = _job_notes(owner, borrowed_any, now) if owner else []
+            notes = _job_notes(owner, borrowed_any, now, index) if owner else []
             own = [c for p, _ in rows for c in p.clauses]
             clauses = job.clauses + own
             if include_all:
@@ -1179,16 +1239,17 @@ def create_server(
         position_ids: Annotated[list[_Id], Field(min_length=1, max_length=5)],
         offset: Annotated[int, Field(ge=0)] = 0,
         include_all_text: bool = False,
+        goal_id: _Id | None = None,
     ) -> Annotated[CallToolResult, JobsOut]:
         if offset == 0:
             # Read the official announcement again when the copy is over an hour old.
             found = await asyncio.to_thread(locate, position_ids)
             for ident in dict.fromkeys(job.id for _, job, _, _ in found):
                 await sync.refresh_one(ident)
-        return await asyncio.to_thread(get_job, position_ids, offset, include_all_text)
+        return await asyncio.to_thread(get_job, position_ids, offset, include_all_text, goal_id)
 
     def save_review_answers(
-        position_id: str, version: str, groups: list[ReviewGroup]
+        position_id: str, version: str, groups: list[ReviewGroup], goal_id: str | None
     ) -> CallToolResult:
         now = clock()
         profile = store.get_profile()
@@ -1201,7 +1262,11 @@ def create_server(
         owner = index.get(job.id)
         if closed := _closed(job, owner, now):
             raise ToolError(f"{closed}; bu kayıt için değerlendirme kaydedilmez.")
-        state = review_state(store, job, position, profile, now)
+        goal = named_goal(goal_id)
+        if goal is None and owner:
+            goal = goal_for_position(store, owner, job, position, profile, now)
+        indexes = goal.education_indexes if goal else None
+        state = review_state(store, job, position, profile, now, indexes)
         order = [c.id for c in job.clauses + position.clauses]
         reviewable = {c.id for c in state.clauses.review}
         answers = []
@@ -1212,19 +1277,36 @@ def create_server(
                 ids += _expand_range(given, order, reviewable)
             answers += expand_groups([group.model_copy(update={"clause_ids": ids})])
         try:
-            saved = save_review(store, job, position, profile, version, answers, now=now)
+            saved = save_review(
+                store,
+                job,
+                position,
+                profile,
+                version,
+                answers,
+                now=now,
+                education_indexes=indexes,
+            )
         except ValueError as error:
             raise ToolError(short(str(error), 1500)) from None
-        found = capped(owner, saved.eligibility or evaluate(store, job, position, profile, now))
+        verdict = saved.eligibility or evaluate(store, job, position, profile, now, indexes)
+        found = capped(owner, verdict)
         assert found is not None  # noqa: S101  (the profile is not empty)
         reasons = list(dict.fromkeys(short(without_quote(r), 200) for r in found.reasons))[:8]
         by = "sunucu kontrolü" if found.decided_by == "server" else "yapay zekâ değerlendirmesi"
         status = STATUS_LABELS[found.status]
-        text = "\n".join([f"Sonuç: {status} ({by})", *[f"- {r}" for r in reasons]])
-        return _result(
-            text,
-            ReviewOut(position_id=position.id, status=status, decided_by=by, reasons=reasons),
+        lines = [f"Sonuç: {status} ({by})", *[f"- {r}" for r in reasons]]
+        used = goal if goal and indexes is not None else None
+        if used:
+            lines.append(_goal_note(used))
+        out = ReviewOut(
+            position_id=position.id,
+            status=status,
+            decided_by=by,
+            reasons=reasons,
+            goal_id=used.id if used else None,
         )
+        return _result("\n".join(lines), out)
 
     @server.tool(
         name="kamu_save_review",
@@ -1240,8 +1322,11 @@ def create_server(
         position_id: _Id,
         text_version: Annotated[str, Field(max_length=64)],
         answers: Annotated[list[ReviewGroup], Field(max_length=200)],
+        goal_id: _Id | None = None,
     ) -> Annotated[CallToolResult, ReviewOut]:
-        return await asyncio.to_thread(save_review_answers, position_id, text_version, answers)
+        return await asyncio.to_thread(
+            save_review_answers, position_id, text_version, answers, goal_id
+        )
 
     # --- tracking ------------------------------------------------------------
 
@@ -1255,6 +1340,8 @@ def create_server(
 
     def track_job(ident: str, state: TrackState, note: str) -> CallToolResult:
         now = clock()
+        if len(note) > _MAX_INPUT:
+            raise ToolError(f"Not en fazla {_MAX_INPUT} karakter olabilir; kısaltıp tekrar verin.")
         _safe(note)
         index = {i: j for j in load_jobs(store, now, disabled()) for i in j.ids}
         job = find_jobs(ident, index)
@@ -1270,8 +1357,10 @@ def create_server(
         key = old.job_id if old else job.merged.id
         try:
             store.set_tracking(key, state, clean(note), now)
-        except (KeyError, ValueError):
+        except KeyError:
             raise ToolError("İlan takibe alınamadı; kamu_search_jobs ile tekrar bulun.") from None
+        except ValueError as error:
+            raise ToolError(f"Not kaydedilemedi: {short(str(error), 200)}") from None
         # Keep what the user last saw, so that an unreported change is still reported.
         if old:
             store.acknowledge_tracking(key, old.deadline, old.cancelled)
@@ -1287,7 +1376,7 @@ def create_server(
         **_hints("İlanı takip et", read=False, destructive=True),
     )
     async def kamu_track_job(
-        job_id: _Id, state: TrackState, note: _Value = ""
+        job_id: _Id, state: TrackState, note: Annotated[str, Field(max_length=10_000)] = ""
     ) -> Annotated[CallToolResult, TrackOut]:
         return await asyncio.to_thread(track_job, job_id, state, note)
 

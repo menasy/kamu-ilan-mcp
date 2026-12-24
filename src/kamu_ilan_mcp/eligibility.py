@@ -104,8 +104,20 @@ def text_version_of(job: Job, position: Position) -> str:
     return text_version(job.clauses + position.clauses)
 
 
-def profile_hash(profile: Profile) -> str:
-    canonical = json.dumps(profile.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+def diploma_choice(profile: Profile, education_indexes: list[int] | None) -> list[int] | None:
+    """The diplomas a goal applies with; choosing every one of them is no choice."""
+    every = set(range(len(profile.educations)))
+    if education_indexes is None or every <= set(education_indexes):
+        return None
+    return sorted(every & set(education_indexes))
+
+
+def profile_hash(profile: Profile, education_indexes: list[int] | None = None) -> str:
+    data = profile.model_dump(mode="json")
+    choice = diploma_choice(profile, education_indexes)
+    if choice is not None:
+        data["education_indexes"] = choice
+    canonical = json.dumps(data, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
@@ -256,9 +268,15 @@ def _parent_answers(store: Store, job: Job, owner: str) -> list[ClauseReview]:
     return [a for a in stored.answers if a.verdict == Verdict.met and a.clause_id in shared]
 
 
-def load_review(store: Store, job: Job, position: Position, profile: Profile) -> Review | None:
-    """The stored answers that still fit this profile and this wording."""
-    owner = profile_hash(profile)
+def load_review(
+    store: Store,
+    job: Job,
+    position: Position,
+    profile: Profile,
+    education_indexes: list[int] | None = None,
+) -> Review | None:
+    """The stored answers that still fit this profile, diploma choice and wording."""
+    owner = profile_hash(profile, education_indexes)
     version = text_version_of(job, position)
     stored = store.get_review(position.id, owner, version)
     if stored:
@@ -278,16 +296,17 @@ def save_review(
     answers: list[ClauseReview],
     *,
     now: datetime,
+    education_indexes: list[int] | None = None,
 ) -> ReviewResult:
     """Store complete answers; ``ValueError`` names what is wrong with them."""
     if text_version != text_version_of(job, position):
         raise ValueError("İlan metni değişmiş; ilanı yeniden okuyup değerlendirin.")
-    checks = check(extract(job, position), profile, now)
+    checks = check(extract(job, position), profile, now, education_indexes)
     needed = clauses_to_review(job, position, checks)
     required = [c.id for c in needed.review]
     allowed = {c.id for c in job.clauses + position.clauses}  # real ids; the rest are invented
     given = Counter(a.clause_id for a in answers)
-    owner = profile_hash(profile)
+    owner = profile_hash(profile, education_indexes)
     reused = [
         a
         for a in _parent_answers(store, job, owner)
@@ -315,9 +334,8 @@ def save_review(
     )
     store.save_review(review)
     _share_with_siblings(store, job, owner, answers, now)
-    return ReviewResult(
-        review=review, eligibility=final_status(job, position, profile, checks, review)
-    )
+    eligibility = final_status(job, position, profile, checks, review, education_indexes)
+    return ReviewResult(review=review, eligibility=eligibility)
 
 
 def _share_with_siblings(
@@ -378,6 +396,7 @@ def final_status(
     profile: Profile,
     checks: list[Check],
     review: Review | None,
+    education_indexes: list[int] | None = None,
 ) -> Eligibility:
     texts = {c.id: c.text for c in job.clauses + position.clauses}
     missing = sorted(
@@ -408,7 +427,7 @@ def final_status(
 
     current = review is not None and (
         review.position_id == position.id
-        and review.profile_hash == profile_hash(profile)
+        and review.profile_hash == profile_hash(profile, education_indexes)
         and review.text_version == text_version_of(job, position)
     )
     answers = {a.clause_id: a for a in review.answers} if review and current else {}

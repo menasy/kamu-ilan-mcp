@@ -3,11 +3,13 @@ import os
 import subprocess
 import sys
 import threading
+import uuid
 from datetime import date, datetime, time, timedelta
 
 import pytest
 from mcp import Client
 
+from kamu_ilan_mcp import models
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     Job,
@@ -760,3 +762,125 @@ async def test_source_status_is_never_read_on_the_event_loop(ctx):
         await call(client, "kamu_source_status")
     assert seen
     assert loop_thread not in seen
+
+
+# --- diplomas, deletion, notes ----------------------------------------------
+
+_DIPLOMAS = {
+    "educations": [{"level": "lise"}, {"level": "onlisans", "department": "Muhasebe"}],
+}
+
+
+async def test_the_diploma_choice_of_a_goal_reaches_get_job_and_save_review(ctx):
+    job = ctx.add("a", "1. Ön lisans mezunu olmak.\n2. Takım çalışmasına yatkın olmak.")
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=_DIPLOMAS)
+        goal = await call(client, "kamu_save_goal", name="Lise işleri", education_indexes=[0])
+        goal_id = goal.structured_content["goal_id"]
+        # The only goal listing it limits the diplomas: it is applied and named.
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        position = shown.structured_content["jobs"][0]["positions"][0]
+        assert position["status"] == "Uygun değil"
+        assert position["goal_id"] == goal_id
+        assert "“Lise işleri” hedefindeki diploma" in text_of(shown)
+        explicit = await call(client, "kamu_get_job", position_ids=[ident], goal_id=goal_id)
+        assert explicit.structured_content["jobs"][0]["positions"][0]["status"] == "Uygun değil"
+        saved = await call(
+            client,
+            "kamu_save_review",
+            position_id=ident,
+            text_version=position["text_version"],
+            answers=[{"verdict": "met", "clause_ids": ["c2"]}],
+        )
+        assert saved.structured_content["status"] == "Uygun değil"
+        assert "Lise işleri" in text_of(saved)
+        missing = await error(client, "kamu_get_job", position_ids=[ident], goal_id="yok")
+    assert "Hedef bulunamadı" in missing
+
+
+async def test_an_unlimited_goal_listing_the_same_position_wins(ctx):
+    job = ctx.add("a", "1. Ön lisans mezunu olmak.")
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=_DIPLOMAS)
+        await call(client, "kamu_save_goal", name="Lise işleri", education_indexes=[0])
+        await call(client, "kamu_save_goal", name="Hepsi")
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        found = await call(client, "kamu_search_jobs")
+    position = shown.structured_content["jobs"][0]["positions"][0]
+    assert position["status"] == "Uygun olabilir"
+    assert position["goal_id"] is None
+    assert found.structured_content["groups"][0]["goal"] == "Hepsi"
+
+
+async def test_search_says_which_goal_to_review_with(ctx):
+    ctx.add("a", "1. Ön lisans mezunu olmak.\n2. Takım çalışmasına yatkın olmak.")
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=_DIPLOMAS)
+        goal = await call(client, "kamu_save_goal", name="Ön lisans", education_indexes=[1])
+        goal_id = goal.structured_content["goal_id"]
+        found = await call(client, "kamu_search_jobs")
+    ident = found.structured_content["needs_review"][0]
+    assert found.structured_content["review_goal_ids"] == {ident: goal_id}
+    assert f"goal_id={goal_id}" in text_of(found)
+
+
+async def test_deletion_that_could_not_wipe_old_copies_says_so(ctx, monkeypatch):
+    monkeypatch.setattr(ctx.store, "_empty_log", lambda: False)
+    async with Client(ctx.server) as client:
+        counted = await call(client, "kamu_delete_my_data")
+        done = await call(
+            client,
+            "kamu_delete_my_data",
+            confirm=True,
+            code=counted.structured_content["code"],
+        )
+    text = text_of(done)
+    assert done.structured_content["complete"] is False
+    assert not text.startswith("Silindi")
+    assert "temizlenemedi" in text and "kapatıp" in text
+
+
+@pytest.mark.parametrize(
+    ("note", "reason"),
+    [("x" * 600, "Not en fazla 500 karakter"), ("tc 10000000146", "T.C. kimlik")],
+)
+async def test_a_refused_tracking_note_states_why(ctx, note, reason):
+    job = ctx.add("a")
+    async with Client(ctx.server) as client:
+        message = await error(client, "kamu_track_job", job_id=job.id, state="saved", note=note)
+    assert reason in message
+    assert ctx.store.list_tracking() == []
+
+
+async def test_partial_cancellations_are_visible_in_search_and_detail(ctx):
+    city = {"institution": "Ankara Belediyesi"}
+    job = ctx.add("is", title="Temizlik görevlisi alımı", **city)
+    ctx.add("kismi", title="Temizlik görevlisi alımı kısmi iptal ilanı", **city)
+    other = ctx.add("baska", title="Aşçı alımı", institution="İzmir Belediyesi")
+    # Fits none of the jobs for sure: it stays an item of its own and warns the other.
+    ctx.add("acikta", title="Aşçı ve şoför alımı kısmi iptal ilanı", institution="İzmir Belediyesi")
+    ctx.add("iki", title="Aşçı alımı", institution="İzmir Belediyesi")
+    async with Client(ctx.server) as client:
+        found = await call(client, "kamu_search_jobs")
+        attached = await call(client, "kamu_get_job", position_ids=[job.positions[0].id])
+        warned = await call(client, "kamu_get_job", position_ids=[other.positions[0].id])
+    assert "Kısmi iptal veya düzeltme duyurusu var" in text_of(found)
+    assert "Kısmi iptal veya düzeltme duyurusu var" in text_of(attached)
+    assert "ilgili olabilecek bir duyuru var" in text_of(found)
+    assert "ilgili olabilecek bir duyuru var" in text_of(warned)
+    assert "kısmi iptal ilanı" in text_of(found)
+
+
+async def test_a_random_id_is_never_mistaken_for_a_national_id(ctx, monkeypatch):
+    # The flaky case: the random hex holds 11 digits that pass the ID checksum.
+    monkeypatch.setattr(models, "uuid4", lambda: uuid.UUID("10000000146a0000000000000000000a"))
+    async with Client(ctx.server) as client:
+        await call(
+            client,
+            "kamu_save_goal",
+            name="Temizlik",
+            add_filters=[{"field": "text", "values": ["temizlik"]}],
+        )
+    assert len(ctx.store.list_goals()) == 1

@@ -422,7 +422,9 @@ class Profile(_UserModel):
 
 
 def _new_id() -> str:
-    return uuid4().hex[:12]
+    # The letter in the middle keeps any digit run too short to look like a national ID.
+    digits = uuid4().hex[:12]
+    return f"{digits[:6]}g{digits[6:]}"
 
 
 FilterOp = Literal["in", "contains", "gte", "lte", "is"]
@@ -666,6 +668,7 @@ class PositionResult(BaseModel):
     eligibility: Eligibility | None = None  # None without a profile
     conditions: list[Condition] = Field(default_factory=list)
     prefer_hits: int = 0
+    goal_id: str | None = None  # the goal whose diploma choice this was judged with
 
 
 class SearchItem(BaseModel):

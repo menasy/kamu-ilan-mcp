@@ -14,7 +14,7 @@ from datetime import datetime, time
 from typing import Any, Literal
 
 from .conditions import check, extract
-from .eligibility import clauses_to_review, final_status, load_review
+from .eligibility import clauses_to_review, diploma_choice, final_status, load_review
 from .filters import apply_filters, filter_notes
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
@@ -137,6 +137,16 @@ def partial_notes(merged: MergedJob) -> list[str]:
     ][:3]
 
 
+def related_notes(merged: MergedJob, jobs: dict[str, Job]) -> list[str]:
+    """Unattached notices that may concern this job."""
+    return [
+        f"Uyarı: bu ilanla ilgili olabilecek bir duyuru var: “{short(notice.title, 80)}” "
+        f"{safe_link(notice.official_url)}"
+        for ident in merged.related_notices[:3]
+        if (notice := jobs.get(ident))
+    ]
+
+
 def capped(owner: OpenJob | None, found: Eligibility | None) -> Eligibility | None:
     """An extension notice does not carry the conditions, so it is never certain."""
     if owner and owner.is_extension and found and found.status == Status.eligible:
@@ -145,14 +155,19 @@ def capped(owner: OpenJob | None, found: Eligibility | None) -> Eligibility | No
 
 
 def evaluate(
-    store: Store, job: Job, position: Position, profile: Profile, now: datetime
+    store: Store,
+    job: Job,
+    position: Position,
+    profile: Profile,
+    now: datetime,
+    education_indexes: list[int] | None = None,
 ) -> Eligibility | None:
     """The status with whatever review still holds; None without a profile."""
     if profile == Profile():
         return None
-    checks = check(extract(job, position), profile, now)
-    review = load_review(store, job, position, profile)
-    return final_status(job, position, profile, checks, review)
+    checks = check(extract(job, position), profile, now, education_indexes)
+    review = load_review(store, job, position, profile, education_indexes)
+    return final_status(job, position, profile, checks, review, education_indexes)
 
 
 @dataclass
@@ -164,15 +179,20 @@ class ReviewState:
 
 
 def review_state(
-    store: Store, job: Job, position: Position, profile: Profile, now: datetime
+    store: Store,
+    job: Job,
+    position: Position,
+    profile: Profile,
+    now: datetime,
+    education_indexes: list[int] | None = None,
 ) -> ReviewState:
     """What is left for the AI; with no profile nothing can be answered."""
-    checks = check(extract(job, position), profile, now)
+    checks = check(extract(job, position), profile, now, education_indexes)
     clauses = clauses_to_review(job, position, checks)
     if profile == Profile():
         return ReviewState(clauses, clauses.review, None, False)
-    review = load_review(store, job, position, profile)
-    eligibility = final_status(job, position, profile, checks, review)
+    review = load_review(store, job, position, profile, education_indexes)
+    eligibility = final_status(job, position, profile, checks, review, education_indexes)
     if eligibility.status == Status.not_eligible and eligibility.decided_by == "server":
         return ReviewState(clauses, [], eligibility, False)
     answered = {a.clause_id for a in review.answers} if review else set()
@@ -227,11 +247,24 @@ class _Entry:
     job: OpenJob
     positions: dict[str, int] = field(default_factory=dict)  # position id -> prefer hits
     goals: list[Goal] = field(default_factory=list)
+    # position id -> its best verdict and the goal that gave it
+    best: dict[str, tuple["_Judged", Goal]] = field(default_factory=dict)
 
-    def add(self, position: str, hits: int, goal: Goal) -> None:
+    def add(self, position: str, hits: int, goal: Goal, judged: "_Judged") -> None:
         self.positions[position] = max(hits, self.positions.get(position, 0))
         if goal not in self.goals:
             self.goals.append(goal)
+        held = self.best.get(position)
+        if held is None or _preference(judged, goal) < _preference(*held):
+            self.best[position] = (judged, goal)
+
+    def rank(self, position: str) -> int:
+        return _STATUS_RANK[self.best[position][0].candidate.status]
+
+    @property
+    def head(self) -> Goal:
+        """The goal the job is listed under: the one with its best verdict."""
+        return min(self.best.values(), key=lambda held: _preference(*held))[1]
 
 
 @dataclass
@@ -244,14 +277,26 @@ class _Judged:
 
 
 _Bucket = dict[str, _Entry]
+_Choice = tuple[int, ...] | None
+
+
+def _preference(judged: _Judged, goal: Goal) -> tuple[int, bool]:
+    """Better status first; at the same status a goal without a diploma limit."""
+    return (_STATUS_RANK[judged.candidate.status], goal.education_indexes is not None)
+
+
+def _choice(goal: Goal, profile: Profile) -> _Choice:
+    found = diploma_choice(profile, goal.education_indexes)
+    return None if found is None else tuple(found)
 
 
 def _judge(
-    store: Store, jobs: list[OpenJob], profile: Profile, now: datetime
+    store: Store, jobs: list[OpenJob], profile: Profile, now: datetime, choice: _Choice = None
 ) -> tuple[dict[str, _Judged], set[str]]:
     """One position that cannot be read is skipped, and its job id returned."""
     found = {}
     broken = set()
+    indexes = None if choice is None else list(choice)
     for job in jobs:
         for position in job.view.positions:
             if not safe_id(position.id):
@@ -259,8 +304,11 @@ def _judge(
                 broken.add(job.merged.id)
                 continue
             try:
-                eligibility = capped(job, evaluate(store, job.view.job, position, profile, now))
-                missing = _missing(job.view.job, position, profile, now) if eligibility else {}
+                verdict = evaluate(store, job.view.job, position, profile, now, indexes)
+                eligibility = capped(job, verdict)
+                missing = (
+                    _missing(job.view.job, position, profile, now, indexes) if eligibility else {}
+                )
                 conditions = extract(job.view.job, position)
             except Exception as error:  # one bad announcement must not end the search
                 log.warning("bir ilan okunamadı (%s)", type(error).__name__)
@@ -298,11 +346,14 @@ def _filtered(
         return apply_filters(goal, candidates)
 
 
-def _missing(job: Job, position: Position, profile: Profile, now: datetime) -> dict[str, str]:
+def _missing(
+    job: Job, position: Position, profile: Profile, now: datetime, indexes: list[int] | None
+) -> dict[str, str]:
     found = {}
-    for one in check(extract(job, position), profile, now):
+    for one in check(extract(job, position), profile, now, indexes):
         if one.verdict == Verdict.unknown:
-            for name in final_status(job, position, profile, [one], None).missing_profile_fields:
+            alone = final_status(job, position, profile, [one], None, indexes)
+            for name in alone.missing_profile_fields:
                 found[one.reason] = name
     return found
 
@@ -334,6 +385,52 @@ def _hidden(goal: Goal, judged: _Judged) -> bool:
     )
 
 
+def goal_for_position(
+    store: Store,
+    owner: OpenJob,
+    job: Job,
+    position: Position,
+    profile: Profile,
+    now: datetime,
+) -> Goal | None:
+    """The diploma-limited goal to judge a position with when none was named.
+
+    Among the active goals that list it, the one with the best status; None
+    when that is a goal without a limit, or no goal limits the diplomas.
+    """
+    goals = [g for g in store.list_goals() if g.active]
+    if all(_choice(g, profile) is None for g in goals):
+        return None
+    found: list[tuple[tuple[int, bool], Goal]] = []
+    for goal in goals:
+        choice = _choice(goal, profile)
+        indexes = None if choice is None else list(choice)
+        verdict = capped(owner, evaluate(store, job, position, profile, now, indexes))
+        candidate = Candidate(
+            job=job,
+            position=position,
+            sources=owner.sources,
+            status=verdict.status if verdict else None,
+        )
+        # A status filter would make the answer move as soon as a review is saved.
+        filters = [f for f in goal.filters if f.field != "status"]
+        if not _passed(apply_filters(goal.model_copy(update={"filters": filters}), [candidate])):
+            departments = [f for f in filters if f.field == "department"]
+            wider = [f for f in filters if f.field != "department"]
+            levels = {e.level for n, e in enumerate(profile.educations) if n in (choice or ())}
+            if not (
+                departments
+                and _passed(apply_filters(goal.model_copy(update={"filters": wider}), [candidate]))
+                and _open_to_all(job, position, extract(job, position), levels)
+            ):
+                continue
+        found.append(((_STATUS_RANK[candidate.status], choice is not None), goal))
+    if not found:
+        return None
+    best = min(found, key=lambda x: x[0])[1]
+    return best if _choice(best, profile) is not None else None
+
+
 def _restrictive(
     goal: Goal, candidates: list[Candidate], judged: dict[str, _Judged]
 ) -> RestrictiveFilter | None:
@@ -363,14 +460,14 @@ def _restrictive(
     return best
 
 
-def _sort_key(entry: _Entry, judged: dict[str, _Judged], order: str) -> tuple[Any, ...]:
+def _sort_key(entry: _Entry, order: str) -> tuple[Any, ...]:
     closes = closing_moment(entry.job.view.job) or _FAR
     if order == "newest":
         published = entry.job.view.job.published
         return (-(published.toordinal() if published else 0), entry.job.merged.id)
     if order == "deadline":
         return (closes, entry.job.merged.id)
-    rank = min(_STATUS_RANK[judged[p].candidate.status] for p in entry.positions)
+    rank = min(entry.rank(p) for p in entry.positions)
     return (rank, -max(entry.positions.values()), closes, entry.job.merged.id)
 
 
@@ -381,7 +478,7 @@ def _cluster(entries: list[_Entry]) -> list[tuple[_Entry, str | None]]:
     ordered: list[tuple[_Entry, str | None]] = []
     for entry in entries:
         waiting = [entry]
-        head = entry.goals[0].id
+        head = entry.head.id
         while waiting:
             current = waiting.pop(0)
             if current.job.merged.id in done:
@@ -398,7 +495,7 @@ def _cluster(entries: list[_Entry]) -> list[tuple[_Entry, str | None]]:
 
 def _notes(
     entry: _Entry,
-    judged: dict[str, _Judged],
+    verdicts: dict[str, set[Status | None]],
     listed: set[str],
     notices: dict[str, Job],
 ) -> list[str]:
@@ -408,15 +505,14 @@ def _notes(
         notes.append(EXTENSION_NOTE)
     if listed & set(merged.possible_duplicates):
         notes.append("Aynı ilan olabilir")
-    for ident in merged.related_notices[:3]:
-        if notice := notices.get(ident):
-            notes.append(
-                f"Uyarı: bu ilanla ilgili olabilecek bir duyuru var: “{short(notice.title, 80)}” "
-                f"{safe_link(notice.official_url)}"
-            )
+    notes += related_notes(merged, notices)
     notes += partial_notes(merged)
     for position in entry.positions:
-        candidate = judged[position].candidate
+        item, chosen = entry.best[position]
+        if chosen.education_indexes is not None and len(verdicts[position]) > 1:
+            name = short(chosen.name, 80)
+            notes.append(f"Bu sonuç “{name}” hedefindeki diploma seçimine göre.")
+        candidate = item.candidate
         for goal in entry.goals:
             for f in goal.filters:
                 if f.active and f.effect != "exclude":
@@ -455,11 +551,18 @@ def search(
         and not is_expired(j.view.job, now)
         and state_of(j) != TrackState.ignored
     ]
-    judged, broken = _judge(store, listable, profile, now)
-    candidates = [j.candidate for j in judged.values()]
-
     active = [g for g in goals if g.active] or [Goal(id="", name=AD_HOC_NAME)]
     active = [with_temporary(g, temporary_filters or ()) for g in active]
+
+    # One judgement of every position for each diploma choice the goals use.
+    broken: set[str] = set()
+    by_choice: dict[_Choice, tuple[dict[str, _Judged], list[Candidate]]] = {}
+    for goal in active:
+        if (choice := _choice(goal, profile)) not in by_choice:
+            found_judged, failed = _judge(store, listable, profile, now, choice)
+            broken |= failed
+            by_choice[choice] = (found_judged, [j.candidate for j in found_judged.values()])
+    verdicts: dict[str, set[Status | None]] = {}  # of the goals a position fits
 
     buckets: dict[str, _Bucket] = {
         name: {} for name in ("main", "nationwide", "unknown_place", "open_to_all")
@@ -469,15 +572,19 @@ def search(
     warnings: list[tuple[str, str, int]] = []  # goal, field, positions left out
 
     def put(bucket: str, goal: Goal, candidate: Candidate, hits: int) -> None:
-        item = judged[candidate.position.id]
+        item = by_choice[_choice(goal, profile)][0][candidate.position.id]
+        verdicts.setdefault(candidate.position.id, set()).add(item.candidate.status)
         if _hidden(goal, item):
             hidden.add(item.job.merged.id)
             return
         key = item.job.merged.id
         target = bucket if item.job.view.job.closes_at else "unknown_deadline"
-        buckets[target].setdefault(key, _Entry(item.job)).add(candidate.position.id, hits, goal)
+        buckets[target].setdefault(key, _Entry(item.job)).add(
+            candidate.position.id, hits, goal, item
+        )
 
     for goal in active:
+        judged, candidates = by_choice[_choice(goal, profile)]
         filtered = _filtered(goal, candidates, judged, broken)
         for name, found in (
             ("main", filtered.kept),
@@ -519,7 +626,7 @@ def search(
         buckets[name] = {k: v for k, v in buckets[name].items() if k not in main}
 
     order = active[0].sort
-    entries = sorted(buckets[section].values(), key=lambda e: _sort_key(e, judged, order))
+    entries = sorted(buckets[section].values(), key=lambda e: _sort_key(e, order))
     seen = resolved(store, store.seen_ids())
     if only_new:
         # The list shrinks as jobs are marked seen, so an offset would jump over unseen ones.
@@ -537,41 +644,49 @@ def search(
     for entry, goal_id in page:
         positions = sorted(
             entry.positions,
-            key=lambda p: (_STATUS_RANK[judged[p].candidate.status], -entry.positions[p], p),
+            key=lambda p: (entry.rank(p), -entry.positions[p], p),
         )
         for p in positions:
-            if verdict := judged[p].eligibility:
+            if verdict := entry.best[p][0].eligibility:
                 missing.update(verdict.missing_profile_fields)
         groups[goal_id or ""].items.append(
             SearchItem(
                 job=entry.job.merged,
                 positions=[
                     PositionResult(
-                        position=judged[p].candidate.position,
-                        eligibility=judged[p].eligibility,
-                        conditions=judged[p].conditions,
+                        position=entry.best[p][0].candidate.position,
+                        eligibility=entry.best[p][0].eligibility,
+                        conditions=entry.best[p][0].conditions,
                         prefer_hits=entry.positions[p],
+                        goal_id=entry.best[p][1].id
+                        if _choice(entry.best[p][1], profile) is not None
+                        else None,
                     )
                     for p in positions
                 ],
                 goal_names=[g.name for g in entry.goals],
                 is_new=not entry.job.ids & seen,
                 tracking=state_of(entry.job),
-                notes=_notes(entry, judged, listed, by_id),
-                common_reasons=list(judged[positions[0]].missing),
+                notes=_notes(entry, verdicts, listed, by_id),
+                common_reasons=list(entry.best[positions[0]][0].missing),
                 details_from=entry.job.view.details_from,
             )
         )
 
     counts: Counter[str] = Counter()
     for entry, _ in ordered:
-        undecided = [p for p in entry.positions if judged[p].candidate.status == Status.maybe]
-        counts.update({name for p in undecided for name in judged[p].missing.values()})
+        undecided = [
+            entry.best[p][0]
+            for p in entry.positions
+            if entry.best[p][0].candidate.status == Status.maybe
+        ]
+        counts.update({name for item in undecided for name in item.missing.values()})
 
     restrictive = None
     if section == "main" and not only_new:
         for goal in active:
             if not any(goal in e.goals for e in main.values()):
+                judged, candidates = by_choice[_choice(goal, profile)]
                 restrictive = _restrictive(goal, candidates, judged)
                 if restrictive:
                     break
