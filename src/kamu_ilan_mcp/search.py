@@ -6,6 +6,7 @@ counted or listed in its own section instead of being dropped silently.
 """
 
 import re
+from collections import Counter
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, time
@@ -40,6 +41,7 @@ from .models import (
     Status,
     TrackedChange,
     TrackState,
+    Verdict,
 )
 from .store import Store
 from .text import fold
@@ -208,6 +210,7 @@ class _Judged:
     job: OpenJob
     eligibility: Eligibility | None
     conditions: list[Condition]
+    missing: dict[str, str]  # reason -> the empty profile field it is about
 
 
 _Bucket = dict[str, _Entry]
@@ -220,6 +223,7 @@ def _judge(
     for job in jobs:
         for position in job.view.positions:
             eligibility = evaluate(store, job.view.job, position, profile, now)
+            missing = _missing(job.view.job, position, profile, now) if eligibility else {}
             found[position.id] = _Judged(
                 candidate=Candidate(
                     job=job.view.job,
@@ -230,8 +234,38 @@ def _judge(
                 job=job,
                 eligibility=eligibility,
                 conditions=extract(job.view.job, position),
+                missing=missing,
             )
     return found
+
+
+def _missing(job: Job, position: Position, profile: Profile, now: datetime) -> dict[str, str]:
+    found = {}
+    for one in check(extract(job, position), profile, now):
+        if one.verdict == Verdict.unknown:
+            for name in final_status(job, position, profile, [one], None).missing_profile_fields:
+                found[one.reason] = name
+    return found
+
+
+def _left_out(
+    goal: Goal, filtered_ids: set[str], name: str, candidates: list[Candidate]
+) -> set[str]:
+    """Positions that would be listed if jobs silent about ``name`` were let in."""
+    relaxed = [
+        f.model_copy(update={"include_unknown": True})
+        if f.active and f.field == name and f.effect == "must"
+        else f
+        for f in goal.filters
+    ]
+    if relaxed == goal.filters:
+        return set()
+    found = apply_filters(goal.model_copy(update={"filters": relaxed}), candidates)
+    return _passed(found) - filtered_ids
+
+
+def _passed(found: Any) -> set[str]:
+    return {c.position.id for c in [*found.kept, *found.nationwide, *found.unknown_place]}
 
 
 def _hidden(goal: Goal, judged: _Judged) -> bool:
@@ -369,7 +403,7 @@ def search(
     }
     buckets["unknown_deadline"] = {}
     hidden: set[str] = set()
-    warnings: list[tuple[str, str, int, bool]] = []  # goal, field, count, listed anyway
+    warnings: list[tuple[str, str, int]] = []  # goal, field, positions left out
 
     def put(bucket: str, goal: Goal, candidate: Candidate, hits: int) -> None:
         item = judged[candidate.position.id]
@@ -407,10 +441,15 @@ def search(
                     candidate.job, candidate.position, item.conditions, levels
                 ):
                     put("open_to_all", goal, candidate, 0)
-        for name, count in filtered.unknown_counts.items():
-            own = [f for f in goal.filters if f.active and f.field == name and f.effect == "must"]
-            listed_anyway = not own or all(f.include_unknown for f in own)
-            warnings.append((goal.name, name, count, listed_anyway))
+        for name in filtered.unknown_counts:
+            added = {
+                p
+                for p in _left_out(goal, _passed(filtered), name, candidates)
+                if not _hidden(goal, judged[p])
+                and not any(p in e.positions for e in buckets["open_to_all"].values())
+            }
+            if added:
+                warnings.append((goal.name, name, len(added)))
 
     main = buckets["main"]
     for name in ("nationwide", "unknown_place", "open_to_all"):
@@ -420,7 +459,9 @@ def search(
     entries = sorted(buckets[section].values(), key=lambda e: _sort_key(e, judged, order))
     seen = resolved(store, store.seen_ids())
     if only_new:
+        # The list shrinks as jobs are marked seen, so an offset would jump over unseen ones.
         entries = [e for e in entries if not e.job.ids & seen]
+        offset = 0
     listed = {e.job.merged.id for e in entries}
     ordered = _cluster(entries)
 
@@ -454,9 +495,15 @@ def search(
                 is_new=not entry.job.ids & seen,
                 tracking=state_of(entry.job),
                 notes=_notes(entry, judged, listed, notices),
+                common_reasons=list(judged[positions[0]].missing),
                 details_from=entry.job.view.details_from,
             )
         )
+
+    counts: Counter[str] = Counter()
+    for entry, _ in ordered:
+        undecided = [p for p in entry.positions if judged[p].candidate.status == Status.maybe]
+        counts.update({name for p in undecided for name in judged[p].missing.values()})
 
     restrictive = None
     if section == "main" and not only_new:
@@ -467,7 +514,7 @@ def search(
                     break
 
     unknown: dict[str, int] = {}
-    for _, name, count, _listed in warnings:
+    for _, name, count in warnings:
         unknown[name] = max(count, unknown.get(name, 0))
     syncing = any(s.enabled and s.refreshing and s.last_success is None for s in sources)
     message = None
@@ -483,7 +530,7 @@ def search(
         groups=[g for g in groups.values() if g.items],
         total=len(ordered),
         has_more=end < len(ordered),
-        next_offset=end if end < len(ordered) else None,
+        next_offset=end if end < len(ordered) and not only_new else None,
         unknown_place_count=len(buckets["unknown_place"]),
         nationwide_count=len(buckets["nationwide"]),
         unknown_deadline_count=len(buckets["unknown_deadline"]),
@@ -498,19 +545,22 @@ def search(
         not_eligible_hidden=len(hidden - set(buckets[section])),
         tracked_change_count=len(tracked_changes(store, now, acknowledge=False, jobs=jobs)),
         missing_profile_fields=sorted(missing),
+        missing_profile_counts=dict(sorted(counts.items(), key=lambda x: (-x[1], x[0]))),
         warnings=_filter_warnings(warnings, len(active) > 1),
     )
 
 
-def _filter_warnings(found: list[tuple[str, str, int, bool]], name_goal: bool) -> list[str]:
+def _filter_warnings(found: list[tuple[str, str, int]], name_goal: bool) -> list[str]:
     from .render import FIELD_LABELS
 
     lines = []
-    for goal, name, count, listed in found:
-        label = FIELD_LABELS.get(name, name)
-        state = "yine de listede" if listed else "listeye katılmadı"
+    for goal, name, count in found:
+        label = FIELD_LABELS.get(name, name).lower()
         prefix = f"{goal} – " if name_goal else ""
-        lines.append(f"{prefix}{label} filtresi: {count} kadroda bilgi yok ({state}).")
+        lines.append(
+            f"{prefix}{count} kadroda {label} bilgisi yazmıyor; "
+            "bunları da görmek isterseniz söyleyin."
+        )
     return lines
 
 

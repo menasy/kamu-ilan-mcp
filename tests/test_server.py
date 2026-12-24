@@ -428,3 +428,50 @@ async def test_reasons_are_not_repeated(ctx):
         result = await call(client, "kamu_get_job", position_ids=[job.positions[0].id])
     reasons = result.structured_content["jobs"][0]["positions"][0]["reasons"]
     assert len(reasons) == len(set(reasons))
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"cancelled": True}, "İlan iptal edilmiş"),
+        ({"closes_at": NOW - timedelta(days=1)}, "Başvuru süresi dolmuş"),
+        ({"title": "Temizlik görevlisi alımı iptal ilanı"}, "Bu bir duyuru, açık ilan değil"),
+    ],
+)
+async def test_a_closed_record_never_reads_as_suitable(ctx, change, message):
+    text = "1. Lise mezunu olmak.\n2. Takım çalışmasına yatkın olmak."
+    job = ctx.add("a", text)
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        before = await call(client, "kamu_get_job", position_ids=[ident])
+        version = before.structured_content["jobs"][0]["positions"][0]["text_version"]
+        ctx.add("a", text, **change)
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        refused = await error(
+            client,
+            "kamu_save_review",
+            position_id=ident,
+            text_version=version,
+            answers=[{"verdict": "met", "clause_ids": ["c2"]}],
+        )
+    position = shown.structured_content["jobs"][0]["positions"][0]
+    assert position["status"] == message
+    assert position["answer_ids"] == ""
+    assert message in text_of(shown)
+    assert "Uygun" not in text_of(shown)
+    assert "Cevaplanacak" not in text_of(shown)
+    assert message in refused
+    assert ctx.store.user_data_counts()["reviews"] == 0
+
+
+async def test_continuing_a_list_is_explained_without_offsets(ctx):
+    for n in range(12):
+        ctx.add(f"k{n}")
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_search_jobs")
+        instructions = client.instructions
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+    assert "offset=10" not in text_of(result)
+    assert "only_new=true" in instructions
+    assert "include_unknown" in tools["kamu_search_jobs"].description

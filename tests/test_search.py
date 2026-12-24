@@ -2,8 +2,10 @@ from datetime import date, datetime, time, timedelta
 
 import pytest
 
+from kamu_ilan_mcp.eligibility import save_review, text_version_of
 from kamu_ilan_mcp.models import (
     ISTANBUL,
+    ClauseReview,
     Education,
     EducationLevel,
     Filter,
@@ -15,9 +17,11 @@ from kamu_ilan_mcp.models import (
     SourceName,
     SourceStatus,
     TrackState,
+    Verdict,
     job_id,
     position_id,
 )
+from kamu_ilan_mcp.render import render_search, search_output
 from kamu_ilan_mcp.search import evaluate, search, tracked_changes
 from kamu_ilan_mcp.store import Store
 from kamu_ilan_mcp.text import split_clauses
@@ -288,3 +292,75 @@ def test_zero_result_suggests_a_side_filter_before_what_is_searched(store):
     result = search(store, [goal], NOW)
     assert result.total == 0
     assert result.most_restrictive_filter.filter.field == "province"
+
+
+def test_unknown_count_is_what_would_really_be_added(store):
+    save(
+        store,
+        make("adli", text="1. Muhasebe programından mezun olmak."),
+        make("belirsiz", text="1. Başvuru formu doldurmak."),
+        make("uymaz", text="1. En az lisans mezunu olmak."),
+        make("uzak", province="İzmir", text="1. Başvuru formu doldurmak."),
+    )
+    store.save_profile(Profile(educations=[Education(level=EducationLevel.lise)]))
+    goal = Goal(
+        name="Bölüm",
+        filters=[
+            Filter(field="department", values=["Muhasebe"]),
+            Filter(field="province", values=["Ankara"]),
+        ],
+    )
+    result = search(store, [goal], NOW)
+    assert result.warnings == [
+        "1 kadroda bölüm bilgisi yazmıyor; bunları da görmek isterseniz söyleyin."
+    ]
+    included = [Filter(field="department", values=["Muhasebe"], include_unknown=True)]
+    assert "belirsiz" in keys(search(store, [goal], NOW, temporary_filters=included))
+
+
+def test_no_unknown_line_when_nothing_would_be_added(store):
+    save(store, make("uzak", province="İzmir", text="1. Başvuru formu doldurmak."))
+    goal = Goal(
+        name="Bölüm",
+        filters=[
+            Filter(field="department", values=["Muhasebe"]),
+            Filter(field="province", values=["Ankara"]),
+        ],
+    )
+    assert search(store, [goal], NOW).warnings == []
+
+
+def test_only_new_after_marking_never_skips_even_when_reviews_hide_jobs(store):
+    text = "1. Lise mezunu olmak.\n2. Takım çalışmasına yatkın olmak."
+    save(store, *[make(f"k{n:02}", text=text) for n in range(25)])
+    profile = Profile(educations=[Education(level=EducationLevel.lise)])
+    store.save_profile(profile)
+    shown: list[str] = []
+    while True:
+        # A stray offset must not skip anything.
+        result = search(store, [ALL], NOW, only_new=True, offset=10 if shown else 0)
+        assert result.next_offset is None
+        items = [item for group in result.groups for item in group.items]
+        if not items:
+            break
+        shown += [item.job.primary.source_key for item in items]
+        # The first one shown is reviewed and turns out unsuitable, so it is hidden from now on.
+        first = items[0].job.primary
+        answers = [ClauseReview(clause_id="c2", verdict=Verdict.not_met, reason="Uymuyor.")]
+        version = text_version_of(first, first.positions[0])
+        save_review(store, first, first.positions[0], profile, version, answers, now=NOW)
+        store.mark_seen([item.job.id for item in items], NOW)
+    assert sorted(shown) == [f"k{n:02}" for n in range(25)]
+
+
+def test_a_missing_profile_field_of_many_jobs_is_reported_once(store):
+    age = "1. 35 yaşını doldurmamış olmak."
+    save(store, make("a", text=age), make("b", text=age))
+    store.save_profile(Profile(educations=[Education(level=EducationLevel.lise)]))
+    result = search(store, [ALL], NOW)
+    assert result.missing_profile_counts == {"birth_date": 2}
+    items = result.groups[0].items
+    assert all(item.common_reasons == ["Doğum tarihiniz kayıtlı değil."] for item in items)
+    out = render_search(search_output(result, NOW))
+    assert out.count("Doğum tarihi") == 1
+    assert "Doğum tarihinizi eklerseniz 2 ilanda sonuç netleşir." in out

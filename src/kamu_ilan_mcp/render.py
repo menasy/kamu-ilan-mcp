@@ -7,7 +7,7 @@ clause text only ever appears inside :func:`source_block`.
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from datetime import datetime
 
 from pydantic import BaseModel, Field
@@ -357,11 +357,16 @@ def conditions_summary(conditions: list[Condition]) -> str:
     return "Şartlar: " + " · ".join(pieces[:4])
 
 
-def main_reasons(eligibility: Eligibility | None, conditions: list[Condition]) -> list[str]:
-    """The one or two reasons that matter."""
+def main_reasons(
+    eligibility: Eligibility | None,
+    conditions: list[Condition],
+    common: Collection[str] = (),
+) -> list[str]:
+    """The one or two reasons that matter; ``common`` ones are told once for the list."""
     if eligibility is None:
         return [conditions_summary(conditions)]
     reasons = list(dict.fromkeys(without_quote(r) for r in eligibility.reasons))
+    reasons = [r for r in reasons if r not in common]
     if eligibility.status == Status.maybe:
         source = [r for r in reasons if r.startswith(("Yalnız Kamu İK", "Resmî ilan metni"))]
         pending = [r for r in reasons if "henüz değerlendirilmedi" in r]
@@ -475,7 +480,7 @@ def item_output(item: SearchItem, now: datetime) -> ItemOut:
         count=sum(c for c in counts if c) if all(counts) else None,
         deadline=deadline_text(job, now),
         status=STATUS_LABELS[status] if status else None,
-        reasons=main_reasons(best.eligibility, best.conditions),
+        reasons=main_reasons(best.eligibility, best.conditions, item.common_reasons),
         link=_link(job),
         notes=notes,
         other_position_ids=[r.position.id for r in item.positions[1:5]],
@@ -505,15 +510,29 @@ def source_lines(sources: Sequence[SourceStatus], now: datetime) -> list[str]:
     return lines
 
 
+_ADD_PROFILE = {
+    "educations": "Öğrenim bilginizi eklerseniz",
+    "kpss": "KPSS sonucunuzu eklerseniz",
+    "birth_date": "Doğum tarihinizi eklerseniz",
+    "gender": "Cinsiyetinizi eklerseniz",
+    "military_status": "Askerlik durumunuzu eklerseniz",
+    "driving_licences": "Ehliyet bilginizi eklerseniz",
+    "residence_province": "İkamet ilinizi eklerseniz",
+    "ales": "ALES sonucunuzu eklerseniz",
+    "experience": "Deneyim bilginizi eklerseniz",
+    "languages": "Yabancı dil bilginizi eklerseniz",
+    "disability": "Engel durumunuzu eklerseniz",
+    "general_conditions_confirmed_on": "Genel şartları sağladığınızı onaylarsanız",
+}
+
+
 def _footer(result: SearchResult, now: datetime) -> list[str]:
     lines = []
     shown = sum(len(g.items) for g in result.groups)
     if result.total > shown:
         first = result.offset + 1
-        text = f"Toplam {result.total} ilan; {first}-{result.offset + shown} gösterildi."
-        if result.next_offset is not None:
-            text += f" Devamı: offset={result.next_offset}"
-        lines.append(text)
+        last = result.offset + shown
+        lines.append(f"Toplam {result.total} ilan; {first}-{last} arası gösterildi.")
     if result.section == "main":
         for count, text, section in (
             (result.nationwide_count, "Türkiye geneli {} ilan var", "nationwide"),
@@ -538,9 +557,8 @@ def _footer(result: SearchResult, now: datetime) -> list[str]:
             f"“{found.goal_name}” için “{describe_filter(found.filter)}” filtresini "
             f"kaldırırsanız {found.restores} ilan çıkıyor."
         )
-    if result.missing_profile_fields:
-        names = ", ".join(PROFILE_LABELS[x].lower() for x in result.missing_profile_fields)
-        lines.append(f"Sonucu netleştirecek eksik bilgiler: {names}.")
+    for name, count in result.missing_profile_counts.items():
+        lines.append(f"{_ADD_PROFILE[name]} {count} ilanda sonuç netleşir.")
     if result.tracked_change_count:
         lines.append(
             f"Takip ettiğiniz {result.tracked_change_count} ilanda değişiklik var "

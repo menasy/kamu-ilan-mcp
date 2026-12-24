@@ -580,6 +580,8 @@ class SearchItem(BaseModel):
     notes: list[str] = Field(default_factory=list)  # Turkish, user-visible
     # Position ids whose content (all or part) is not the official announcement's.
     details_from: dict[str, SourceName] = Field(default_factory=dict)
+    # Reasons that only say a profile field is empty; reported once for the whole list.
+    common_reasons: list[str] = Field(default_factory=list)
 
 
 class SearchGroup(BaseModel):
@@ -613,4 +615,6 @@ class SearchResult(BaseModel):
     not_eligible_hidden: int = 0
     tracked_change_count: int = 0
     missing_profile_fields: list[str] = Field(default_factory=list)
+    # Profile field -> undecided jobs of this section that ask for it.
+    missing_profile_counts: dict[str, int] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)  # Turkish, user-visible
