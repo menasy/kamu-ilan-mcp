@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, time
 from typing import Any, Literal
 
-from .conditions import check, extract
+from .conditions import check, education_code, extract
 from .eligibility import clauses_to_review, diploma_choice, final_status, load_review
 from .explain import position_fit
 from .filters import apply_filters, filter_notes
@@ -248,6 +248,9 @@ def _open_to_all(
     }
     if levels and education and not education & levels:
         return False
+    if position.codes:  # the education codes of a row say which programmes it takes
+        texts = (c.text for c in position.clauses if education_code(c.id.removeprefix("k")))
+        return any("herhangi bir" in fold(text) for text in texts)
     is_row = job.source == SourceName.kamu_ik or not position.id.startswith(f"{job.id}#")
     if is_row:
         return position.structured.education is not None

@@ -1545,3 +1545,20 @@ async def test_a_table_row_is_never_shown_as_a_kamu_ik_record(ctx):
         result = await call(client, "kamu_get_job", position_ids=[row.id])
     assert "Kamu İK" not in text_of(result)
     assert "öğrenim lisans" in text_of(result)
+
+
+async def test_a_row_asking_for_one_programme_is_never_open_to_every_department(ctx):
+    job = add_rows(ctx, "A", [("Mühendis", "Ankara", ["4611"])])
+    row = job.positions[0]
+    level = row.structured.model_copy(update={"education": models.EducationLevel.lisans})
+    job = job.model_copy(update={"positions": [row.model_copy(update={"structured": level})]})
+    ctx.store.upsert_jobs(job.source, [job.model_copy(update={"fingerprint": "2"})], False, NOW)
+    async with Client(ctx.server) as client:
+        result = await call(
+            client,
+            "kamu_search_jobs",
+            filters=[filt("department", "Harita Mühendisliği")],
+            ignore_saved_goals=True,
+        )
+    assert not items(result)
+    assert "Her bölüme açık" not in text_of(result)
