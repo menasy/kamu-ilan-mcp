@@ -10,9 +10,12 @@ from .conditions import (
     MAX_SENTENCE,
     UNCLEAR,
     UNIVERSAL_KINDS,
+    UNREADABLE,
     analyse,
     bare_sentence,
     check,
+    code_of,
+    education_code,
     extract,
     is_heading,
     sentences_of,
@@ -21,6 +24,8 @@ from .models import (
     Check,
     Clause,
     ClauseReview,
+    CodeBook,
+    Condition,
     ConditionKind,
     Eligibility,
     Job,
@@ -107,6 +112,28 @@ _ASKS = re.compile(
 
 # A parent clause with these words may mean something else for each position.
 _PER_POSITION = re.compile(r"pozisyon|kadro|unvan|tercih|tablo|ilgili|ozel sart|bolum|program")
+
+
+def with_codes(job: Job, position: Position, book: CodeBook | None) -> Position:
+    """The position with one clause per qualification code: its official text.
+
+    Only the book of the job's own round explains its codes.
+    """
+    if book is not None and book.round != job.code_round:
+        book = None
+    ids = {f"k{code}" for code in position.codes}
+    clauses = [c for c in position.clauses if c.id not in ids]
+    for code in dict.fromkeys(position.codes):
+        meaning = book.codes.get(code) if book else None
+        if meaning is None:
+            text = (
+                f"{code} kodunun anlamı {job.code_round or 'bu dönemin'} kod listesinde "
+                "bulunamadı; resmî kılavuzdan kontrol edin."
+            )
+        else:
+            text = f"Nitelik kodu {code}: {meaning.text} {meaning.detail}".strip()
+        clauses.append(Clause(id=f"k{code}", text=text))
+    return position.model_copy(update={"clauses": clauses})
 
 
 def text_version_of(job: Job, position: Position) -> str:
@@ -243,7 +270,12 @@ def _sorted_clauses(
         elif re.search(r"(?:sartlar|kosullar)", folded) and len(folded) <= 80:
             in_procedure = False
         own = decided.get(clause.id, [])
-        if _covered(clause, own):
+        if any(code_of(c.condition) for c in own):
+            # A code is settled by its check alone; its wording is not read as text.
+            covered = all(c.verdict != Verdict.unknown for c in own)
+        else:
+            covered = _covered(clause, own)
+        if covered:
             failed = any(c.verdict == Verdict.not_met for c in own)
             verdict = Verdict.not_met if failed else Verdict.met
             result.settled.append(SettledClause(clause=clause, verdict=verdict))
@@ -444,9 +476,15 @@ def _share_with_siblings(
         )
 
 
-def _missing_field(kind: ConditionKind, profile: Profile) -> str | None:
-    """The empty profile field that keeps a check of this kind from being decided."""
-    if kind in UNIVERSAL_KINDS:
+def _missing_field(condition: Condition, profile: Profile) -> str | None:
+    """The empty profile field that keeps a check of this condition from being decided."""
+    kind = condition.kind
+    if kind == ConditionKind.qualification:
+        # A certificate or a health report has no profile field.
+        name = {"education": "educations", "kpss": "kpss"}.get(condition.value.options[0])
+        if name is None:
+            return None
+    elif kind in UNIVERSAL_KINDS:
         name = "general_conditions_confirmed_on"
     else:
         name = {
@@ -486,7 +524,7 @@ def final_status(
         {
             name
             for c in checks
-            if c.verdict == Verdict.unknown and (name := _missing_field(c.condition.kind, profile))
+            if c.verdict == Verdict.unknown and (name := _missing_field(c.condition, profile))
         }
     )
 
@@ -514,10 +552,32 @@ def final_status(
         and review.text_version == text_version_of(job, position)
     )
     answers = {a.clause_id: a for a in review.answers} if review and current else {}
+    # No answer decides a code whose meaning is not known.
+    unreadable = {
+        c.condition.clause_id for c in checks if c.condition.value.options == [UNREADABLE]
+    }
+    # One education code of a row is enough: a "no" counts only when all are "no".
+    education = {
+        c.condition.clause_id: c
+        for c in checks
+        if (code := code_of(c.condition)) and education_code(code)
+    }
+    refused = {i for i, c in education.items() if c.verdict == Verdict.not_met}
+    refused |= {i for i in education if i in answers and answers[i].verdict == Verdict.not_met}
+    ignored = set(unreadable) | (set(education) if len(refused) < len(education) else set())
+    proven = any(
+        i in answers
+        and answers[i].verdict == Verdict.met
+        and i not in unreadable
+        and c.condition.value.options[:1] != [UNREADABLE]
+        and str(code_of(c.condition)) not in profile.codes_not_met
+        and not _missing_field(c.condition, profile)
+        for i, c in education.items()
+    )
     failed = [
         _quoted(texts, a.clause_id, a.reason)
         for a in answers.values()
-        if a.verdict == Verdict.not_met
+        if a.verdict == Verdict.not_met and a.clause_id not in ignored
     ]
     if failed:
         return result(Status.not_eligible, "ai", failed)
@@ -543,7 +603,7 @@ def final_status(
         ident = c.condition.clause_id or ""
         answer = settling.get(ident)
         # A review reads the sentence; it cannot supply what the profile does not record.
-        supplied = not _missing_field(c.condition.kind, profile)
+        supplied = not _missing_field(c.condition, profile)
         dismissed = False  # read, but not confirmed as met
         if c.condition.kind in _SETTLED_BY_REVIEW:
             settled = answer is not None and answer.verdict != Verdict.unknown
@@ -554,6 +614,10 @@ def final_status(
             settled = confirmed and supplied and sentence not in doubted
             read = answer is not None and answer.verdict != Verdict.unknown
             dismissed = read and supplied and not settled
+        if ident in unreadable:
+            settled = False
+        elif ident in education and proven:
+            settled = True
         if c.verdict == Verdict.unknown and not settled:
             reason = c.reason
             if dismissed:
@@ -561,7 +625,8 @@ def final_status(
                     f"{ident} cümlesi (“{short(texts.get(ident, ''), 40)}”) değerlendirmede "
                     f"doğrulanmadı; resmî ilandan kontrol edin. {reason}"
                 )
-            if dismissed or c.condition.value.options == [UNCLEAR]:
+            # A code's number says nothing; show what the guide says it means.
+            if dismissed or code_of(c.condition) or c.condition.value.options == [UNCLEAR]:
                 reason = _quoted(texts, ident, reason)
             (again if c.reason in named else first).append(reason)
             named.add(c.reason)

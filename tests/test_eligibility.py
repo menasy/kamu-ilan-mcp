@@ -11,11 +11,13 @@ from kamu_ilan_mcp.eligibility import (
     profile_hash,
     save_review,
     text_version_of,
+    with_codes,
 )
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     Check,
     ClauseReview,
+    CodeBook,
     Condition,
     ConditionKind,
     ConditionValue,
@@ -23,8 +25,11 @@ from kamu_ilan_mcp.models import (
     EducationLevel,
     Job,
     Kpss,
+    Language,
     Position,
+    PositionDetails,
     Profile,
+    QualificationCode,
     Review,
     ReviewGroup,
     SourceName,
@@ -671,3 +676,191 @@ def test_an_unconfirmed_sentence_is_named_with_a_short_quote(store):
     reason = next(r for r in found.reasons if "doğrulanmadı" in r)
     assert reason.startswith("c1 cümlesi (“Adayların öğrenim durumu")
     assert "…”)" in reason.split(" İlandaki cümle:")[0]
+
+
+# --- ÖSYM qualification codes (texts and rows from the KPSS-2026/2 guide) -----
+
+ROUND = "KPSS-2026/2"
+MEANINGS = {
+    "1101": ("Cinsiyeti erkek olmak.", "ozel", []),
+    "1103": ("Cinsiyeti kadın olmak.", "ozel", []),
+    "2001": ("Ortaöğretim Kurumlarının herhangi bir alanından mezun olmak.", "ortaogretim", []),
+    "4001": ("Herhangi bir lisans programından mezun olmak.", "lisans", []),
+    "4685": (
+        "İnşaat Mühendisliği lisans programından mezun olmak.",
+        "lisans",
+        ["İnşaat Mühendisliği"],
+    ),
+    "4689": (
+        "Jeodezi ve Fotogrametri Mühendisliği veya Harita Mühendisliği lisans programından "
+        "mezun olmak.",
+        "lisans",
+        ["Jeodezi ve Fotogrametri Mühendisliği", "Harita Mühendisliği"],
+    ),
+    "6506": ("B Sınıfı Sürücü Belgesi sahibi olmak.", "ozel", []),
+    "6510": ("C Sınıfı Sürücü Belgesi sahibi olmak.", "ozel", []),
+    "7111": ("Son 5 yıl içinde en az YDS C düzeyinde İngilizce yeterliği almış olmak.", "ozel", []),
+    "7257": ("Seyahate ve/veya arazide çalışmaya uygun olmak.", "ozel", []),
+}
+BOOK = CodeBook(
+    round=ROUND,
+    codes={
+        code: QualificationCode(code=code, text=text, level=level, programs=programs)
+        for code, (text, level, programs) in MEANINGS.items()
+    },
+)
+ENGINEER = Profile(
+    educations=[Education(level=EducationLevel.lisans, department="Harita Mühendisliği")],
+    kpss=[Kpss(type="P3", score=80, year=2026)],
+    gender="male",
+    driving_licences=["B"],
+    general_conditions_confirmed_on=date(2026, 12, 1),
+)
+
+
+def row(codes, level=EducationLevel.lisans, book=BOOK):
+    position = Position(
+        id="osym:1#302010136",
+        title="Mühendis",
+        codes=codes,
+        osym_code="302010136",
+        structured=PositionDetails(education=level),
+    )
+    job = Job(
+        id="osym:1",
+        source=SourceName.osym,
+        source_key="1",
+        institution="AFET VE ACİL DURUM YÖNETİMİ BAŞKANLIĞI",
+        title="KPSS-2026/2",
+        official_url="https://example.test",
+        code_round=ROUND,
+        positions=[position],
+    )
+    return job, with_codes(job, position, book)
+
+
+def verdict_of(codes, profile, store=None, answered=None, level=EducationLevel.lisans):
+    """The status of a row, with every open sentence answered when ``answered`` is given."""
+    job, position = row(codes, level)
+    checks = check(extract(job, position), profile, NOW)
+    if answered is None:
+        return final_status(job, position, profile, checks, None)
+    needed = clauses_to_review(job, position, checks).review
+    given = answers(*[(c.id, answered) for c in needed])
+    saved = save_review(
+        store, job, position, profile, text_version_of(job, position), given, now=NOW
+    )
+    return saved.eligibility
+
+
+def test_each_code_is_a_sentence_with_its_official_text():
+    _job, position = row(["4689", "7257"])
+    texts = {c.id: c.text for c in position.clauses}
+    assert "Harita Mühendisliği" in texts["k4689"] and "arazide" in texts["k7257"]
+
+
+def test_an_unproven_code_never_yields_uygun():
+    assert verdict_of(["4689", "7257"], ENGINEER).status == Status.maybe
+
+
+def test_all_codes_proven_or_answered_is_uygun(store):
+    found = verdict_of(["4689", "7257"], ENGINEER, store, answered="met")
+    assert found.status == Status.eligible
+
+
+def test_one_education_code_of_the_row_is_enough(store):
+    found = verdict_of(["4685", "4689"], ENGINEER, store, answered="met")
+    assert found.status == Status.eligible
+    job, position = row(["4685", "4689"])
+    asked = clauses_to_review(job, position, check(extract(job, position), ENGINEER, NOW))
+    assert "k4685" not in [c.id for c in asked.review]
+
+
+def test_an_unmet_alternative_never_rejects(store):
+    other = ENGINEER.model_copy(
+        update={"educations": [Education(level=EducationLevel.lisans, department="Maden")]}
+    )
+    job, position = row(["4685", "4689"])
+    checks = check(extract(job, position), other, NOW)
+    version = text_version_of(job, position)
+    needed = [c.id for c in clauses_to_review(job, position, checks).review]
+    given = answers(*[(i, "not_met" if i == "k4685" else "unknown") for i in needed])
+    saved = save_review(store, job, position, other, version, given, now=NOW)
+    assert saved.eligibility.status == Status.maybe
+    refused = answers(*[(i, "not_met" if i in ("k4685", "k4689") else "met") for i in needed])
+    saved = save_review(store, job, position, other, version, refused, now=NOW)
+    assert saved.eligibility.status == Status.not_eligible
+
+
+def test_every_special_code_is_required():
+    found = verdict_of(["4689", "6506", "6510"], ENGINEER)
+    assert found.status != Status.eligible
+    woman = ENGINEER.model_copy(update={"gender": "female"})
+    assert verdict_of(["1101", "4689"], woman).status == Status.not_eligible
+
+
+def test_a_lower_diploma_cannot_meet_a_higher_one():
+    lise = ENGINEER.model_copy(update={"educations": [Education(level=EducationLevel.lise)]})
+    assert verdict_of(["4001"], lise).status == Status.not_eligible
+    # A higher diploma does not prove a lower-level code either way.
+    found = verdict_of(["2001"], ENGINEER, level=EducationLevel.lise)
+    assert found.status == Status.maybe
+
+
+@pytest.mark.parametrize(
+    ("update", "status"),
+    [
+        ({"codes_not_met": ["7257"]}, Status.not_eligible),
+        ({"codes": ["7257"]}, Status.eligible),
+    ],
+)
+def test_the_codes_the_user_states_close_their_conditions(store, update, status):
+    profile = ENGINEER.model_copy(update=update)
+    job, position = row(["4689", "7257"])
+    checks = check(extract(job, position), profile, NOW)
+    needed = [c.id for c in clauses_to_review(job, position, checks).review]
+    assert "k7257" not in needed
+    given = answers(*[(i, "met") for i in needed])
+    version = text_version_of(job, position)
+    saved = save_review(store, job, position, profile, version, given, now=NOW)
+    assert saved.eligibility.status == status
+
+
+def test_a_code_missing_from_the_book_stays_open():
+    job, position = row(["4689", "9999"])
+    assert "9999" in {c.id: c.text for c in position.clauses}["k9999"]
+    checks = check(extract(job, position), ENGINEER, NOW)
+    assert final_status(job, position, ENGINEER, checks, None).status == Status.maybe
+
+
+def test_a_row_without_a_book_is_never_decided():
+    job, _position = row(["4001", "1103"], book=None)
+    checks = check(extract(job, job.positions[0]), ENGINEER, NOW)
+    found = final_status(job, job.positions[0], ENGINEER, checks, None)
+    assert found.status == Status.maybe
+
+
+def test_a_book_of_another_round_is_not_used():
+    job, position = row(["1103"], book=BOOK.model_copy(update={"round": "KPSS-2025/2"}))
+    checks = check(extract(job, position), ENGINEER, NOW)
+    assert final_status(job, position, ENGINEER, checks, None).status == Status.maybe
+
+
+def test_a_row_without_an_education_code_cannot_become_uygun(store):
+    found = verdict_of(["7257"], ENGINEER, store, answered="met")
+    assert found.status == Status.maybe
+
+
+def test_without_the_kpss_score_of_the_level_a_row_is_not_uygun(store):
+    profile = ENGINEER.model_copy(update={"kpss": [Kpss(type="P93", score=90, year=2026)]})
+    found = verdict_of(["4689"], profile, store, answered="met")
+    assert found.status == Status.maybe
+
+
+def test_a_language_code_needs_a_look_at_the_date():
+    profile = ENGINEER.model_copy(
+        update={"languages": [Language(name="İngilizce", exam="YDS", score=75)]}
+    )
+    found = verdict_of(["4689", "7111"], profile)
+    assert found.status == Status.maybe
+    assert any("5 yıl" in reason for reason in found.reasons)

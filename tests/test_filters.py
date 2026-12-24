@@ -14,6 +14,8 @@ from kamu_ilan_mcp.models import (
     AlesRequirement,
     ApplicationMethod,
     Candidate,
+    Clause,
+    CodeBook,
     EducationLevel,
     Filter,
     Goal,
@@ -23,6 +25,7 @@ from kamu_ilan_mcp.models import (
     PlaceSet,
     Position,
     PositionDetails,
+    QualificationCode,
     SourceName,
     Status,
 )
@@ -155,7 +158,7 @@ CASES = {
 
 
 def test_every_field_is_covered():
-    assert set(FIELDS) == set(CASES)
+    assert set(FIELDS) == set(CASES) | {"code", "osym_code"}  # codes: see below
 
 
 def _kept(c, f):
@@ -625,3 +628,176 @@ def test_a_municipality_is_found_by_either_form_of_its_name(name, asked):
     other = Filter(field="institution", values=["Adıyaman Üniversitesi"])
     assert match_filter(other, job, job.positions[0]) == "no_match"
     assert [o.value for o in filter_options("institution", asked, [job])] == [name]
+
+
+# --- ÖSYM codes and free combinations ----------------------------------------
+
+
+def coded(codes, title="Mühendis", osym_code="302010136", province="Ardahan", ident="1"):
+    position = Position(
+        id=f"osym:1#{ident}",
+        title=title,
+        codes=codes,
+        osym_code=osym_code,
+        places=PlaceSet(provinces={province}),
+    )
+    job = Job(
+        id="osym:1",
+        source=SourceName.osym,
+        source_key="1",
+        institution="AFAD",
+        title="KPSS-2026/2",
+        official_url="https://example.test",
+        code_round="KPSS-2026/2",
+        positions=[position],
+    )
+    return Candidate(job=job, position=position, sources=[SourceName.osym], status=None)
+
+
+def code(c, values, op="in", book=None):
+    wanted = Filter(field="code", op=op, values=values)
+    return match_filter(wanted, c.job, c.position, book)
+
+
+@pytest.mark.parametrize("written", [["6506", "7257"], ["6506,7257"], ["kod 6506, kod 7257"]])
+def test_codes_are_accepted_however_they_are_written(written):
+    c = coded(["4689", "7257"])
+    assert code(c, written) == "match"
+    assert code(c, written, "all") == "no_match"
+    assert code(coded(["6506", "7257", "4689"]), written, "all") == "match"
+
+
+@pytest.mark.parametrize(
+    ("row", "given", "result"),
+    [
+        (["4685", "4689", "7257"], ["4689", "7257"], "match"),  # education codes are alternatives
+        (["4689", "7257"], ["4689"], "no_match"),
+        (["4689", "7257", "6506"], ["4689", "7257"], "no_match"),
+        (["4685", "7257"], ["4689", "7257"], "no_match"),
+        (["7257"], ["4689", "7257"], "match"),
+    ],
+)
+def test_only_means_the_row_asks_nothing_outside_the_given_codes(row, given, result):
+    assert code(coded(row), given, "only") == result
+
+
+def test_a_row_is_found_by_its_own_code():
+    c = coded(["4689"])
+    wanted = Filter(field="osym_code", values=["302010136"])
+    assert match_filter(wanted, c.job, c.position) == "match"
+    other = Filter(field="osym_code", values=["302010143"])
+    assert match_filter(other, c.job, c.position) == "no_match"
+
+
+def test_unreadable_code_input_is_kept_and_explained():
+    c = coded(["4689"])
+    wanted = Filter(field="code", values=["ehliyet"])
+    assert match_filter(wanted, c.job, c.position) == "unknown"
+    assert any("ehliyet" in note for note in filter_notes(wanted, c.job, c.position))
+
+
+def test_a_code_missing_from_the_book_is_reported():
+    c = coded(["4689"])
+    book = CodeBook(round="KPSS-2026/2", codes={})
+    wanted = Filter(field="code", values=["9999"])
+    assert match_filter(wanted, c.job, c.position, book) == "no_match"
+    assert any("9999" in note for note in filter_notes(wanted, c.job, c.position, book))
+
+
+def test_codes_written_in_an_announcement_are_read():
+    c = official("Nitelik kodu 4689, 6506 olanlar başvurabilir.")
+    assert code(c, ["4689"]) == "match"
+    assert code(c, ["6506", "4689"], "all") == "match"
+    assert code(c, ["4001"]) == "unknown"
+    assert code(c, ["4689", "6506"], "only") == "unknown"
+
+
+def test_an_equivalent_requirement_answers_for_a_code():
+    book = CodeBook(
+        round="KPSS-2026/2",
+        codes={
+            "6506": QualificationCode(
+                code="6506", text="B Sınıfı Sürücü Belgesi sahibi olmak.", level="ozel"
+            )
+        },
+    )
+    c = official("B sınıfı sürücü belgesi sahibi olmak.")
+    c.job.clauses = [Clause(id="c1", text=c.job.text)]
+    assert code(c, ["6506"], book=book) == "match"
+    wanted = Filter(field="code", values=["6506"])
+    assert any("6506" in note for note in filter_notes(wanted, c.job, c.position, book))
+    silent = official("En az lise mezunu olmak.")
+    assert code(silent, ["6506"], book=book) == "unknown"
+    assert code(silent, ["6506"]) == "unknown"
+
+
+def test_exclude_works_with_codes():
+    rows = [coded(["4689"], ident="1"), coded(["4689", "6506"], ident="2")]
+    goal = Goal(name="g", filters=[Filter(field="code", values=["6506"], effect="exclude")])
+    assert [c.position.id for c in apply_filters(goal, rows).kept] == ["osym:1#1"]
+
+
+def test_filters_of_one_group_are_alternatives():
+    rows = [
+        coded(["4689"], province="Ankara", ident="1"),
+        coded(["4001"], province="İzmir", ident="2"),
+        coded(["4001"], province="Van", ident="3"),
+        coded(["6506"], province="İzmir", ident="4"),
+    ]
+    goal = Goal(
+        name="g",
+        filters=[
+            Filter(field="province", values=["İzmir"], group="where"),
+            Filter(field="province", values=["Ankara"], group="where"),
+            Filter(field="code", values=["4001", "4689"]),
+        ],
+    )
+    kept = [c.position.id for c in apply_filters(goal, rows).kept]
+    assert kept == ["osym:1#1", "osym:1#2"]
+
+
+def test_all_asks_for_every_value_of_a_multi_value_field():
+    c = official("Gece vardiyasında güvenlik ve temizlik işlerinde çalışmak.")
+    both = Filter(field="text", op="all", values=["güvenlik", "temizlik"])
+    assert match_filter(both, c.job, c.position) == "match"
+    missing = Filter(field="text", op="all", values=["güvenlik", "aşçı"])
+    assert match_filter(missing, c.job, c.position) == "no_match"
+    unclear = Filter(field="source", op="all", values=["osym", "sbb"])
+    assert match_filter(unclear, c.job, c.position) == "unknown"
+
+
+def test_a_row_with_codes_is_not_silent_about_a_licence():
+    c = coded(["6506"])
+    wanted = Filter(field="licence", values=["yok"])
+    assert match_filter(wanted, c.job, c.position) != "match"
+
+
+@pytest.mark.parametrize(
+    ("clause", "result"),
+    [
+        ("Nitelik kodu 7302: Bakınız: Başvurma Özel Şartları - Şoför", "unknown"),
+        ("Nitelik kodu 7302: Bakınız: Temizlik işlerini yapmak.", "match"),
+        ("Nitelik kodu 7302: Bakınız: En az E sınıfı sürücü belgesi.", "unknown"),
+    ],
+)
+def test_a_row_is_silent_only_when_every_code_text_was_read(clause, result):
+    c = coded(["7302"])
+    c.position.clauses = [Clause(id="k7302", text=clause)]
+    assert match_filter(Filter(field="licence", values=["yok"]), c.job, c.position) == result
+
+
+def test_code_options_are_found_by_an_everyday_word():
+    book = CodeBook(
+        round="KPSS-2026/2",
+        codes={
+            "6506": QualificationCode(
+                code="6506", text="B Sınıfı Sürücü Belgesi sahibi olmak.", level="ozel"
+            ),
+            "6225": QualificationCode(
+                code="6225", text="MEB onaylı Bilgisayar Sertifikası.", level="ozel"
+            ),
+        },
+    )
+    found = filter_options("code", "ehliyet", [coded(["6506", "6225"]).job], book)
+    assert [o.value for o in found] == ["6506"]
+    assert filter_options("code", "6225", [coded(["6506", "6225"]).job])[0].value == "6225"

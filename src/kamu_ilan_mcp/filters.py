@@ -7,6 +7,10 @@ counted in ``FilterResult.unknown_counts``.
 ``FilterResult.removed_by_filter`` holds, per filter id, the number of positions
 that only this filter removes, i.e. what dropping it would bring back.
 
+Filters of one group are alternatives (OR); groups and filters without a group
+must all hold (AND). "all" asks for every value, "only" (codes) for a row that
+asks for nothing outside the values.
+
 A condition is stated, not mentioned, or unclear. "Not mentioned" means there is
 no such requirement, and is only claimed for a Kamu İK row (the source read the
 announcement) or a fully read official text without a word on the topic.
@@ -22,10 +26,19 @@ from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
 from typing import Literal
 
-from .conditions import UNCLEAR, age_limit, extract, kpss_code, licence_covers
+from .conditions import (
+    UNCLEAR,
+    UNREADABLE,
+    age_limit,
+    education_code,
+    extract,
+    kpss_code,
+    licence_covers,
+)
 from .models import (
     ISTANBUL,
     Candidate,
+    CodeBook,
     Condition,
     ConditionKind,
     Filter,
@@ -114,6 +127,7 @@ class _View:
     position: Position
     sources: list[SourceName] = field(default_factory=list)
     status: Status | None = None
+    book: CodeBook | None = None  # explains the codes a user asks for
     assumed: str | None = None  # the topic a result took as "not mentioned"
     note: str | None = None  # why a match differs from what the listing states
 
@@ -131,7 +145,14 @@ class _View:
     def silent(self, topic: str) -> bool:
         """Is it safe to say the listing asks for nothing about this topic?"""
         job, position = self.job, self.position
-        if self.is_row:
+        if position.codes:
+            # The row states its requirements as codes: each one has to be readable.
+            if any(c.value.options == [UNREADABLE] for c in self.conditions):
+                return False
+            sentences = {c.id: c.text for c in position.clauses}
+            written = [sentences.get(f"k{code}", "") for code in position.codes]
+            found = any(topic in _topics(line) for line in (position.title, *written))
+        elif self.is_row:
             unclear = topic == "kpss" and position.structured.kpss_requirement == "belirsiz"
             found = unclear or topic in _topics(position.title)
         elif job.text_status != "ok":
@@ -161,6 +182,12 @@ class _View:
         own = self.position.id.startswith(f"{self.job.id}#")
         single = own and self.job.source != SourceName.kamu_ik and len(self.job.positions) == 1
         return self.position.text or (self.job.text if single else "")
+
+    @property
+    def code_texts(self) -> list[str]:
+        if not self.position.codes:
+            return []
+        return [c.text for c in self.position.clauses]
 
     @property
     def official_text(self) -> str:
@@ -376,6 +403,8 @@ def _department(view: _View, f: Filter) -> Match:
     stated = [fold(x) for x in view.position.structured.departments]
     stated += view.options(ConditionKind.department)
     wanted = [fold(v) for v in f.values]
+    if view.position.codes and not stated:
+        return _code_department(view, wanted)
     if any(w in s for w in wanted for s in stated):
         return "match"
     if stated and view.is_row and view.official_text:
@@ -389,6 +418,19 @@ def _department(view: _View, f: Filter) -> Match:
         return "no_match"
     text = fold(view.body)
     return _decide(any(w in text for w in wanted), True)
+
+
+def _code_department(view: _View, wanted: list[str]) -> Match:
+    """The programmes a row accepts are written in the texts of its education codes."""
+    texts = {c.id: c.text for c in view.position.clauses}
+    codes = [code for code in view.position.codes if education_code(code)]
+    written = [fold(texts.get(f"k{code}", "")) for code in codes]
+    if any(w in text for w in wanted for text in written):
+        return "match"
+    if any("herhangi bir" in text for text in written):
+        view.note = "Bu kadro herhangi bir programdan mezunlara açık."
+        return "match"
+    return _decide(bool(codes) and all(t.startswith("nitelik kodu") for t in written), False)
 
 
 def _education(view: _View, f: Filter) -> Match:
@@ -413,6 +455,8 @@ def _job_type(view: _View, f: Filter) -> Match:
 
 def _kpss_requirement(view: _View) -> bool | None:
     stated = view.position.structured.kpss_requirement
+    if view.position.codes and view.job.source == SourceName.osym:
+        return True  # central placement is by KPSS score
     if stated in ("gerekli", "gerekmez", "girmeyen_puani_sayilir"):
         return stated == "gerekli"
     found = view.of(ConditionKind.kpss)
@@ -423,6 +467,9 @@ def _kpss_type(view: _View, f: Filter) -> Match:
     if _kpss_requirement(view) is False:
         return "no_match"
     have = view.position.structured.kpss_types or view.options(ConditionKind.kpss)
+    if not have and view.job.source == SourceName.osym:
+        found = view.of(ConditionKind.qualification)
+        have = [x for c in found if c.value.options[0] == "kpss" for x in c.value.options[1:]]
     wanted = [kpss_code(v) for v in f.values]
     return _one_of([kpss_code(x) for x in have], wanted)
 
@@ -612,11 +659,91 @@ def _source(view: _View, f: Filter) -> Match:
 
 def _text(view: _View, f: Filter) -> Match:
     job, position = view.job, view.position
-    haystack = fold(" ".join((job.title, position.title, job.text, position.text)))
+    parts = (job.title, position.title, job.text, position.text, *view.code_texts)
+    haystack = fold(" ".join(parts))
     if any(fold(v) in haystack for v in f.values):
         return "match"
-    read = job.text_status == "ok" and bool(job.text or position.text)
+    read = job.text_status == "ok" and bool(job.text or position.text or view.code_texts)
     return _decide(read, False)
+
+
+# --- Qualification codes -----------------------------------------------------
+
+_CODE = re.compile(r"(?<!\d)\d{4}(?!\d)")
+_ROW_CODE = re.compile(r"(?<!\d)\d{9}(?!\d)")
+_WRITTEN_CODES = re.compile(
+    r"nitelik kod(?:u|lari|unu|larini|larindan)?\s*[:\-]?\s*"
+    r"(?P<codes>\d{4}(?:(?:\s*[,/]\s*|\s+ve\s+|\s+veya\s+|\s+)\d{4}(?!\d)){0,40})"
+)
+
+
+def _codes_in(values: list[str]) -> list[str]:
+    """ "6506", "6506,7257" and "kod 6506" all name codes."""
+    return list(dict.fromkeys(code for value in values for code in _CODE.findall(value)))[
+        :_MAX_VALUES
+    ]
+
+
+def _equivalent(view: _View, code: str) -> str | None:
+    """The requirement a listing without codes states that means exactly this code."""
+    meaning = view.book.codes.get(code) if view.book else None
+    if meaning is None:
+        return None
+    text = " ".join(fold(meaning.text).split())
+    if found := re.fullmatch(r"cinsiyeti (erkek|kadin) olmak\.?", text):
+        wanted = "male" if found[1] == "erkek" else "female"
+        gender = view.position.structured.gender
+        said = [str(gender)] if gender else view.options(ConditionKind.gender)
+        said = said or [str(x) for x in _title_genders(view.position.title)]
+        return meaning.text if said == [wanted] else None
+    if found := re.fullmatch(r"([a-z0-9]{1,3}) sinifi surucu belgesi sahibi olmak\.?", text):
+        have = view.position.structured.licences or view.options(ConditionKind.licence)
+        return meaning.text if [upper(x) for x in have] == [upper(found[1])] else None
+    if "herhangi bir" in text and meaning.level in ("onlisans", "lisans"):
+        stated = view.position.structured.education
+        levels = [stated] if stated else []
+        levels = levels or [x for c in view.of(ConditionKind.education) for x in c.value.levels]
+        anyone = not view.of(ConditionKind.department) and not view.position.structured.departments
+        return meaning.text if anyone and [x.value for x in levels] == [meaning.level] else None
+    return None
+
+
+def _code(view: _View, f: Filter) -> Match:
+    """ "in": any code; "all": every code; "only": the row asks for nothing else."""
+    wanted = _codes_in(f.values)
+    if not wanted:
+        return "unknown"
+    have = set(view.position.codes)
+    if have:
+        if f.op == "only":
+            special = {c for c in have if not education_code(c)}
+            education = have - special
+            return _decide(
+                True, special <= set(wanted) and bool(not education or education & set(wanted))
+            )
+        if f.op == "all":
+            return _decide(True, set(wanted) <= have)
+        return _decide(True, bool(set(wanted) & have))
+    # A listing without a code table may name codes or state what a code means.
+    if f.op == "only":
+        return "unknown"
+    job, position = view.job, view.position
+    text = _folded("\n".join((job.title, position.title, job.text, position.text)))
+    written = {c for m in _WRITTEN_CODES.finditer(text) for c in _CODE.findall(m["codes"])}
+    met = written & set(wanted)
+    for code in wanted:
+        if code not in met and (means := _equivalent(view, code)):
+            met.add(code)
+            view.note = f"{code} kodu ilanda yazmıyor; aynı anlamdaki şart yazıyor: {means}"
+    hit = len(met) == len(wanted) if f.op == "all" else bool(met)
+    return "match" if hit else "unknown"
+
+
+def _osym_code(view: _View, f: Filter) -> Match:
+    wanted = {code for value in f.values for code in _ROW_CODE.findall(value)}
+    if not wanted:
+        return "unknown"
+    return _decide(True, view.position.osym_code in wanted)
 
 
 FIELDS: dict[str, Callable[[_View, Filter], Match]] = {
@@ -648,6 +775,8 @@ FIELDS: dict[str, Callable[[_View, Filter], Match]] = {
     "status": _status,
     "source": _source,
     "text": _text,
+    "code": _code,
+    "osym_code": _osym_code,
 }
 
 
@@ -655,16 +784,33 @@ FIELDS: dict[str, Callable[[_View, Filter], Match]] = {
 _MAX_VALUES, _MAX_VALUE = 200, 200
 
 
+# "all" means something where a listing can hold several values at once.
+_ALL_FIELDS = frozenset({"code", "text", "department", "licence", "application_method"})
+
+
 def _evaluate(f: Filter, view: _View) -> Match:
-    if len(f.values) > _MAX_VALUES or any(len(v) > _MAX_VALUE for v in f.values):
-        f = f.model_copy(update={"values": [v[:_MAX_VALUE] for v in f.values[:_MAX_VALUES]]})
+    # One value may list many codes: "4001, 4003, ...".
+    longest = 2000 if f.field in ("code", "osym_code") else _MAX_VALUE
+    if len(f.values) > _MAX_VALUES or any(len(v) > longest for v in f.values):
+        f = f.model_copy(update={"values": [v[:longest] for v in f.values[:_MAX_VALUES]]})
     evaluator = FIELDS.get(f.field)
-    return evaluator(view, f) if evaluator else "unknown"
+    if evaluator is None:
+        return "unknown"
+    if f.op == "only" and f.field != "code":
+        return "unknown"
+    if f.op != "all" or f.field == "code":
+        return evaluator(view, f)
+    if f.field not in _ALL_FIELDS or not f.values:
+        return "unknown"
+    results = {evaluator(view, f.model_copy(update={"op": "in", "values": [v]})) for v in f.values}
+    if "no_match" in results:
+        return "no_match"
+    return "unknown" if "unknown" in results else "match"
 
 
-def match_filter(f: Filter, job: Job, position: Position) -> Match:
+def match_filter(f: Filter, job: Job, position: Position, book: CodeBook | None = None) -> Match:
     """ "status" is always unknown here; apply_filters reads it from the candidate."""
-    return _evaluate(f, _View(job, position))
+    return _evaluate(f, _View(job, position, book=book))
 
 
 _TOPIC_NAMES = {
@@ -681,15 +827,40 @@ _TOPIC_NAMES = {
 }
 
 
-def filter_notes(f: Filter, job: Job, position: Position) -> list[str]:
-    """What a match took for granted because the listing does not mention it."""
-    view = _View(job, position)
+def _input_notes(f: Filter, book: CodeBook | None) -> list[str]:
+    """What the user typed that could not be used as it stands."""
+    if f.op == "only" and f.field != "code":
+        return ["“Yalnız bunlar” koşulu sadece nitelik kodlarında uygulanıyor."]
+    if f.op == "all" and f.field not in _ALL_FIELDS:
+        return ["“Hepsi” koşulu bu alanda uygulanamıyor."]
+    if f.field not in ("code", "osym_code"):
+        return []
+    pattern, digits = (_CODE, 4) if f.field == "code" else (_ROW_CODE, 9)
+    notes = [
+        f"“{value[:40]}” kod olarak okunamadı; kod {digits} haneli sayıdır."
+        for value in f.values[:_MAX_VALUES]
+        if not pattern.search(value)
+    ]
+    if f.field == "code" and book is not None:
+        notes += [
+            f"{code} kodu {book.round} kod listesinde yok."
+            for code in _codes_in(f.values)
+            if code not in book.codes
+        ]
+    return notes
+
+
+def filter_notes(
+    f: Filter, job: Job, position: Position, book: CodeBook | None = None
+) -> list[str]:
+    """What a match took for granted, and input that could not be used."""
+    view = _View(job, position, book=book)
     if _evaluate(f, view) != "match":
-        return []
+        return _input_notes(f, book)
     if view.note is not None:
-        return [view.note]
+        return [*_input_notes(f, book), view.note]
     if view.assumed is None:
-        return []
+        return _input_notes(f, book)
     name = _TOPIC_NAMES[view.assumed]
     if view.assumed == "age" and _age_limits(view)[0] is not None:
         name = "üst yaş sınırı"
@@ -698,42 +869,69 @@ def filter_notes(f: Filter, job: Job, position: Position) -> list[str]:
     return [f"İlanda {name} yazmıyor."]
 
 
-def apply_filters(goal: Goal, candidates: list[Candidate]) -> FilterResult:
-    """An unsupported saved field removes nothing and is counted as unknown."""
+def apply_filters(
+    goal: Goal, candidates: list[Candidate], book: CodeBook | None = None
+) -> FilterResult:
+    """Filters of a group are alternatives; an unsupported field removes nothing."""
     result = FilterResult()
     unknown: Counter[str] = Counter()
     removed: Counter[str] = Counter()
-    active = [f for f in goal.filters if f.active]
+    # Each unit has to hold: a filter on its own, or any one filter of a group.
+    units: dict[str, list[Filter]] = {}
+    preferred = []
+    for n, f in enumerate(goal.filters):
+        if not f.active:
+            continue
+        if f.effect == "prefer":
+            preferred.append(f)
+        else:
+            units.setdefault(f"group:{f.group}" if f.group else f"own:{n}", []).append(f)
     for candidate in candidates:
-        view = _View(candidate.job, candidate.position, candidate.sources, candidate.status)
-        failed: list[Filter] = []
+        view = _View(
+            candidate.job, candidate.position, candidate.sources, candidate.status, book=book
+        )
+        failed: list[list[Filter]] = []
         unclear: list[str] = []
         apart = False
         hits = 0
-        for f in active:
-            outcome = _evaluate(f, view)
+        for f in preferred:
             if f.field not in FIELDS:
                 unclear.append(f.field)
-            elif f.effect == "prefer":
-                hits += outcome == "match"
-            elif f.effect == "exclude":
-                if outcome == "match":
-                    failed.append(f)
-                elif outcome == "unknown":
-                    unclear.append(f.field)
-            elif f.field == "province" and outcome == "unknown" and not f.include_unknown:
+            else:
+                hits += _evaluate(f, view) == "match"
+        for unit in units.values():
+            passed = False
+            open_filters = []
+            for f in unit:
+                if f.field not in FIELDS:
+                    open_filters.append(f)
+                    continue
+                outcome = _evaluate(f, view)
+                if outcome == "unknown":
+                    open_filters.append(f)
+                if f.effect == "exclude":
+                    passed = passed or outcome != "match"
+                else:
+                    passed = passed or outcome == "match"
+                    passed = passed or (outcome == "unknown" and f.include_unknown)
+            unsupported = any(f.field not in FIELDS for f in unit)
+            # A part that was decided needs no warning about the other parts.
+            if not passed or len(unit) == 1 or unsupported:
+                unclear.extend(f.field for f in open_filters)
+            if passed or unsupported:
+                continue
+            if open_filters and all(
+                f.field == "province" and f.effect == "must" for f in open_filters
+            ):
                 apart = True
             else:
-                if outcome == "unknown":
-                    unclear.append(f.field)
-                if outcome != "match" and not (outcome == "unknown" and f.include_unknown):
-                    failed.append(f)
+                failed.append(unit)
 
-        others = {f.field for f in failed}
+        others = {f.field for unit in failed for f in unit}
         unknown.update(name for name in set(unclear) if not others - {name})
         if failed:
             if len(failed) == 1 and not apart:
-                removed[failed[0].id] += 1
+                removed.update(f.id for f in failed[0])
             continue
         if hits:
             result.prefer_hits[candidate.position.id] = hits
@@ -783,15 +981,19 @@ _OPTIONS: dict[str, Callable[[_View], Iterable[str]]] = {
         else v.options(ConditionKind.quota_type)
     ),
     "source": lambda v: [v.job.source.value],
+    "code": lambda v: v.position.codes,
 }
 
 _CLOSE_ENOUGH = 0.6
 
 
-def filter_options(field: str, query: str | None, jobs: list[Job]) -> list[OptionCount]:
+def filter_options(
+    field: str, query: str | None, jobs: list[Job], book: CodeBook | None = None
+) -> list[OptionCount]:
     """Values that open jobs really have, with job counts; the closest to ``query`` first.
 
-    Numbers, dates, free text and yes/no fields have no list of values.
+    Numbers, dates, free text and yes/no fields have no list of values. With a code
+    book, ``query`` also searches the meaning of a code ("ehliyet").
     """
     read = _OPTIONS.get(field)
     if read is None:
@@ -804,13 +1006,19 @@ def filter_options(field: str, query: str | None, jobs: list[Job]) -> list[Optio
 
     key = _institution_key if field == "institution" else fold
     wanted = key((query or "")[:_MAX_VALUE])
+    if field == "code":
+        wanted = wanted.replace("ehliyet", "surucu belgesi")  # the guide's words
     scored = []
     for value, count in counts.items():
         score = 1.0
         if wanted:
             have = key(value)
+            meaning = book.codes.get(value) if book and field == "code" else None
+            if meaning:
+                have = key(f"{value} {meaning.text} {meaning.detail}")
             if wanted not in have:
-                score = SequenceMatcher(None, wanted, have).ratio()
+                # A code is a number: a similar number is another requirement.
+                score = 0 if field == "code" else SequenceMatcher(None, wanted, have).ratio()
         if score >= _CLOSE_ENOUGH:
             scored.append((-score, -count, fold(value), value, count))
     return [OptionCount(value=value, count=count) for *_, value, count in sorted(scored)]

@@ -1088,19 +1088,106 @@ def _conditions(source: _Source) -> tuple[Condition, ...]:
     return tuple(found + _unread(shared, own, text_found))
 
 
+# --- ÖSYM qualification codes ------------------------------------------------
+
+# A row of the placement tables lists codes; each code is one clause "k<code>"
+# with the official text (eligibility.with_codes). Education codes (2xxx, 3xxx,
+# 4xxx) on one row are alternatives, every other code is required.
+_CODE_ID = re.compile(r"k(\d{4})")
+_CODE_PREFIX = re.compile(r"^nitelik kodu \d{4}: ")
+_CODE_LEVELS = {
+    "2": EducationLevel.lise,
+    "3": EducationLevel.onlisans,
+    "4": EducationLevel.lisans,
+}
+# Full matches only: a meaning is used when the official sentence says exactly that.
+_CODE_GENDER = re.compile(r"cinsiyeti (erkek|kadin) olmak\.?")
+_CODE_LICENCE = re.compile(rf"({_LICENCE_CLASS}) sinifi surucu belgesi sahibi olmak\.?")
+_CODE_ANY_PROGRAM = re.compile(
+    r"herhangi bir (?:on ?)?lisans programindan mezun olmak\.?"
+    r"|ortaogretim kurumlarinin herhangi bir alanindan mezun olmak\.?"
+)
+_CODE_PROGRAMS = re.compile(
+    r"(?P<list>.+?) (?:(?:(?:on ?)?lisans )?program(?:i(?:ndan)?"
+    r"|lar(?:inin|indan)(?: herhangi)?(?: birinden)?)|bolumunden) mezun olmak\.?"
+)
+# The KPSS score ÖSYM places each table with.
+_TABLE_TYPES = {
+    EducationLevel.lise: "P94",
+    EducationLevel.onlisans: "P93",
+    EducationLevel.lisans: "P3",
+}
+UNREADABLE = "unreadable"  # a code whose meaning is not known: only the user can close it
+
+
+def code_of(condition: Condition) -> str | None:
+    """The qualification code a condition stands for."""
+    found = _CODE_ID.fullmatch(condition.clause_id or "")
+    return found[1] if found and condition.source == "structured" else None
+
+
+def education_code(code: str) -> bool:
+    return code[:1] in _CODE_LEVELS
+
+
+def _code_condition(code: str, text: str | None) -> Condition:
+    def made(kind: ConditionKind, *options: str) -> Condition:
+        value = ConditionValue(options=list(options))
+        return Condition(kind=kind, value=value, clause_id=f"k{code}", source="structured")
+
+    folded = " ".join(fold(text or "").split())
+    meaning = _CODE_PREFIX.sub("", folded)
+    # No text, no entry in the code book, or a pointer whose target was not read.
+    if meaning == folded or re.fullmatch(r"bakiniz:[^.]*", meaning):
+        return made(K.qualification, UNREADABLE)
+    if education_code(code):
+        level = _CODE_LEVELS[code[0]].value
+        if _CODE_ANY_PROGRAM.fullmatch(meaning):
+            return made(K.qualification, "education", level, "any")
+        listed = _CODE_PROGRAMS.fullmatch(meaning)
+        names = re.split(r", ?| veya | veyahut | ya da ", listed["list"]) if listed else []
+        return made(K.qualification, "education", level, *names)
+    if found := _CODE_GENDER.fullmatch(meaning):
+        return made(K.gender, "male" if found[1] == "erkek" else "female")
+    if found := _CODE_LICENCE.fullmatch(meaning):
+        return made(K.licence, upper(found[1]))
+    return made(K.qualification, "other")
+
+
+def _code_conditions(job: Job, position: Position) -> list[Condition]:
+    texts = {c.id: c.text for c in position.clauses}
+    codes = list(dict.fromkeys(position.codes))
+    found = [_code_condition(code, texts.get(f"k{code}")) for code in codes]
+    if job.source != SourceName.osym:
+        return found
+
+    def extra(kind: ConditionKind, *options: str) -> None:
+        value = ConditionValue(options=list(options))
+        found.append(Condition(kind=kind, value=value, source="structured"))
+
+    level = position.structured.education
+    table = _TABLE_TYPES.get(level) if level else None
+    extra(K.qualification, "kpss", *([table] if table else []))
+    if not any(education_code(code) for code in codes):
+        extra(K.qualification, "no_education_code")
+    extra(K.public_rights)  # the general conditions of the guide
+    return found
+
+
 def extract(job: Job, position: Position) -> list[Condition]:
     """Conditions that may decide eligibility; anything doubtful is left out."""
     # A row without the job's own id was attached from Kamu İK.
     whole = job.source == SourceName.sbb
     attached = not position.id.startswith(f"{job.id}#")
     row = job.source == SourceName.kamu_ik or attached
-    return list(
+    code_ids = {f"k{code}" for code in position.codes}
+    found = list(
         _conditions(
             _Source(
                 shared=tuple((c.id, c.text) for c in job.clauses),
                 # An attached row is one of those the whole announcement text covers.
                 shared_strict=whole or attached or len(job.positions) > 1,
-                own=tuple((c.id, c.text) for c in position.clauses),
+                own=tuple((c.id, c.text) for c in position.clauses if c.id not in code_ids),
                 own_strict=whole and not row,
                 closes_at=job.closes_at,
                 structured=position.structured.model_dump_json() if row else None,
@@ -1109,6 +1196,7 @@ def extract(job: Job, position: Position) -> list[Condition]:
             )
         )
     )
+    return found + _code_conditions(job, position) if position.codes else found
 
 
 # --- Checking ----------------------------------------------------------------
@@ -1375,6 +1463,65 @@ def _check_quota(value: ConditionValue, profile: Profile) -> Result:
     return _NOT_MET, f"Kadro yalnız {label.lower()} adaylar içindir."
 
 
+def _check_code_fact(
+    condition: Condition, profile: Profile, now: datetime, diplomas: list[Education | None]
+) -> Result:
+    """A code with no equivalent requirement: a diploma, the table's score, or open."""
+    tag, *rest = condition.value.options
+    if tag == "kpss":
+        if not rest:
+            return _UNKNOWN, "Bu kadro KPSS puanıyla yerleştirme; puan türü okunamadı."
+        verdict, reason = _check_kpss(ConditionValue(options=rest), profile, now, None)
+        if verdict == _MET:
+            return _MET, reason
+        return (
+            _UNKNOWN,
+            f"Bu tabloya KPSS {rest[0]} puanıyla tercih yapılır; puanınızı kontrol edin.",
+        )
+    if tag == "no_education_code":
+        return _UNKNOWN, "Satırda öğrenim kodu yok; öğrenim şartını resmî kılavuzdan kontrol edin."
+    code = (condition.clause_id or "k")[1:]
+    open_reason = f"Nitelik kodu {code} şartını sağladığınız doğrulanmadı."
+    if tag != "education":
+        return _UNKNOWN, open_reason
+    level, *programs = rest
+    need = _ORDER.index(EducationLevel(level))
+    own = [e for e in diplomas if e is not None]
+    if own and all(_ORDER.index(e.level) < need for e in own):
+        name = _LEVEL_NAMES[EducationLevel(level)]
+        return _NOT_MET, f"Nitelik kodu {code} {name} mezuniyeti istiyor."
+    # A higher diploma does not say which programme of this level was finished.
+    for e in own:
+        above = EducationLevel(level) == EducationLevel.lisans and _ORDER.index(e.level) > need
+        if programs == ["any"] and (e.level.value == level or above):
+            return _MET, f"Nitelik kodu {code} için öğreniminiz yeterli."
+        if e.level.value == level and e.department and fold(e.department) in programs:
+            return _MET, f"Nitelik kodu {code} bölümünüzü ({e.department}) sayıyor."
+    return _UNKNOWN, open_reason
+
+
+def _one_education_code_is_enough(checks: list[Check]) -> list[Check]:
+    group = [c for c in checks if (code := code_of(c.condition)) and education_code(code)]
+    met = next((c for c in group if c.verdict == _MET), None)
+    if met is not None:
+        reason = f"Öğrenim kodlarından biri yeterli; {code_of(met.condition)} ile sağlanıyor."
+        changed = {id(c): (_MET, reason) for c in group if c is not met}
+    elif any(c.verdict == _UNKNOWN for c in group):
+        changed = {
+            id(c): (_UNKNOWN, f"{c.reason} Satırdaki başka bir öğrenim kodu yeterli olabilir.")
+            for c in group
+            if c.verdict == _NOT_MET
+        }
+    else:
+        return checks
+    return [
+        Check(condition=c.condition, verdict=changed[id(c)][0], reason=changed[id(c)][1])
+        if id(c) in changed
+        else c
+        for c in checks
+    ]
+
+
 def _check_one(
     condition: Condition, profile: Profile, now: datetime, own: Education | None
 ) -> Result:
@@ -1462,8 +1609,16 @@ def check(
     best = max((judged(own) for own in diplomas), key=strength)
     checks = []
     for i, condition in enumerate(conditions):
-        verdict, reason = best[i] if i in best else _check_one(condition, profile, today, None)
-        if condition.source == "structured" and verdict == _NOT_MET:
+        code = code_of(condition)
+        if code and code in profile.codes_not_met:
+            verdict, reason = _NOT_MET, f"Nitelik kodu {code} için karşılamadığınızı belirttiniz."
+        elif code and code in profile.codes:
+            verdict, reason = _MET, f"Nitelik kodu {code} için karşıladığınızı belirttiniz."
+        elif condition.kind == K.qualification:
+            verdict, reason = _check_code_fact(condition, profile, today, diplomas)
+        else:
+            verdict, reason = best[i] if i in best else _check_one(condition, profile, today, None)
+        if condition.source == "structured" and not code and verdict == _NOT_MET:
             reason += " Bu bilgi Kamu İK kaydından geliyor; resmî ilandan kontrol edin."
         checks.append(Check(condition=condition, verdict=verdict, reason=reason))
-    return checks
+    return _one_education_code_is_enough(checks)
