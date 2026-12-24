@@ -11,6 +11,7 @@ from kamu_ilan_mcp.eligibility import (
     profile_hash,
     save_review,
     text_version_of,
+    unlisted_department,
     with_codes,
 )
 from kamu_ilan_mcp.models import (
@@ -884,3 +885,121 @@ def test_a_language_code_needs_a_look_at_the_date():
     found = verdict_of(["4689", "7111"], profile)
     assert found.status == Status.maybe
     assert any("5 yıl" in reason for reason in found.reasons)
+
+
+# --- what a trial with a real assistant showed ---------------------------------
+
+MORE = {
+    "3173": (
+        "Muhasebe ve Vergi Uygulamaları veya Muhasebe önlisans programlarının birinden mezun olmak."
+    ),
+    "3249": "Bilgisayar Programcılığı önlisans programından mezun olmak.",
+    "6551": "Özel Güvenlik Görevlisi Kimlik Kartı sahibi olmak.",
+    "7300": "Bu kadro/pozisyonda vardiya sistemi uygulanmaktadır.",
+    "7303": "Bakınız: Başvurma Özel Şartları - Koruma Ve Güvenlik Görevlisi",
+}
+MORE_BOOK = CodeBook(
+    round=ROUND,
+    codes={
+        code: QualificationCode(
+            code=code,
+            text=text,
+            level="ozel" if code[0] in "67" else "onlisans",
+            detail="Özel güvenlik kimlik kartı sahibi olmak." if code == "7303" else "",
+        )
+        for code, text in MORE.items()
+    },
+)
+PROGRAMMER = Profile(
+    educations=[Education(level=EducationLevel.onlisans, department="Bilgisayar Programcılığı")],
+    kpss=[Kpss(type="P93", score=80, year=2026)],
+    general_conditions_confirmed_on=date(2026, 12, 1),
+)
+
+
+def judged(codes, profile=PROGRAMMER):
+    job, position = row(codes, EducationLevel.onlisans, MORE_BOOK)
+    checks = check(extract(job, position), profile, NOW)
+    return job, position, checks
+
+
+def reason_of(checks, code):
+    return next(c.reason for c in checks if c.condition.clause_id == f"k{code}")
+
+
+def test_a_department_missing_from_a_complete_list_is_said_and_flagged():
+    job, position, checks = judged(["3173"])
+    assert reason_of(checks, "3173") == (
+        "Bölümünüz (Bilgisayar Programcılığı) bu kodun bölüm listesinde yok."
+    )
+    found = final_status(job, position, PROGRAMMER, checks, None)
+    assert found.status == Status.maybe
+    assert unlisted_department(checks)
+
+
+@pytest.mark.parametrize(
+    ("codes", "update"),
+    [
+        (["3249"], {}),  # listed
+        (["3173", "3249"], {}),  # another code of the row lists it
+        (["3173", "3999"], {}),  # a code nobody could read may list it
+        (["3173"], {"codes": ["3173"]}),  # the user says it is met
+        (["3173"], {"educations": [Education(level=EducationLevel.onlisans)]}),
+    ],
+)
+def test_no_flag_while_the_department_may_still_count(codes, update):
+    _job, _position, checks = judged(codes, PROGRAMMER.model_copy(update=update))
+    assert not unlisted_department(checks)
+
+
+def test_a_review_that_confirms_the_education_code_removes_the_flag(store):
+    job, position, checks = judged(["3173"])
+    given = answers(("k3173", "met"))
+    version = text_version_of(job, position)
+    saved = save_review(store, job, position, PROGRAMMER, version, given, now=NOW)
+    assert not unlisted_department(checks, saved.review)
+
+
+@pytest.mark.parametrize(
+    ("certificate", "verdict"),
+    [
+        ("Özel güvenlik kimlik kartı (silahsız)", Verdict.met),
+        ("Silahlı Özel Güvenlik Görevlisi Kimlik Kartı", Verdict.met),
+        ("Özel güvenlik sertifikası", Verdict.unknown),
+        ("Özel güvenlik kimlik kartı yok", Verdict.unknown),
+        ("Özel güvenlik kimlik kartı (süresi dolmuş)", Verdict.unknown),
+    ],
+)
+def test_a_certificate_that_names_the_security_card_meets_its_code(certificate, verdict):
+    profile = PROGRAMMER.model_copy(update={"certificates": [certificate]})
+    _job, _position, checks = judged(["6551", "7303"], profile)
+    by_code = {c.condition.clause_id: c.verdict for c in checks}
+    assert by_code["k6551"] == verdict and by_code["k7303"] == Verdict.unknown
+
+
+def test_a_shift_work_code_is_information():
+    job, position, checks = judged(["3249", "7300"])
+    found = final_status(job, position, PROGRAMMER, checks, None)
+    assert found.reasons == [GUIDE]
+    asked = clauses_to_review(job, position, checks)
+    assert [c.id for c in asked.procedural] == ["k7300"] and not asked.review
+    unwilling = PROGRAMMER.model_copy(update={"codes_not_met": ["7300"]})
+    job, position, checks = judged(["3249", "7300"], unwilling)
+    assert final_status(job, position, unwilling, checks, None).status == Status.not_eligible
+
+
+def test_an_empty_review_does_not_claim_to_have_read_anything(store):
+    job, position, _checks = judged(["3249"])
+    version = text_version_of(job, position)
+    saved = save_review(store, job, position, PROGRAMMER, version, [], now=NOW)
+    assert saved.eligibility.decided_by == "server"
+
+
+def test_an_empty_review_of_an_announcement_adds_no_review_sentence(store):
+    job = make("1- Kamu haklarından mahrum bulunmamak.", parent="")
+    position = job.positions[0]
+    profile = Profile(general_conditions_confirmed_on=date(2026, 12, 1))
+    version = text_version_of(job, position)
+    found = save_review(store, job, position, profile, version, [], now=NOW).eligibility
+    assert found.status == Status.eligible and found.decided_by == "server"
+    assert "Kalan şart cümleleri sağlanıyor." not in found.reasons

@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 
 from .conditions import (
+    INFORMATION,
     MAX_SENTENCE,
     UNCLEAR,
     UNIVERSAL_KINDS,
@@ -15,6 +16,7 @@ from .conditions import (
     bare_sentence,
     check,
     code_of,
+    department_unlisted,
     education_code,
     extract,
     is_heading,
@@ -141,6 +143,22 @@ def with_codes(job: Job, position: Position, book: CodeBook | None) -> Position:
 _GUIDE_UNREAD = (
     "Bütün kodlar profilinize uyuyor; kılavuzda bu kuruma özel şart olup olmadığına bakın."
 )
+
+
+def unlisted_department(checks: list[Check], review: Review | None = None) -> bool:
+    """The row accepts listed programmes only, and the saved department is in no list.
+
+    The status stays open; a search can rank such a row last and count it apart.
+    ``review`` is the one that fits now (``load_review``).
+    """
+    answered = review.answers if review else []
+    confirmed = {a.clause_id for a in answered if a.verdict == Verdict.met}
+    education = {
+        c.condition.clause_id
+        for c in checks
+        if (code := code_of(c.condition)) and education_code(code)
+    }
+    return department_unlisted(checks) and not education & confirmed
 
 
 def text_version_of(job: Job, position: Position) -> str:
@@ -277,6 +295,11 @@ def _sorted_clauses(
         elif re.search(r"(?:sartlar|kosullar)", folded) and len(folded) <= 80:
             in_procedure = False
         own = decided.get(clause.id, [])
+        if any(c.condition.value.options == [INFORMATION] for c in own) and all(
+            c.verdict == Verdict.met for c in own
+        ):
+            result.procedural.append(clause)  # nothing is asked of the applicant
+            continue
         if any(code_of(c.condition) for c in own):
             # A code is settled by its check alone; its wording is not read as text.
             covered = all(c.verdict != Verdict.unknown for c in own)
@@ -657,11 +680,14 @@ def final_status(
         open_reasons.append("Bazı şart cümleleri henüz değerlendirilmedi.")
     if placement and not open_reasons:
         open_reasons = [_GUIDE_UNREAD]
+    # An empty review has read nothing and is not named as the judge.
+    judge = "ai" if answers else "server"
     if open_reasons:
-        return result(Status.maybe, "ai" if current else "server", open_reasons)
+        return result(Status.maybe, judge, open_reasons)
 
     met = [c.reason for c in checks if c.verdict == Verdict.met]
     if not met and not answers:
         empty = "Doğrulanmış hiçbir şart yok; resmî ilandan kontrol edin."
         return result(Status.maybe, "server", [empty])
-    return result(Status.eligible, "ai", [*met, "Kalan şart cümleleri sağlanıyor."])
+    remaining = ["Kalan şart cümleleri sağlanıyor."] if answers else []
+    return result(Status.eligible, judge, [*met, *remaining])

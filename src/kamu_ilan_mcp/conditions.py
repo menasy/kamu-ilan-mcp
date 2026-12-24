@@ -1111,6 +1111,16 @@ _CODE_PROGRAMS = re.compile(
     r"(?P<list>.+?) (?:(?:(?:on ?)?lisans )?program(?:i(?:ndan)?"
     r"|lar(?:inin|indan)(?: herhangi)?(?: birinden)?)|bolumunden) mezun olmak\.?"
 )
+# A code that describes the post and asks nothing of the applicant.
+_CODE_INFORMATION = re.compile(r"bu kadro/pozisyonda vardiya sistemi uygulanmaktadir\.?")
+# A code that asks only for this card, and the whole certificates that name it.
+_CODE_GUARD_CARD = re.compile(r"ozel guvenlik gorevlisi kimlik karti sahibi olmak\.?")
+_GUARD_CARD = re.compile(
+    r"(?:silahli |silahsiz )?ozel guvenlik (?:gorevlisi )?kimlik karti"
+    r"(?: \((?:silahli|silahsiz)\))?"
+)
+INFORMATION = "information"
+_NOT_LISTED = "bu kodun bölüm listesinde yok."
 # The KPSS score ÖSYM places each table with.
 _TABLE_TYPES = {
     EducationLevel.lise: "P94",
@@ -1151,6 +1161,10 @@ def _code_condition(code: str, text: str | None) -> Condition:
         return made(K.gender, "male" if found[1] == "erkek" else "female")
     if found := _CODE_LICENCE.fullmatch(meaning):
         return made(K.licence, upper(found[1]))
+    if _CODE_INFORMATION.fullmatch(meaning):
+        return made(K.qualification, INFORMATION)
+    if _CODE_GUARD_CARD.fullmatch(meaning):
+        return made(K.qualification, "guard_card")
     return made(K.qualification, "other")
 
 
@@ -1482,6 +1496,12 @@ def _check_code_fact(
         return _UNKNOWN, "Satırda öğrenim kodu yok; öğrenim şartını resmî kılavuzdan kontrol edin."
     code = (condition.clause_id or "k")[1:]
     open_reason = f"Nitelik kodu {code} şartını sağladığınız doğrulanmadı."
+    if tag == INFORMATION:
+        return _MET, f"Bilgi: nitelik kodu {code}, bu kadroda vardiya sistemi uygulanıyor."
+    if tag == "guard_card":
+        held = (" ".join(fold(c).split()).rstrip(".") for c in profile.certificates)
+        if any(_GUARD_CARD.fullmatch(c) for c in held):
+            return _MET, f"Nitelik kodu {code}: belgelerinizde özel güvenlik kimlik kartı var."
     if tag != "education":
         return _UNKNOWN, open_reason
     level, *programs = rest
@@ -1497,7 +1517,17 @@ def _check_code_fact(
             return _MET, f"Nitelik kodu {code} için öğreniminiz yeterli."
         if e.level.value == level and e.department and fold(e.department) in programs:
             return _MET, f"Nitelik kodu {code} bölümünüzü ({e.department}) sayıyor."
+    # Names are written differently, so a missing one leaves the code open.
+    named = [e.department for e in own if e.level.value == level and e.department]
+    if named and programs and programs != ["any"]:
+        return _UNKNOWN, f"Bölümünüz ({', '.join(named)}) {_NOT_LISTED}"
     return _UNKNOWN, open_reason
+
+
+def department_unlisted(checks: list[Check]) -> bool:
+    """Is the row's education open only because no code of it lists the department?"""
+    group = [c for c in checks if (code := code_of(c.condition)) and education_code(code)]
+    return bool(group) and all(c.verdict == _UNKNOWN and _NOT_LISTED in c.reason for c in group)
 
 
 def _one_education_code_is_enough(checks: list[Check]) -> list[Check]:
