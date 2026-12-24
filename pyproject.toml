@@ -1,0 +1,57 @@
+[project]
+name = "kamu-ilan-mcp"
+version = "0.1.0"
+description = "Local MCP server for open Turkish public-sector job announcements"
+requires-python = ">=3.11"
+dependencies = [
+    "defusedxml>=0.7.1",
+    "httpx>=0.29.0",
+    "mcp>=2.4.1",
+    "platformdirs>=4.16.0",
+    "pydantic>=2.14.4",
+    "pypdf>=7.4.2",
+    "selectolax>=1.0.2",
+]
+
+[project.scripts]
+kamu-ilan-mcp = "kamu_ilan_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+filterwarnings = ["error"]
+xfail_strict = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["plans"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "ASYNC", "S", "RUF"]
+# Turkish text is data here; dotless i and typographic dashes are intended.
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["defusedxml", "defusedxml.*"]
+ignore_missing_imports = true
+
+[dependency-groups]
+dev = [
+    "anyio>=4.16.0",
+    "mypy>=2.5.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]

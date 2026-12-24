@@ -1,0 +1,157 @@
+"""Turkish folding, BBCode removal, clause splitting and date ranges."""
+
+import hashlib
+import re
+import unicodedata
+from datetime import date
+
+from .models import Clause
+
+_DOTTED = str.maketrans({"İ": "i", "I": "i", "ı": "i"})
+
+
+def fold(s: str) -> str:
+    """Lowercase without diacritics and with single spaces, for matching only."""
+    composed = unicodedata.normalize("NFC", s).translate(_DOTTED).casefold()
+    plain = "".join(
+        ch for ch in unicodedata.normalize("NFKD", composed) if not unicodedata.combining(ch)
+    )
+    return " ".join(plain.split())
+
+
+_BULLET_TAG = re.compile(r"\[(?:\*|li)\]", re.IGNORECASE)
+_BBCODE = re.compile(
+    r"\[/?(?:b|i|u|s|url|color|size|font|justify|center|left|right|indent|quote|code|img"
+    r"|list|ul|ol|li|table|tbody|tr|td|th|sub|sup|h[1-6])(?:=[^\]\n]*)?\]",
+    re.IGNORECASE,
+)
+
+
+def strip_bbcode(s: str) -> str:
+    text = s.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+    return _BBCODE.sub("", _BULLET_TAG.sub("\n• ", text))
+
+
+_BULLET = re.compile(r"^(?:[•·●▪■◦❖➢►✓✔*\uf0b7\uf0a7\uf0d8]|[-–—](?=\s))")
+_NUMBER = re.compile(
+    r"^\d{1,3}\s?(?P<mark>[.)\-–])(?!\s?\d{1,2}[.\-/]\d)(?P<rest>\s*\D.*|\s+\d.*)$"
+)
+_LETTER = re.compile(r"^(?:[a-zA-ZçğıöşüÇĞİÖŞÜ]\)|[a-zA-ZçğıöşüÇĞİÖŞÜ][.\-]\s)")
+_ROMAN = re.compile(r"^(?:X{0,2})(?:IX|IV|V?I{1,3}|V|X)[.)\-]\s")
+_SENTENCE_END = (".", ":", ";", "!", "?")
+
+
+def _starts_marker(line: str, previous: str) -> bool:
+    if _BULLET.match(line) or _LETTER.match(line) or _ROMAN.match(line):
+        return True
+    number = _NUMBER.match(line)
+    if not number:
+        return False
+    # "657 sayılı Kanunun / 48. maddesi": an ordinal that wrapped onto its own line.
+    wrapped_ordinal = (
+        number["mark"] == "."
+        and number["rest"].lstrip()[:1].islower()
+        and not previous.endswith(_SENTENCE_END)
+    )
+    return not wrapped_ordinal
+
+
+def _is_heading(line: str) -> bool:
+    letters = [ch for ch in line if ch.isalpha()]
+    return (
+        len(line) <= 80
+        and len(letters) >= 8
+        and len(line.split()) >= 2
+        and not line.endswith(",")
+        and all(ch.isupper() for ch in letters)
+    )
+
+
+def split_clauses(s: str, prefix: str = "c") -> list[Clause]:
+    """Split announcement text into numbered conditions in document order.
+
+    A clause starts at a number, letter or bullet marker, at an all-capitals
+    heading (which is a clause of its own) and after a blank line that does not
+    fall inside a sentence. Other line breaks join the previous clause.
+    """
+    blocks: list[list[str]] = []
+    blank = False
+    heading = False
+    for raw in strip_bbcode(s).split("\n"):
+        line = " ".join(raw.split())
+        if not line:
+            blank = True
+            continue
+        previous = blocks[-1][-1] if blocks else ""
+        line_is_heading = _is_heading(line)
+        new = (
+            not blocks
+            or line_is_heading
+            or heading
+            or _starts_marker(line, previous)
+            or (blank and (previous.endswith(_SENTENCE_END) or not line[0].islower()))
+        )
+        if new:
+            blocks.append([line])
+        else:
+            blocks[-1].append(line)
+        blank = False
+        heading = line_is_heading
+    return [Clause(id=f"{prefix}{n}", text=" ".join(block)) for n, block in enumerate(blocks, 1)]
+
+
+def text_version(clauses: list[Clause]) -> str:
+    """Short fingerprint of clause wording; AI reviews are bound to it."""
+    joined = "\n".join(fold(clause.text) for clause in clauses)
+    return hashlib.sha256(joined.encode()).hexdigest()[:12]
+
+
+_MONTHS = {
+    name: number
+    for number, name in enumerate(
+        (
+            "ocak",
+            "subat",
+            "mart",
+            "nisan",
+            "mayis",
+            "haziran",
+            "temmuz",
+            "agustos",
+            "eylul",
+            "ekim",
+            "kasim",
+            "aralik",
+        ),
+        1,
+    )
+}
+_MONTH = "|".join(_MONTHS)
+_DAY_RANGE = re.compile(rf"\b(\d{{1,2}}) ({_MONTH}) ?[-–—] ?(\d{{1,2}}) ({_MONTH})\b")
+
+
+def _day(year: int, month: int, day: int) -> date | None:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def parse_day_range(s: str, published: date) -> tuple[date, date] | None:
+    """Read "24 Aralık - 7 Ocak"; the start year is the one nearest ``published``."""
+    found = _DAY_RANGE.findall(fold(s))
+    if not found:
+        return None
+    first_day, first_month, last_day, last_month = found[-1]
+    starts = [
+        start
+        for year in (published.year - 1, published.year, published.year + 1)
+        if (start := _day(year, _MONTHS[first_month], int(first_day)))
+    ]
+    if not starts:
+        return None
+    start = min(starts, key=lambda value: abs((value - published).days))
+    end = _day(start.year, _MONTHS[last_month], int(last_day))
+    if end is not None and end < start:
+        end = _day(start.year + 1, _MONTHS[last_month], int(last_day))
+    return None if end is None else (start, end)

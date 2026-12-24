@@ -1,0 +1,568 @@
+"""Shared models for every layer.
+
+Identifiers, so that all sources agree:
+
+* ``Job.id`` is ``"{source}:{source_key}"``; see :func:`job_id`.
+* ``Position.id`` is ``"{job.id}#{n}"`` with ``n`` starting at 1; see :func:`position_id`.
+* ``Job.clauses`` use ids ``c1..cn``; the clauses of the n-th position use ``p{n}c1..``,
+  so parent and position clauses never collide.
+"""
+
+from datetime import date
+from enum import StrEnum
+from typing import Literal
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ISTANBUL = ZoneInfo("Europe/Istanbul")
+
+
+class SourceName(StrEnum):
+    sbb = "sbb"
+    kariyer_kapisi = "kariyer_kapisi"
+    kamu_ik = "kamu_ik"
+
+
+class EducationLevel(StrEnum):
+    """Members are declared from lowest to highest."""
+
+    okur_yazar = "okur_yazar"
+    ilkokul = "ilkokul"
+    ortaokul = "ortaokul"
+    lise = "lise"
+    onlisans = "onlisans"
+    lisans = "lisans"
+    yuksek_lisans = "yuksek_lisans"
+    doktora = "doktora"
+
+
+class Verdict(StrEnum):
+    met = "met"
+    not_met = "not_met"
+    unknown = "unknown"
+    not_a_condition = "not_a_condition"
+
+
+class Status(StrEnum):
+    eligible = "eligible"
+    maybe = "maybe"
+    not_eligible = "not_eligible"
+
+
+class TrackState(StrEnum):
+    saved = "saved"
+    applied = "applied"
+    awaiting_exam = "awaiting_exam"
+    concluded = "concluded"
+    ignored = "ignored"
+
+
+class JobType(StrEnum):
+    surekli_isci = "surekli_isci"
+    gecici_isci = "gecici_isci"
+    isci = "isci"  # worker, permanence not stated
+    sozlesmeli = "sozlesmeli"
+    memur = "memur"
+    akademik = "akademik"
+    askeri = "askeri"
+    diger = "diger"
+
+
+class InstitutionType(StrEnum):
+    belediye = "belediye"
+    universite = "universite"
+    vakif_universitesi = "vakif_universitesi"
+    bakanlik = "bakanlik"
+    kurum = "kurum"
+    diger = "diger"
+
+
+class ApplicationMethod(StrEnum):
+    sahsen = "sahsen"
+    posta = "posta"
+    e_posta = "e_posta"
+    e_devlet = "e_devlet"
+    kurum_sitesi = "kurum_sitesi"
+    kariyer_kapisi = "kariyer_kapisi"
+    iskur = "iskur"
+    osym = "osym"
+    diger = "diger"
+
+
+TextStatus = Literal["ok", "missing", "unreadable"]
+Gender = Literal["female", "male"]
+MilitaryStatus = Literal["completed", "exempt", "postponed", "not_completed"]
+KpssRequirement = Literal[
+    "gerekli", "gerekmez", "girmeyen_puani_sayilir", "belirtilmemis", "belirsiz"
+]
+QuotaType = Literal["engelli", "eski_hukumlu"]
+Duration = Literal["daimi", "gecici"]
+
+
+def job_id(source: SourceName, source_key: str) -> str:
+    return f"{source.value}:{source_key}"
+
+
+def position_id(job: str, number: int) -> str:
+    return f"{job}#{number}"
+
+
+# --- Announcements -----------------------------------------------------------
+
+
+class Clause(BaseModel):
+    id: str
+    text: str
+
+
+class PlaceSet(BaseModel):
+    """Canonical Turkish province and district names."""
+
+    provinces: set[str] = Field(default_factory=set)
+    districts: set[str] = Field(default_factory=set)
+    nationwide: bool = False
+    unknown: bool = False
+
+
+class AlesRequirement(BaseModel):
+    required: bool = False
+    min_score: float | None = None
+    types: list[str] = Field(default_factory=list)  # sayisal, sozel, esit_agirlik
+
+
+class PositionDetails(BaseModel):
+    """Structured fields a source states separately from the announcement text.
+
+    ``None`` or an empty list always means "not stated", never "no requirement".
+    """
+
+    provinces: list[str] = Field(default_factory=list)
+    education: EducationLevel | None = None
+    kpss_requirement: KpssRequirement | None = None
+    kpss_types: list[str] = Field(default_factory=list)  # "P3", "P93"
+    kpss_min: float | None = None
+    age_min: int | None = None
+    age_max: int | None = None
+    gender: Gender | None = None
+    licences: list[str] = Field(default_factory=list)  # "B"; "*" means any class
+    experience_required: bool | None = None
+    experience_years: float | None = None
+    residence: str | None = None
+    departments: list[str] = Field(default_factory=list)
+    language_min: float | None = None
+    ales: AlesRequirement | None = None
+    military: Literal["tamam", "tecil"] | None = None
+    duration: Duration | None = None
+    quota_type: QuotaType | None = None
+
+
+class Position(BaseModel):
+    id: str
+    title: str
+    count: int | None = None
+    places: PlaceSet = Field(default_factory=lambda: PlaceSet(unknown=True))
+    text: str = ""
+    clauses: list[Clause] = Field(default_factory=list)
+    structured: PositionDetails = Field(default_factory=PositionDetails)
+
+
+class Job(BaseModel):
+    id: str
+    source: SourceName
+    source_key: str
+    institution: str
+    title: str
+    job_type: JobType | None = None
+    institution_type: InstitutionType | None = None
+    application_methods: list[ApplicationMethod] = Field(default_factory=list)
+    application_url: str | None = None
+    published: date | None = None
+    opens_at: AwareDatetime | None = None
+    closes_at: AwareDatetime | None = None
+    close_time_known: bool = False
+    official_url: str
+    official_search_title: str | None = None
+    text: str = ""
+    clauses: list[Clause] = Field(default_factory=list)
+    positions: list[Position] = Field(default_factory=list)
+    cancelled: bool = False
+    text_status: TextStatus = "ok"
+    fingerprint: str = ""  # copied from the JobRef that produced this job
+    fetched_at: AwareDatetime | None = None  # set by the store when saved
+    missing: bool = False  # set by the store: gone from two complete listings
+
+
+class Conflict(BaseModel):
+    field: str
+    kept: str | None
+    other: str | None
+    source: SourceName  # where ``other`` came from
+
+
+class MergedJob(BaseModel):
+    id: str
+    primary: Job
+    sources: list[Job]
+    conflicts: list[Conflict] = Field(default_factory=list)
+    cancelled: bool = False
+    notices: list[Job] = Field(default_factory=list)
+
+
+# --- Profile and goals -------------------------------------------------------
+
+
+class _UserModel(BaseModel):
+    """User input: unknown keys are refused and values never appear in errors."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+
+class Education(_UserModel):
+    level: EducationLevel
+    department: str | None = None
+    graduated_on: date | None = None
+
+
+class Kpss(_UserModel):
+    year: int | None = None
+    type: str
+    score: float = Field(ge=0, le=100)
+
+    @field_validator("type")
+    @classmethod
+    def _upper(cls, value: str) -> str:
+        return value.strip().upper()
+
+
+class AlesScore(_UserModel):
+    year: int | None = None
+    type: str | None = None  # sayisal, sozel, esit_agirlik
+    score: float = Field(ge=0, le=100)
+
+
+class Language(_UserModel):
+    name: str
+    exam: str | None = None
+    score: float | None = None
+    level: str | None = None
+
+
+class Experience(_UserModel):
+    field: str
+    years: float = Field(ge=0)
+
+
+_FORBIDDEN_FACT_KEYS = (
+    "kimlikno",
+    "kimliknumara",
+    "tckimlik",
+    "tckn",
+    "tcno",
+    "sifre",
+    "parola",
+    "password",
+    "passwd",
+    "nationalid",
+    "identityno",
+    "identitynumber",
+)
+
+
+class Profile(_UserModel):
+    educations: list[Education] = Field(default_factory=list)
+    kpss: list[Kpss] = Field(default_factory=list)
+    birth_date: date | None = None
+    residence_province: str | None = None
+    residence_district: str | None = None
+    residence_since: date | None = None
+    gender: Gender | None = None
+    military_status: MilitaryStatus | None = None
+    driving_licences: list[str] = Field(default_factory=list)
+    languages: list[Language] = Field(default_factory=list)
+    ales: list[AlesScore] = Field(default_factory=list)
+    experience: list[Experience] = Field(default_factory=list)
+    certificates: list[str] = Field(default_factory=list)
+    disability: bool | None = None
+    former_convict: bool | None = None
+    general_conditions_confirmed_on: date | None = None
+    facts: dict[str, str] = Field(default_factory=dict)  # reusable answers
+
+    @field_validator("driving_licences")
+    @classmethod
+    def _upper_licences(cls, value: list[str]) -> list[str]:
+        return [item.strip().upper() for item in value]
+
+    @field_validator("facts")
+    @classmethod
+    def _no_secrets(cls, value: dict[str, str]) -> dict[str, str]:
+        from .text import fold  # text imports this module
+
+        for key in value:
+            squashed = "".join(ch for ch in fold(key) if ch.isalnum())
+            if any(word in squashed for word in _FORBIDDEN_FACT_KEYS):
+                raise ValueError("T.C. kimlik numarası ve şifre kaydedilmez.")
+        return value
+
+
+def _new_id() -> str:
+    return uuid4().hex[:12]
+
+
+FilterOp = Literal["in", "contains", "gte", "lte", "is"]
+Effect = Literal["must", "prefer", "exclude"]
+SortOrder = Literal["best", "deadline", "newest"]
+
+
+class Filter(BaseModel):
+    id: str = Field(default_factory=_new_id)
+    field: str  # a name from filters.FIELDS; unknown names are kept, not rejected
+    op: FilterOp = "in"
+    values: list[str]
+    effect: Effect = "must"
+    active: bool = True
+    include_unknown: bool = False
+
+
+class Goal(BaseModel):
+    id: str = Field(default_factory=_new_id)
+    name: str
+    active: bool = True
+    education_indexes: list[int] | None = None  # positions in Profile.educations
+    filters: list[Filter] = Field(default_factory=list)
+    sort: SortOrder = "best"
+    limit: int = Field(default=10, ge=1)
+    show_not_eligible: bool = False
+
+
+# --- Conditions, review and status ------------------------------------------
+
+
+class ConditionKind(StrEnum):
+    education = "education"
+    education_excluded = "education_excluded"
+    department = "department"
+    kpss = "kpss"
+    age = "age"
+    gender = "gender"
+    military = "military"
+    licence = "licence"
+    residence = "residence"
+    ales = "ales"
+    experience = "experience"
+    language = "language"
+    quota_type = "quota_type"
+    citizenship = "citizenship"
+    public_rights = "public_rights"
+    conviction = "conviction"
+    pension = "pension"
+    contract_termination = "contract_termination"
+
+
+class ConditionValue(BaseModel):
+    """Only the fields that matter for the condition's kind are filled."""
+
+    levels: list[EducationLevel] = Field(default_factory=list)
+    mode: Literal["at_least", "exactly", "graduate"] | None = None
+    options: list[str] = Field(default_factory=list)  # KPSS types, licences, provinces, ...
+    minimum: float | None = None
+    maximum: float | None = None
+    exam_years: list[int] = Field(default_factory=list)
+    reference_date: date | None = None
+    born_on_or_after: date | None = None
+    boundary_inclusive: bool = False  # birthday on the reference date is still accepted
+    not_mandatory: bool = False  # "girmeyen puani sayilir"
+
+
+class Condition(BaseModel):
+    kind: ConditionKind
+    value: ConditionValue = Field(default_factory=ConditionValue)
+    clause_id: str | None = None
+    source: Literal["text", "structured"] = "text"
+
+
+class Check(BaseModel):
+    condition: Condition
+    verdict: Verdict
+    reason: str
+
+
+def _require_reason(verdict: Verdict, reason: str) -> None:
+    if verdict in (Verdict.not_met, Verdict.unknown) and not reason.strip():
+        raise ValueError("'not_met' ve 'unknown' cevapları için gerekçe zorunlu.")
+
+
+class ClauseReview(BaseModel):
+    clause_id: str
+    verdict: Verdict
+    reason: str = ""
+
+    @model_validator(mode="after")
+    def _reason(self) -> "ClauseReview":
+        _require_reason(self.verdict, self.reason)
+        return self
+
+
+class ReviewGroup(BaseModel):
+    verdict: Verdict
+    clause_ids: list[str]
+    reason: str = ""
+
+    @model_validator(mode="after")
+    def _reason(self) -> "ReviewGroup":
+        _require_reason(self.verdict, self.reason)
+        return self
+
+
+class Review(BaseModel):
+    """Stored AI answers. ``position_id`` may also be a job id for parent clauses."""
+
+    position_id: str
+    profile_hash: str
+    text_version: str
+    answers: list[ClauseReview]
+    saved_at: AwareDatetime | None = None
+
+
+class Eligibility(BaseModel):
+    status: Status
+    decided_by: Literal["server", "ai"]
+    reasons: list[str] = Field(default_factory=list)
+    missing_profile_fields: list[str] = Field(default_factory=list)
+
+
+class ReviewClauses(BaseModel):
+    review: list[Clause] = Field(default_factory=list)
+    procedural: list[Clause] = Field(default_factory=list)
+
+
+class ReviewResult(BaseModel):
+    review: Review
+    eligibility: Eligibility | None = None
+
+
+# --- Filtering, search and tracking -----------------------------------------
+
+
+class Candidate(BaseModel):
+    job: Job
+    position: Position
+    sources: list[SourceName] = Field(default_factory=list)
+    status: Status | None = None
+
+
+class FilterResult(BaseModel):
+    kept: list[Candidate] = Field(default_factory=list)
+    nationwide: list[Candidate] = Field(default_factory=list)
+    unknown_place: list[Candidate] = Field(default_factory=list)
+    unknown_counts: dict[str, int] = Field(default_factory=dict)  # by filter field
+    removed_by_filter: dict[str, int] = Field(default_factory=dict)  # by filter id
+    prefer_hits: dict[str, int] = Field(default_factory=dict)  # by position id
+
+
+class OptionCount(BaseModel):
+    value: str
+    count: int
+
+
+class SourceHealth(BaseModel):
+    """What the store remembers about one source."""
+
+    name: SourceName
+    ok: bool
+    error: str | None = None
+    last_attempt: AwareDatetime | None = None
+    last_success: AwareDatetime | None = None
+    unread: int = 0
+
+
+class SourceStatus(BaseModel):
+    """What is reported to the user about one source."""
+
+    name: SourceName
+    enabled: bool = True
+    ok: bool | None = None  # None: not tried yet
+    error: str | None = None
+    last_attempt: AwareDatetime | None = None
+    last_success: AwareDatetime | None = None
+    unread: int = 0
+    total: int = 0
+    refreshing: bool = False
+
+
+class SourceSyncResult(BaseModel):
+    name: SourceName
+    ok: bool
+    error: str | None = None
+    listed: int = 0
+    fetched: int = 0
+    failed: int = 0
+    missing: int = 0
+
+
+class SyncReport(BaseModel):
+    lease_acquired: bool = True
+    results: list[SourceSyncResult] = Field(default_factory=list)
+
+
+class TrackedJob(BaseModel):
+    job_id: str
+    state: TrackState
+    note: str = ""
+    updated_at: AwareDatetime
+    deadline: AwareDatetime | None = None  # snapshot taken when saved
+    cancelled: bool = False  # snapshot taken when saved
+
+
+class TrackedChange(BaseModel):
+    job_id: str
+    institution: str
+    title: str
+    kind: Literal["deadline_moved", "cancelled"]
+    old_deadline: AwareDatetime | None = None
+    new_deadline: AwareDatetime | None = None
+
+
+class PositionResult(BaseModel):
+    position: Position
+    eligibility: Eligibility | None = None  # None without a profile
+    conditions: list[Condition] = Field(default_factory=list)
+    prefer_hits: int = 0
+
+
+class SearchItem(BaseModel):
+    job: MergedJob
+    positions: list[PositionResult]
+    goal_names: list[str] = Field(default_factory=list)
+    is_new: bool = False
+    tracking: TrackState | None = None
+    notes: list[str] = Field(default_factory=list)  # Turkish, user-visible
+
+
+class SearchGroup(BaseModel):
+    goal_id: str | None = None
+    goal_name: str
+    items: list[SearchItem] = Field(default_factory=list)
+
+
+class RestrictiveFilter(BaseModel):
+    goal_name: str
+    filter: Filter
+    restores: int
+
+
+class SearchResult(BaseModel):
+    groups: list[SearchGroup] = Field(default_factory=list)
+    total: int = 0
+    has_more: bool = False
+    next_offset: int | None = None
+    unknown_place_count: int = 0
+    nationwide_count: int = 0
+    unknown_deadline_count: int = 0
+    open_to_all_departments_count: int = 0
+    unknown_filter_counts: dict[str, int] = Field(default_factory=dict)
+    most_restrictive_filter: RestrictiveFilter | None = None
+    sources: list[SourceStatus] = Field(default_factory=list)
+    first_sync_running: bool = False
+    message: str | None = None  # Turkish, user-visible

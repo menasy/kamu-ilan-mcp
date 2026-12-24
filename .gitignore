@@ -1,2 +1,5 @@
 # Local plans and progress notes, never committed
 /plans/
+__pycache__/
+.venv/
+dist/
