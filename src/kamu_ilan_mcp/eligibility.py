@@ -529,24 +529,36 @@ def final_status(
     }
     copies = {i: met_texts[s] for i, t in texts.items() if (s := bare_sentence(t)) in met_texts}
     settling = copies | answers
+    doubted = {
+        bare_sentence(texts[i])
+        for i, a in answers.items()
+        if a.verdict != Verdict.met and i in texts
+    }
 
     first: list[str] = []  # one of each kind of open requirement, so that a short list names all
     again: list[str] = []
     named: set[str] = set()
     for c in checks:
-        answer = settling.get(c.condition.clause_id or "")
+        ident = c.condition.clause_id or ""
+        answer = settling.get(ident)
         # A review reads the sentence; it cannot supply what the profile does not record.
-        settled = (
-            answer is not None
-            and answer.verdict != Verdict.unknown
-            and (
-                c.condition.kind in _SETTLED_BY_REVIEW
-                or not _missing_field(c.condition.kind, profile)
-            )
-        )
+        supplied = not _missing_field(c.condition.kind, profile)
+        dismissed = False  # read, but not confirmed as met
+        if c.condition.kind in _SETTLED_BY_REVIEW:
+            settled = answer is not None and answer.verdict != Verdict.unknown
+        else:
+            # Only "met": calling a requirement "no condition" must not wave it through.
+            sentence = bare_sentence(texts.get(ident, ""))
+            confirmed = answer is not None and answer.verdict == Verdict.met
+            settled = confirmed and supplied and sentence not in doubted
+            read = answer is not None and answer.verdict != Verdict.unknown
+            dismissed = read and supplied and not settled
         if c.verdict == Verdict.unknown and not settled:
-            quote = c.condition.value.options == [UNCLEAR]
-            reason = _quoted(texts, c.condition.clause_id, c.reason) if quote else c.reason
+            reason = c.reason
+            if dismissed:
+                reason += " Bu cümle değerlendirmede doğrulanmadı; resmî ilandan kontrol edin."
+            if dismissed or c.condition.value.options == [UNCLEAR]:
+                reason = _quoted(texts, ident, reason)
             (again if c.reason in named else first).append(reason)
             named.add(c.reason)
     open_reasons = first + again

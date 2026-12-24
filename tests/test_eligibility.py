@@ -287,6 +287,53 @@ def test_an_answered_sentence_settles_what_the_server_could_not_read(store, clau
     assert refused.eligibility.status == Status.not_eligible
 
 
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "Herhangi bir fakültenin şu alanlarından mezun sayılmak.",
+        "2026 KPSS sonucunda tabloda gösterilen asgari puanı almış olmak.",
+        "35 yaşından gün almamış bulunmak.",
+        "Cinsiyeti tabloda gösterildiği gibi olmak.",
+        "Askerlik hizmetini tabloda gösterildiği şekilde yapmış olmak.",
+    ],
+)
+def test_calling_a_sentence_no_condition_never_closes_a_server_check(store, clause):
+    profile = Profile(
+        educations=[Education(level=EducationLevel.lisans)],
+        birth_date=date(1995, 1, 1),
+        gender="male",
+        military_status="completed",
+        kpss=[Kpss(type="P3", score=80, year=2026)],
+    )
+    job = make(f"1- {clause}")
+    ids = [c.id for c in job.clauses + job.positions[0].clauses]
+    given = answers(*[(i, "not_a_condition") for i in ids])
+    result = save(store, job, given, profile=profile)
+    assert result.eligibility.status == Status.maybe
+    assert any(
+        clause in reason and "resmî ilandan kontrol edin" in reason
+        for reason in result.eligibility.reasons
+    )
+
+
+@pytest.mark.parametrize("own", ["not_a_condition", "unknown"])
+def test_a_met_copy_never_overrides_the_sentence_own_answer(own):
+    sentence = "1- Cinsiyeti tabloda gösterildiği gibi olmak."
+    job = make(sentence, parent=sentence)
+    target = job.positions[0]
+    profile = PROFILE.model_copy(update={"gender": "male"})
+    review = Review(
+        position_id=target.id,
+        profile_hash=profile_hash(profile),
+        text_version=text_version_of(job, target),
+        answers=answers(("c1", "met"), ("p1c1", own)),
+    )
+    checks = check(extract(job, target), profile, NOW)
+    found = final_status(job, target, profile, checks, review)
+    assert found.status == Status.maybe
+    assert any(c.condition.clause_id == "p1c1" for c in checks)
+
+
 def test_an_answer_never_stands_in_for_a_missing_profile_field(store):
     job = make("1- 35 yaşından gün almamış bulunmak.")
     ids = [c.id for c in job.clauses + job.positions[0].clauses]

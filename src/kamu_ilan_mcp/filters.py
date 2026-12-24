@@ -261,9 +261,14 @@ def _district(view: _View, f: Filter) -> Match:
     return _places(view.position.places.districts, view, f)
 
 
+def _institution_key(name: str) -> str:
+    """ "X Belediye Başkanlığı" and "X Belediyesi" are one institution."""
+    return re.sub(r"\bbelediye(?:si| baskanligi)\b", "belediye", fold(name))
+
+
 def _institution(view: _View, f: Filter) -> Match:
-    name = fold(view.job.institution)
-    return _decide(bool(name), any(fold(v) in name for v in f.values))
+    name = _institution_key(view.job.institution)
+    return _decide(bool(name), any(_institution_key(v) in name for v in f.values))
 
 
 def _institution_type(view: _View, f: Filter) -> Match:
@@ -796,12 +801,13 @@ def filter_options(field: str, query: str | None, jobs: list[Job]) -> list[Optio
             continue
         counts.update({value for p in job.positions for value in read(_View(job, p)) if value})
 
-    wanted = fold((query or "")[:_MAX_VALUE])
+    key = _institution_key if field == "institution" else fold
+    wanted = key((query or "")[:_MAX_VALUE])
     scored = []
     for value, count in counts.items():
         score = 1.0
         if wanted:
-            have = fold(value)
+            have = key(value)
             if wanted not in have:
                 score = SequenceMatcher(None, wanted, have).ratio()
         if score >= _CLOSE_ENOUGH:

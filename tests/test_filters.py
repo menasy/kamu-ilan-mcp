@@ -601,3 +601,27 @@ def test_a_refusal_does_not_answer_that_kpss_is_not_required():
 def test_an_impossible_age_limit_is_ignored_by_the_filter():
     c = candidate(details=PositionDetails(age_max=5), text="")
     assert outcome(c, "age", "30", "is") != "no_match"
+
+
+@pytest.mark.parametrize(
+    ("name", "asked"),
+    [
+        ("ADIYAMAN BELEDİYE BAŞKANLIĞI", "Adıyaman Belediyesi"),
+        ("Adıyaman Belediyesi", "Adıyaman Belediye Başkanlığı"),
+    ],
+)
+def test_a_municipality_is_found_by_either_form_of_its_name(name, asked):
+    job = Job(
+        id="sbb:1",
+        source=SourceName.sbb,
+        source_key="1",
+        institution=name,
+        title="Alım",
+        official_url="https://example.test",
+        positions=[Position(id="sbb:1#1", title="Mimar")],
+    )
+    wanted = Filter(field="institution", values=[asked])
+    assert match_filter(wanted, job, job.positions[0]) == "match"
+    other = Filter(field="institution", values=["Adıyaman Üniversitesi"])
+    assert match_filter(other, job, job.positions[0]) == "no_match"
+    assert [o.value for o in filter_options("institution", asked, [job])] == [name]
