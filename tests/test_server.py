@@ -1158,3 +1158,17 @@ def test_a_database_that_cannot_open_is_named_in_the_error(tmp_path, newer):
     assert done.stdout == ""
     assert str(path) in done.stderr
     assert ("daha yeni bir programla" in done.stderr) == newer
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "unknown"),
+    [
+        ("kamu_search_jobs", {"temporary_filter": []}, "temporary_filter"),
+        ("kamu_save_goal", {"name": "a", "filters": []}, "filters"),
+    ],
+)
+async def test_an_argument_no_tool_takes_is_refused_not_dropped(ctx, tool, arguments, unknown):
+    async with Client(ctx.server) as client:
+        message = await error(client, tool, **arguments)
+    assert unknown in message
+    assert ctx.store.list_goals() == []

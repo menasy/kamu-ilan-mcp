@@ -434,6 +434,15 @@ class _Server(MCPServer[Any]):
         return found
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        # The library drops names it does not know: a misspelled filter would
+        # come back as an unfiltered "saved".
+        for tool in await super().list_tools():
+            known = list(tool.input_schema.get("properties", {}))
+            if tool.name == name and (unknown := [k for k in arguments or {} if k not in known]):
+                raise ToolError(
+                    f"{name} şu alanı tanımıyor: {short(', '.join(unknown), 100)}. "
+                    f"Geçerli alanlar: {', '.join(known) or 'yok'}."
+                )
         try:
             return await super().call_tool(name, arguments, context)
         except MCPError:
