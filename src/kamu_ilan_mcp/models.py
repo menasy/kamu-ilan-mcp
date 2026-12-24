@@ -527,6 +527,7 @@ class ConditionKind(StrEnum):
     conviction = "conviction"
     pension = "pension"
     contract_termination = "contract_termination"
+    qualification = "qualification"  # one ÖSYM qualification code
 
 
 class ConditionValue(BaseModel):

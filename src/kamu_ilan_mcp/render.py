@@ -169,6 +169,7 @@ CONDITION_LABELS = {
     ConditionKind.conviction: "adli durum",
     ConditionKind.pension: "emeklilik",
     ConditionKind.contract_termination: "sözleşme feshi",
+    ConditionKind.qualification: "nitelik kodu",
 }
 SECTION_LABELS = {
     "nationwide": "Türkiye geneli ilanlar",
