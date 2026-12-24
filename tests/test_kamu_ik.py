@@ -16,6 +16,7 @@ from kamu_ilan_mcp.models import (
     PositionDetails,
     SourceName,
 )
+from kamu_ilan_mcp.sources import kamu_ik
 from kamu_ilan_mcp.sources.base import SourceError
 from kamu_ilan_mcp.sources.kamu_ik import KamuIK
 
@@ -203,3 +204,117 @@ async def test_validators_are_sent_and_not_modified_reuses_the_index():
     assert seen[1].headers["if-modified-since"] == headers["last-modified"]
     assert [ref.key for ref in first] == ["aaa1", "bbb2-lise", "ccc3"]
     assert [ref.key for ref in second] == ["aaa1", "ccc3"]
+
+
+# --- Untrusted input ---------------------------------------------------------
+
+
+def records(*changes):
+    """One record per mapping, each the first fixture record with those fields changed."""
+    base = INDEX["ilanlar"][0]
+    return INDEX | {
+        "ilanlar": [base | {"id": f"r{n}"} | change for n, change in enumerate(changes)]
+    }
+
+
+async def read(index: object):
+    content = index if isinstance(index, bytes) else json.dumps(index).encode()
+    client, adapter, _ = source(httpx.Response(200, content=content))
+    async with client:
+        return adapter, [await adapter.fetch(ref) for ref in await adapter.list_refs()]
+
+
+@pytest.mark.anyio
+async def test_records_with_an_unsafe_id_or_path_are_skipped_and_counted(caplog):
+    bad = [
+        {"id": "a b"},
+        {"id": "a" * 65},
+        {"id": "<script>"},
+        {"id": "ab\u200b"},
+        {"id": 7},
+        {"y": "/a b"},
+        {"y": "/a\u202e"},
+        {"y": "/<b>"},
+        {"y": '/a"onload'},
+        {"y": "/" + "a" * 400},
+        {"y": "//evil.example/x"},
+        {"y": "https://evil.example/x"},
+    ]
+    adapter, found = await read(records({}, *bad))
+    assert [job.source_key for job in found] == ["r0"]
+    assert adapter.skipped == len(bad)
+    assert f"{len(bad)} kayıt atlandı" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_one_record_that_raises_leaves_the_others(monkeypatch):
+    real = kamu_ik._title
+
+    def flaky(record):
+        if record["id"] == "r0":
+            raise OverflowError
+        return real(record)
+
+    monkeypatch.setattr(kamu_ik, "_title", flaky)
+    adapter, found = await read(records({}, {}))
+    assert [job.source_key for job in found] == ["r1"]
+    assert adapter.skipped == 1
+
+
+@pytest.mark.anyio
+async def test_extreme_numbers_and_dates_are_not_stated():
+    row = {
+        "u": "Memur",
+        "a": 10**12,
+        "ya": 1,
+        "yu": 9999,
+        "tb": 10**400,
+        "ap": 1e400,
+        "al": 1,
+        "dy": float("nan"),
+        "yd": 500,
+    }
+    _, [job] = await read(records({"kd": [row], "bit": "9999-12-31", "yay": "0001-01-01"}))
+    assert job.closes_at is None and job.published is None
+    [position] = job.positions
+    assert position.count is None
+    found = position.structured
+    assert (found.age_min, found.age_max, found.kpss_min) == (None, None, None)
+    assert (found.experience_years, found.language_min, found.ales.min_score) == (None, None, None)
+
+
+@pytest.mark.anyio
+async def test_an_endless_number_costs_only_its_own_field():
+    text = json.dumps(records({"kd": [{"u": "Memur", "yu": 0}]}, {}))
+    content = text.replace('"yu": 0', '"yu": ' + "9" * 5000).encode()
+    _, found = await read(content)
+    assert len(found) == 2
+    assert found[0].positions[0].structured.age_max is None
+
+
+@pytest.mark.anyio
+async def test_deeply_nested_json_is_a_source_error():
+    with pytest.raises(SourceError) as caught:
+        await read(b"[" * 300_000 + b"]" * 300_000)
+    assert caught.value.kind == "changed"
+
+
+@pytest.mark.anyio
+async def test_strings_are_cleaned_and_capped():
+    hidden = "\u202e\u200b\x00\ufeff"
+    row = {"u": f"Büro{hidden} Personeli", "ikr": "x" * 900, "ic": "d"}
+    _, [job] = await read(records({"k": f"ÖRNEK{hidden} " + "K" * 900, "kd": [row]}))
+    assert len(job.institution) == 300 and "\u202e" not in job.institution
+    assert job.title == "Büro Personeli"
+    assert len(job.positions[0].structured.residence) == 300
+
+
+@pytest.mark.anyio
+async def test_a_long_joined_title_keeps_whole_names():
+    rows = [{"u": f"Uzman Yardımcısı Kadrosu {n}"} for n in range(60)]
+    _, [job] = await read(records({"kd": rows}))
+    assert len(job.title) <= 500
+    shown = job.title.split(", ")
+    assert shown[0] == "Uzman Yardımcısı Kadrosu 0"
+    assert job.title.endswith(f" ve {60 - len(shown)} kadro daha")
+    assert len(job.positions) == 60

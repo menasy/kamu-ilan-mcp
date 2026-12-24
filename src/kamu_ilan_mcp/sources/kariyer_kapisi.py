@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import logging
 import re
+import unicodedata
 from datetime import date, datetime, time
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -28,6 +30,8 @@ from ..places import parse_places
 from ..text import fold, split_clauses, strip_bbcode
 from .base import JobRef, SourceError
 
+log = logging.getLogger(__name__)
+
 FEED_URL = "https://kariyerkapisi.gov.tr/RSS"
 API = "https://api.kariyerkapisi.gov.tr"
 DETAIL_URL = f"{API}/api/ilan/GetIlanPreviewPublic"
@@ -48,8 +52,81 @@ _JOB_TYPES = {
 }
 
 
-def collapse(value: object) -> str:
-    return " ".join(value.split()) if isinstance(value, str) else ""
+# --- Reading what a source sent ----------------------------------------------
+# Far above the longest real values, so that nothing genuine is cut.
+
+INSTITUTION_CHARS = 300
+TITLE_CHARS = 500
+PLACE_CHARS = 100
+URL_CHARS = 2000
+TEXT_CHARS = 200_000
+JOB_TEXT_CHARS = 600_000  # the announcement and its positions together
+POSITION_LIMIT = 500
+_MAX_DIGITS = 18
+
+
+class _Visible(dict[int, int | None]):
+    """A translation table that drops control, direction and zero-width characters."""
+
+    def __missing__(self, code: int) -> int | None:
+        char = chr(code)
+        value: int | None = code
+        if char in "\n\r\f\v\x85\u2028\u2029":
+            value = ord("\n")
+        elif char.isspace():
+            value = code if unicodedata.category(char) == "Zs" else ord(" ")
+        elif unicodedata.category(char) in ("Cc", "Cf", "Cs"):
+            value = None
+        self[code] = value
+        return value
+
+
+_VISIBLE = _Visible()
+
+# The markup removal in ``text`` rescans the line from every "[" that is never
+# closed, so such a bracket is replaced before the text gets there.
+_UNCLOSED = re.compile(r"\[(?![^\]\n]{0,1000}\])")
+
+
+def clean_text(value: object, limit: int = TEXT_CHARS) -> str:
+    """Multi-line text without invisible characters, cut at ``limit``."""
+    if not isinstance(value, str):
+        return ""
+    visible = value.replace("\r\n", "\n").translate(_VISIBLE)[:limit]
+    return _UNCLOSED.sub("(", visible)
+
+
+def collapse(value: object, limit: int = TITLE_CHARS) -> str:
+    """One line of visible text, cut at ``limit``."""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.translate(_VISIBLE).split())[:limit].rstrip()
+
+
+def plausible(day: date) -> bool:
+    return 2000 <= day.year <= 2100
+
+
+def count_of(value: object) -> int | None:
+    """A number of people to be hired."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 < value <= 100_000 else None
+
+
+def _short_integer(digits: str) -> int | None:
+    return int(digits) if len(digits) <= _MAX_DIGITS else None
+
+
+def read_json(content: bytes) -> Any:
+    """Parse JSON; an absurdly long number is left out instead of failing it all."""
+    try:
+        return json.loads(content, parse_int=_short_integer)
+    except (ValueError, RecursionError) as error:
+        raise SourceError("changed", "Kaynağın yanıtı okunamadı.") from error
+
+
+_REOPENS = re.compile(r"\biptal edilen\b.*\b(?:yeniden|tekrar)\b")
 
 
 def institution_type(name: str) -> InstitutionType | None:
@@ -70,7 +147,10 @@ def institution_type(name: str) -> InstitutionType | None:
 def is_cancellation(title: str) -> bool:
     """A full cancellation; partial ones and corrections are not."""
     folded = fold(title)
-    return "iptal" in folded and "kismi" not in folded and "duzeltme" not in folded
+    if "iptal" not in folded or "kism" in folded or "duzelt" in folded:
+        return False
+    # A second "iptal" cancels the new opening itself.
+    return not (folded.count("iptal") == 1 and _REOPENS.search(folded))
 
 
 def end_of_day(day: date) -> datetime:
@@ -83,6 +163,8 @@ def _moment(value: object) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(value.strip())
     except ValueError:
+        return None
+    if not plausible(parsed):
         return None
     return parsed.replace(tzinfo=ISTANBUL) if parsed.tzinfo is None else parsed
 
@@ -97,7 +179,10 @@ def _job_type(value: object) -> JobType | None:
 
 
 def _web_address(value: object) -> str | None:
-    address = collapse(value)
+    # One character over the limit, so that a longer address is refused, not cut.
+    address = collapse(value, URL_CHARS + 1)
+    if len(address) > URL_CHARS:
+        return None
     return address if re.fullmatch(r"https?://\S+", address) else None
 
 
@@ -117,32 +202,41 @@ def _application(detail: dict[str, Any]) -> tuple[list[ApplicationMethod], str |
     return [], None
 
 
+def _by_osym(methods: list[ApplicationMethod], kind: object, title: str) -> list[ApplicationMethod]:
+    """A central placement is applied for through ÖSYM preferences, linked or not."""
+    central = "merkezi yerlestirme" in fold(collapse(kind)) or (
+        "osym merkezi yerlestirme" in fold(title)
+    )
+    if central and ApplicationMethod.osym not in methods:
+        return [ApplicationMethod.osym, *methods]
+    return methods
+
+
 def _title(detail: dict[str, Any], institution: str) -> str:
     """The announcement title without the institution and unit it starts with."""
-    full = collapse(detail.get("ilanBaslik"))
+    full = collapse(detail.get("ilanBaslik"), TITLE_CHARS * 2)
     repeated = {fold(institution), fold(collapse(detail.get("birimAdi")))}
     parts = full.split(" - ")
     while len(parts) > 1 and fold(parts[0]) in repeated:
         parts.pop(0)
-    return " - ".join(parts)
+    return " - ".join(parts)[:TITLE_CHARS].rstrip()
 
 
-def _position(row: dict[str, Any], number: int, job: str, fallback: str) -> Position:
+def _position(row: dict[str, Any], number: int, job: str, fallback: str, room: int) -> Position:
     places = parse_places("")
     counts: list[int] = []
     rows = row.get("kontenjanList")
     for entry in rows if isinstance(rows, list) else []:
         if not isinstance(entry, dict):
             continue
-        place = parse_places(collapse(entry.get("il")))
+        place = parse_places(collapse(entry.get("il"), PLACE_CHARS))
         places.provinces |= place.provinces
         places.districts |= place.districts
         places.nationwide |= place.nationwide
-        if isinstance(count := entry.get("kontenjan"), int) and count > 0:
+        if (count := count_of(entry.get("kontenjan"))) is not None:
             counts.append(count)
     places.unknown = not places.provinces and not places.nationwide
-    raw = row.get("ilanMetni")
-    text = raw if isinstance(raw, str) else ""
+    text = clean_text(row.get("ilanMetni"), min(TEXT_CHARS, room))
     return Position(
         id=position_id(job, number),
         title=collapse(row.get("ilanBaslik")) or collapse(row.get("unvan")) or fallback,
@@ -153,11 +247,27 @@ def _position(row: dict[str, Any], number: int, job: str, fallback: str) -> Posi
     )
 
 
+def _positions(rows: list[Any], job: str, fallback: str, room: int) -> list[Position]:
+    positions: list[Position] = []
+    for row in rows[:POSITION_LIMIT]:
+        if not isinstance(row, dict):
+            continue
+        try:
+            position = _position(row, len(positions) + 1, job, fallback, room)
+        except Exception:
+            log.warning("Kariyer Kapısı: bir kadro satırı okunamadı")
+            continue
+        room -= len(position.text)
+        positions.append(position)
+    return positions
+
+
 class KariyerKapisi:
     name = SourceName.kariyer_kapisi
 
     def __init__(self, client: PoliteClient) -> None:
         self._client = client
+        self.skipped = 0  # records left out of the last listing
 
     async def list_refs(self) -> list[JobRef]:
         response = await self._client.request("GET", FEED_URL)
@@ -169,7 +279,17 @@ class KariyerKapisi:
         if root.tag != "rss" or channel is None:
             raise SourceError("changed", "Kariyer Kapısı akışı beklenen biçimde değil.")
         items = channel.findall("item")
-        refs = [ref for item in items if (ref := self._ref(item)) is not None]
+        refs = []
+        for item in items:
+            try:
+                ref = self._ref(item)
+            except Exception:
+                ref = None
+            if ref is not None:
+                refs.append(ref)
+        self.skipped = len(items) - len(refs)
+        if self.skipped:
+            log.warning("Kariyer Kapısı: %d kayıt atlandı", self.skipped)
         if items and not refs:
             raise SourceError("changed", "Kariyer Kapısı akışındaki ilanlar tanınmadı.")
         return list({ref.key: ref for ref in refs}.values())
@@ -180,11 +300,14 @@ class KariyerKapisi:
         if not found or not title:
             return None
         key = found[1].lower()
-        stated = item.findtext("pubDate") or ""
+        stated = (item.findtext("pubDate") or "")[:PLACE_CHARS]
+        published = None
         try:
-            published = parsedate_to_datetime(stated).astimezone(ISTANBUL).date()
-        except ValueError:
-            published = None
+            moment = parsedate_to_datetime(stated)
+            if plausible(moment):
+                published = moment.astimezone(ISTANBUL).date()
+        except (ValueError, OverflowError):
+            pass
         listing = [
             title,
             stated,
@@ -201,10 +324,7 @@ class KariyerKapisi:
 
     async def _ask(self, url: str, key: str) -> Any:
         response = await self._client.request("POST", url, json={"ilanGuid": key})
-        try:
-            return response.json()
-        except ValueError as error:
-            raise SourceError("changed", "Kariyer Kapısı ilan yanıtı okunamadı.") from error
+        return read_json(response.content)
 
     async def fetch(self, ref: JobRef) -> Job:
         try:
@@ -213,16 +333,23 @@ class KariyerKapisi:
             raise SourceError("changed", "Kariyer Kapısı ilan kimliği geçersiz.") from error
         detail = await self._ask(DETAIL_URL, key)
         rows = await self._ask(POSITIONS_URL, key)
+        try:
+            return self._job(ref, detail, rows)
+        except SourceError:
+            raise
+        except Exception as error:
+            raise SourceError("changed", "Kariyer Kapısı ilanı okunamadı.") from error
+
+    def _job(self, ref: JobRef, detail: Any, rows: Any) -> Job:
         if not isinstance(detail, dict) or not isinstance(rows, list):
             raise SourceError("changed", "Kariyer Kapısı ilan yanıtı beklenen biçimde değil.")
-        institution = collapse(detail.get("kurumAdi"))
+        institution = collapse(detail.get("kurumAdi"), INSTITUTION_CHARS)
         title = _title(detail, institution)
         if not institution or not title or "ilanMetni" not in detail:
             raise SourceError("changed", "Kariyer Kapısı ilan yanıtında alanlar eksik.")
 
         job = job_id(self.name, ref.key)
-        raw = detail.get("ilanMetni")
-        raw = raw if isinstance(raw, str) else ""
+        raw = clean_text(detail.get("ilanMetni"))
         text = strip_bbcode(raw).strip()
         methods, application_url = _application(detail)
         opens = _moment(detail.get("basTarih"))
@@ -232,17 +359,13 @@ class KariyerKapisi:
         if closes is not None and not time_known:
             closes = end_of_day(closes.date())
 
-        positions = [
-            _position(row, number, job, title)
-            for number, row in enumerate((r for r in rows if isinstance(r, dict)), 1)
-        ]
+        positions = _positions(rows, job, title, JOB_TEXT_CHARS - len(text))
         if not positions:
-            count = detail.get("kontenjan")
             positions = [
                 Position(
                     id=position_id(job, 1),
                     title=title,
-                    count=count if isinstance(count, int) and count > 0 else None,
+                    count=count_of(detail.get("kontenjan")),
                 )
             ]
         return Job(
@@ -253,7 +376,7 @@ class KariyerKapisi:
             title=title,
             job_type=_job_type(detail.get("ilanTuru")),
             institution_type=institution_type(institution),
-            application_methods=methods,
+            application_methods=_by_osym(methods, detail.get("ilanTuru"), title),
             application_url=application_url,
             published=ref.published,
             opens_at=opens,

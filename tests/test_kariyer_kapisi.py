@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import date, datetime
 from pathlib import Path
 
@@ -14,7 +15,11 @@ from kamu_ilan_mcp.models import (
     SourceName,
 )
 from kamu_ilan_mcp.sources.base import JobRef, SourceError
-from kamu_ilan_mcp.sources.kariyer_kapisi import KariyerKapisi, institution_type
+from kamu_ilan_mcp.sources.kariyer_kapisi import (
+    KariyerKapisi,
+    institution_type,
+    is_cancellation,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 RSS = (FIXTURES / "kk_rss.xml").read_bytes()
@@ -299,3 +304,152 @@ async def test_missing_detail_names_the_address_that_failed():
             await KariyerKapisi(client).fetch(REF)
     assert caught.value.kind == "changed"
     assert "/api/ilan/GetIlanPreviewPublic" in caught.value.message
+
+
+# --- Untrusted input ---------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_an_impossible_publication_date_does_not_spoil_the_list():
+    rss = RSS.replace(b"Thu, 17 Dec 2026 17:10:00 +0300", b"Fri, 31 Dec 9999 23:00:00 +0000")
+    rss = rss.replace(b"17 Dec 2026 17:10:00", b"31 Dec 9999 23:59:00")
+    assert rss != RSS
+    client, adapter, _ = source(rss=rss)
+    async with client:
+        refs = await adapter.list_refs()
+    assert len(refs) == 2
+    assert refs[0].published is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "stated",
+    ["9999-12-31T23:00:00+00:00", "9999-12-31", "0001-01-01T00:00:00", "1999-05-01T10:00:00"],
+)
+async def test_an_implausible_year_is_dropped(stated):
+    job = await fetch(basTarih=stated, bitTarih=stated)
+    assert job.opens_at is None and job.closes_at is None and not job.close_time_known
+
+
+@pytest.mark.anyio
+async def test_one_broken_item_leaves_the_others(monkeypatch, caplog):
+    real = KariyerKapisi._ref
+    calls = []
+
+    def flaky(self, item):
+        calls.append(item)
+        if len(calls) == 1:
+            raise RecursionError
+        return real(self, item)
+
+    monkeypatch.setattr(KariyerKapisi, "_ref", flaky)
+    client, adapter, _ = source()
+    async with client:
+        refs = await adapter.list_refs()
+    assert len(refs) == 1
+    assert adapter.skipped == 1
+    assert "1 kayıt atlandı" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_deeply_nested_json_is_a_source_error():
+    with pytest.raises(SourceError):
+        await fetch(positions=b"[" * 300_000 + b"]" * 300_000)
+
+
+@pytest.mark.anyio
+async def test_an_endless_number_costs_only_its_own_field():
+    detail = json.dumps(DETAIL | {"kontenjan": 0}).replace(
+        '"kontenjan": 0', '"kontenjan": ' + "9" * 5000
+    )
+    client, adapter, _ = source(detail=detail.encode(), positions=[])
+    async with client:
+        job = await adapter.fetch(REF)
+    assert job.positions[0].count is None and job.institution
+
+
+@pytest.mark.anyio
+async def test_a_huge_count_is_dropped():
+    assert (await fetch(positions=[], kontenjan=10**12)).positions[0].count is None
+
+
+@pytest.mark.anyio
+async def test_invisible_characters_are_removed_and_line_breaks_kept():
+    hidden = "\u202e\u200b\x00\x1b\ufeff\u2066"
+    job = await fetch(
+        kurumAdi=f"ÖRNEK{hidden} KURUMU",
+        ilanBaslik=f"PERSONEL{hidden} ALIMI",
+        ilanMetni=f"1) Birinci{hidden} koşul.\r\n2) İkinci\tkoşul.\u2028Son",
+        basvuruLinki=f"https://ornek.gov.tr/{hidden}basvuru",
+        positions=[{"ilanBaslik": f"Büro{hidden}", "ilanMetni": f"a{hidden}\nb"}],
+    )
+    assert job.institution == "ÖRNEK KURUMU"
+    assert job.title == "PERSONEL ALIMI"
+    assert job.text == "1) Birinci koşul.\n2) İkinci koşul.\nSon"
+    assert job.application_url == "https://ornek.gov.tr/basvuru"
+    assert job.positions[0].title == "Büro" and job.positions[0].text == "a\nb"
+
+
+@pytest.mark.anyio
+async def test_long_values_are_capped():
+    row = {"ilanBaslik": "k" * 900, "ilanMetni": "m" * 300_000}
+    job = await fetch(
+        kurumAdi="K" * 900,
+        ilanBaslik="B" * 900,
+        ilanMetni="z" * 300_000,
+        basvuruLinki="https://ornek.gov.tr/" + "a" * 5000,
+        positions=[row] * 4 + [{"ilanBaslik": "k" * 900}] * 800,
+    )
+    assert len(job.institution) == 300 and len(job.title) == 500
+    assert len(job.text) == 200_000
+    assert "ornek.gov.tr" not in (job.application_url or "")  # refused, not cut
+    assert len(job.positions) == 500 and len(job.positions[0].title) == 500
+    total = len(job.text) + sum(len(p.text) for p in job.positions)
+    assert total <= 600_000
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("link", ["", "https://www.turkiye.gov.tr/ornek"])
+async def test_a_central_placement_is_applied_for_through_osym(link):
+    job = await fetch(
+        ilanTuru="Merkezi Yerleştirme (ÖSYM),",
+        basvuruLinki="",
+        eDevletServisURL=link,
+        eDevletteGorunsun=1,
+        ilanMetni="",
+    )
+    assert job.application_methods[0] == ApplicationMethod.osym
+    assert job.application_url == (link or None)
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("İPTAL İLANI", True),
+        ("PERSONEL ALIM İLANI İPTALİ", True),
+        ("KISMİ İPTAL İLANI", False),
+        ("KISMEN İPTAL DUYURUSU", False),
+        ("İPTAL İLANI DÜZELTME", False),
+        ("İPTAL EDİLEN KADROLARIN DÜZELTİLMESİ", False),
+        ("İPTAL EDİLEN KADROLAR İÇİN YENİDEN PERSONEL ALIMI", False),
+        ("İptal edilen sınavın tekrar yapılacak alım ilanı", False),
+        ("İPTAL EDİLEN İLANIN YENİDEN ALIM İLANI İPTALİ", True),
+    ],
+)
+def test_only_a_full_cancellation_counts(title, expected):
+    assert is_cancellation(title) is expected
+
+
+@pytest.mark.anyio
+async def test_unclosed_markup_does_not_stall_the_reading():
+    hostile = "[url=" * 40_000
+    started = time.monotonic()
+    job = await fetch(ilanMetni=hostile, positions=[{"ilanMetni": hostile}])
+    assert time.monotonic() - started < 5
+    assert job.text and job.positions[0].text
+
+
+@pytest.mark.anyio
+async def test_ordinary_markup_is_still_removed():
+    job = await fetch(ilanMetni="[b]Koşul[/b] [url=https://ornek.gov.tr/a]bağlantı[/url] [1]")
+    assert job.text == "Koşul bağlantı [1]"

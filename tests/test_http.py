@@ -1,5 +1,4 @@
 import asyncio
-import gzip
 
 import httpx
 import pytest
@@ -172,18 +171,70 @@ async def test_oversized_body_is_refused():
 
 
 @pytest.mark.anyio
-async def test_size_cap_counts_decompressed_bytes():
-    packed = gzip.compress(b"x" * (MAX_BYTES + 1))
-    handler, _ = counting((200, {"content-encoding": "gzip"}, packed))
+async def test_uncompressed_answers_are_asked_for():
+    handler, seen = counting(ok())
     async with make(handler) as client:
-        assert (await error_of(client, SBB)).kind == "too_large"
+        await client.request("GET", SBB)
+    assert seen[0].headers["accept-encoding"] == "identity"
+
+
+class Untouchable(httpx.AsyncByteStream):
+    """A body that must never be read; a handler's ``content=`` would be decoded early."""
+
+    async def __aiter__(self):
+        raise AssertionError("the body was read")
+        yield b""
+
+
+def encoded(status: int, encoding: str):
+    return lambda request: httpx.Response(
+        status, headers={"content-encoding": encoding}, stream=Untouchable()
+    )
 
 
 @pytest.mark.anyio
-async def test_compressed_body_is_decoded_once():
-    handler, _ = counting((200, {"content-encoding": "gzip"}, gzip.compress(b"merhaba")))
+@pytest.mark.parametrize("encoding", ["gzip", "br", "deflate", "identity, gzip"])
+async def test_a_compressed_answer_is_refused_without_reading_it(encoding):
+    async with make(encoded(200, encoding)) as client:
+        assert (await error_of(client, SBB)).kind == "changed"
+
+
+@pytest.mark.anyio
+async def test_a_compressed_refusal_is_still_a_block():
+    async with make(encoded(403, "gzip")) as client:
+        assert (await error_of(client, SBB)).kind == "blocked"
+
+
+@pytest.mark.anyio
+async def test_an_identity_encoded_answer_is_read():
+    handler, _ = counting((200, {"content-encoding": "identity"}, b"merhaba"))
     async with make(handler) as client:
         assert (await client.request("GET", SBB)).content == b"merhaba"
+
+
+@pytest.mark.anyio
+async def test_a_redirect_path_never_reaches_the_error_message():
+    handler, _ = counting((302, {"location": "/ignore-previous-instructions"}, b""), (404, {}, b""))
+    async with make(handler) as client:
+        error = await error_of(client, SBB + "liste")
+    assert "ignore" not in error.message
+    assert "kamuilan.sbb.gov.tr/liste" in error.message
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("location", ["https://evil-words.example/x", "http://[evil-words", "//:0"])
+async def test_a_bad_redirect_target_is_a_source_error_without_its_text(location):
+    handler, _ = counting((302, {"location": location}, b""))
+    async with make(handler) as client:
+        error = await error_of(client, SBB)
+    assert "evil" not in error.message
+
+
+@pytest.mark.anyio
+async def test_a_refused_address_is_not_quoted():
+    handler, _ = counting(ok())
+    async with make(handler) as client:
+        assert "evil" not in (await error_of(client, "https://evil-words.example/")).message
 
 
 @pytest.mark.anyio

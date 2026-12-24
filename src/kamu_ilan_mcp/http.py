@@ -1,7 +1,9 @@
 """The only way this server talks to the announcement sites.
 
 Only the listed hosts over HTTPS, one request at a time per host, a pause between
-requests, few retries and none when a site refuses.
+requests, few retries and none when a site refuses. Answers are asked for
+uncompressed and compressed ones are refused, so a small answer cannot grow huge.
+Error messages quote nothing a server sent.
 """
 
 import asyncio
@@ -57,7 +59,7 @@ class PoliteClient:
         self._client = httpx.AsyncClient(
             transport=transport,
             timeout=TIMEOUT_SECONDS,
-            headers={"User-Agent": USER_AGENT},
+            headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
             follow_redirects=False,
         )
         self._sleep = sleep
@@ -88,14 +90,16 @@ class PoliteClient:
         except (httpx.InvalidURL, ValueError) as error:
             raise SourceError("changed", "Adres geçersiz.") from error
         if not _allowed(request.url):
-            raise SourceError("changed", f"İzin verilmeyen adres: {request.url.host}")
+            raise SourceError("changed", "İzin verilmeyen adrese istek yapılmadı.")
         host = request.url.host
+        # Quoted in errors instead of a redirect target, which the server chooses.
+        address = f"{host}{request.url.path}"
         async with self._locks.setdefault(host, asyncio.Lock()):
             for _ in range(MAX_REDIRECTS + 1):
                 response = await self._send_with_retries(request)
                 next_request = response.next_request
                 if next_request is None:
-                    return self._checked(response)
+                    return self._checked(response, address)
                 if not _allowed(next_request.url) or next_request.url.host != host:
                     raise SourceError("changed", f"{host} başka bir adrese yönlendirdi.")
                 request = next_request
@@ -121,7 +125,7 @@ class PoliteClient:
                 response = await self._read(request)
         except (httpx.TimeoutException, TimeoutError) as error:
             raise _Retryable(SourceError("timeout", f"{host} zamanında yanıt vermedi.")) from error
-        except httpx.HTTPError as error:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
             raise SourceError("network", f"{host} adresine bağlanılamadı.") from error
         finally:
             self._finished[host] = self._clock()
@@ -134,11 +138,16 @@ class PoliteClient:
         """Read the body while counting decoded bytes, so the cap holds."""
         response = await self._client.send(request, stream=True)
         try:
+            host = request.url.host
+            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                if response.status_code in (403, 429):
+                    raise SourceError("blocked", f"{host} isteği reddetti.")
+                raise SourceError("changed", f"{host} istenmediği hâlde sıkıştırılmış yanıt verdi.")
             body = bytearray()
             async for chunk in response.aiter_bytes():
                 body += chunk
                 if len(body) > MAX_BYTES:
-                    raise SourceError("too_large", f"{request.url.host} yanıtı çok büyük.")
+                    raise SourceError("too_large", f"{host} yanıtı çok büyük.")
         finally:
             await response.aclose()
         headers = response.headers.copy()
@@ -150,12 +159,11 @@ class PoliteClient:
         read.next_request = response.next_request
         return read
 
-    def _checked(self, response: httpx.Response) -> httpx.Response:
+    def _checked(self, response: httpx.Response, address: str) -> httpx.Response:
         host = response.request.url.host
         status = response.status_code
         if status in (403, 429) or _REJECTED in response.content[:2000]:
             raise SourceError("blocked", f"{host} isteği reddetti ({status}).")
         if not (response.is_success or status == 304):
-            address = f"{host}{response.request.url.path}"
             raise SourceError("changed", f"{address} beklenmeyen yanıt verdi ({status}).")
         return response

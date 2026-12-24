@@ -1,3 +1,8 @@
+import asyncio
+import subprocess
+import sys
+import threading
+import time
 from datetime import date, datetime
 from pathlib import Path
 
@@ -6,6 +11,7 @@ import pytest
 
 from kamu_ilan_mcp.http import PoliteClient
 from kamu_ilan_mcp.models import ISTANBUL, InstitutionType, JobType, SourceName
+from kamu_ilan_mcp.sources import sbb
 from kamu_ilan_mcp.sources.base import SourceError
 from kamu_ilan_mcp.sources.sbb import SBB, infer_places, job_type_from_title, stated_count
 
@@ -249,3 +255,127 @@ def test_job_type_only_when_the_title_says_it(title, expected):
 )
 def test_count_only_when_the_title_starts_with_it(title, expected):
     assert stated_count(title) == expected
+
+
+# --- Untrusted input ---------------------------------------------------------
+
+
+def entry(code: str, institution: str = "ÖRNEK KURUMU", title: str = "3 MEMUR ALACAK") -> str:
+    return (
+        f'<a href="ilanDetay.aspx?kod={code}"><span class="black">{institution}</span>'
+        f'<span class="patrol">{title}</span></a>'
+    )
+
+
+@pytest.mark.anyio
+async def test_listing_strings_are_cleaned_and_capped():
+    hidden = "\u202e\u200b\ufeff"
+    [ref] = await listed(home=entry("a1", f"ÖRNEK{hidden} " + "K" * 900, "T" * 900 + hidden))
+    assert len(ref.institution) == 300 and len(ref.title) == 500
+    assert "\u202e" not in ref.institution + ref.title
+
+
+@pytest.mark.anyio
+async def test_unsafe_links_are_skipped():
+    home = entry("a b") + entry("x" * 900, title="BİR") + entry("ok+/=%2F", title="İKİ")
+    assert [ref.title for ref in await listed(home=home)] == ["İKİ"]
+
+
+@pytest.mark.anyio
+async def test_one_link_that_raises_leaves_the_others(monkeypatch):
+    real = sbb._ref
+
+    def flaky(link, *args):
+        if "kod=a1" in link.attributes["href"]:
+            raise RecursionError
+        return real(link, *args)
+
+    monkeypatch.setattr(sbb, "_ref", flaky)
+    client, adapter, _ = source(home=entry("a1") + entry("a2", title="İKİ"))
+    async with client:
+        refs = await adapter.list_refs()
+    assert [ref.title for ref in refs] == ["İKİ"]
+    assert adapter.skipped == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("opening", ["<div>", "<span></b>", "<ul></div>", "<DIV/x>"])
+async def test_a_deeply_nested_page_is_refused_quickly(opening):
+    home = entry("a1") + opening * 200_000
+    started = time.monotonic()
+    with pytest.raises(SourceError) as caught:
+        await listed(home=home)
+    assert caught.value.kind == "changed"
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.anyio
+async def test_ordinary_nesting_and_unclosed_list_items_are_read():
+    links = "".join(f"<li><p>{entry(f'c{n}', title=f'{n} MEMUR ALACAK')}<br>" for n in range(2000))
+    assert len(await listed(home="<div>" * 500 + "<ul>" + links)) == 2000
+
+
+@pytest.mark.anyio
+async def test_a_huge_page_is_refused():
+    with pytest.raises(SourceError) as caught:
+        await listed(home=entry("a1") + " " * sbb.MAX_PAGE_CHARS)
+    assert caught.value.kind == "changed"
+
+
+@pytest.mark.anyio
+async def test_the_page_is_parsed_off_the_event_loop(monkeypatch):
+    real = sbb._parse_home
+    threads = []
+
+    def spy(*args):
+        threads.append(threading.current_thread())
+        return real(*args)
+
+    monkeypatch.setattr(sbb, "_parse_home", spy)
+    await listed()
+    assert threads and threads[0] is not threading.main_thread()
+
+
+@pytest.mark.anyio
+async def test_announcement_text_is_cleaned(monkeypatch):
+    async def extracted(data, seconds):
+        return "1) Bir\u202e koşul\u200b.\f2) İki.\x00\n" + "x" * 500
+
+    monkeypatch.setattr(sbb, "extract_pdf_text", extracted)
+    job, _ = await fetch()
+    assert job.text.startswith("1) Bir koşul.\n2) İki.\n")
+
+
+def run_limited(body: str, cpu: int = 10) -> int:
+    command = [sys.executable, "-I", "-c", sbb._LIMITS + body, str(sbb.PDF_MEMORY_BYTES), str(cpu)]
+    return subprocess.run(  # noqa: S603
+        command, capture_output=True, timeout=30, env={}
+    ).returncode
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="resource limits are enforced on Linux")
+def test_the_pdf_child_cannot_take_unbounded_memory_or_time():
+    assert run_limited("x = bytearray(1 << 20)") == 0
+    assert run_limited("x = bytearray(2 << 30)") != 0
+    assert run_limited("while True: pass", cpu=1) != 0
+
+
+@pytest.mark.anyio
+async def test_the_pdf_child_truncates_its_output(monkeypatch):
+    monkeypatch.setattr(sbb, "MAX_TEXT_CHARS", 50)
+    assert len(await sbb.extract_pdf_text(TEXT_PDF, 20)) == 50
+
+
+@pytest.mark.anyio
+async def test_the_pdf_child_gets_no_environment(monkeypatch):
+    real = asyncio.create_subprocess_exec
+    seen = {}
+
+    async def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setenv("SECRET_TOKEN", "x")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+    assert await sbb.extract_pdf_text(TEXT_PDF, 20)
+    assert set(seen["env"]) <= {"SYSTEMROOT"}
