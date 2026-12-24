@@ -1533,3 +1533,15 @@ async def test_a_word_in_the_book_is_found_when_no_row_is_open(ctx):
     async with Client(ctx.server) as client:
         found = await call(client, "kamu_list_filter_options", field="code", query="ehliyet")
     assert "6506" in text_of(found)
+
+
+async def test_a_table_row_is_never_shown_as_a_kamu_ik_record(ctx):
+    job = add_rows(ctx, "A", [("Memur", "Ankara", ["4001"])])
+    row = job.positions[0]
+    level = row.structured.model_copy(update={"education": models.EducationLevel.lisans})
+    job = job.model_copy(update={"positions": [row.model_copy(update={"structured": level})]})
+    ctx.store.upsert_jobs(job.source, [job.model_copy(update={"fingerprint": "2"})], False, NOW)
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_get_job", position_ids=[row.id])
+    assert "Kamu İK" not in text_of(result)
+    assert "öğrenim lisans" in text_of(result)

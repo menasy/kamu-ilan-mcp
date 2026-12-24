@@ -1637,6 +1637,8 @@ def create_server(
                     ", ".join(short(x, 30) for x in places[:5]) or None,
                     f"{position.count} kişi" if position.count else None,
                     f"ÖSYM kodu {position.osym_code}" if position.osym_code else None,
+                    # A placement table states the level itself; it is official.
+                    _details(position) if job.source == SourceName.osym else None,
                 ]
                 if not readable:
                     unusable = ("Resmî ilan metni okunamadı", "Şart cümleleri henüz")
@@ -1651,7 +1653,7 @@ def create_server(
                         status_note=status_note,
                         reasons=reasons,
                         answer_ids=compress_ids(needed) if found else "",
-                        structured=_details(position),
+                        structured=None if job.source == SourceName.osym else _details(position),
                         settled=_settled_text(state.clauses.settled) if found else "",
                         required_actions=compress_ids(required),
                         goal_id=goal.id if goal else None,

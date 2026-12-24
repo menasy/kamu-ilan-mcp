@@ -1,7 +1,8 @@
 # Kamu İlan MCP
 
 Başvurusu süren veya henüz başlamamış kamu iş ilanlarını bulur, kayıtlı bilgilerinizle karşılaştırır
-ve sonucun nedenini yazar. Claude gibi bir yapay zekâ uygulamasına eklenir ve konuşarak kullanılır.
+ve sonucun nedenini yazar. ÖSYM merkezî yerleştirme (KPSS tercih) kadrolarını nitelik kodlarıyla
+süzer ve kodların anlamını açıklar. Claude gibi bir yapay zekâ uygulamasına eklenir ve konuşarak kullanılır.
 Program bilgisayarınızda çalışır.
 
 Resmî bir hizmet değildir; son söz her zaman resmî ilandadır.
@@ -121,6 +122,21 @@ Sonra şöyle sorabilirsiniz:
 - "Takip ettiğim ilanlarda değişiklik var mı?"
 - "Bugün yeni ne var?"
 
+## Nitelik kodları ve ÖSYM kadroları
+
+İstediğiniz sayıda nitelik kodunu il, öğrenim, ilan türü gibi diğer koşullarla birlikte
+süzebilirsiniz. Kılavuz sayfasını veya tablosunu PDF olarak ekleyebilirsiniz; dosyayı yapay zekâ
+okur, kodları programa verir.
+
+- "6506 ve 4001 kodlu kadrolardan İzmir'dekileri göster."
+- "Yalnız benim sağladığım kodlarla başvurabileceğim kadrolar hangileri?"
+- "Bu PDF'teki satırlardan hangileri bana uyuyor? Kodların ne demek olduğunu da yaz."
+- "Ehliyetle ilgili nitelik kodları neler?"
+
+Kodların anlamı dönemden döneme değişebilir; her cevap hangi döneme ait olduğunu yazar. Kadrolar
+yalnız tercih dönemi açıkken listelenir, kod açıklaması dönem kapandıktan sonra da çalışır. Tercih
+yapmadan önce ÖSYM kılavuzunu okuyun.
+
 ## Sonuçların anlamı
 
 | Sonuç | Anlamı |
@@ -136,6 +152,7 @@ yanılabilir; başvurmadan önce resmî ilanı okuyun.
 
 | Kaynak | Resmî mi? |
 |---|---|
+| ÖSYM tercih kılavuzu | Evet |
 | SBB Kamu İlan | Evet |
 | Kariyer Kapısı | Evet |
 | Kamu İK | Hayır |
@@ -171,6 +188,7 @@ Bazı ilanların metni okunamaz; program bunu söyler. Kamu İK'yı kapatmak iç
 | `kamu_list_filter_options` | Bir filtrenin alabileceği değerleri listeler. |
 | `kamu_get_job` | İlanın kadrolarını, şartlarını ve kaynağını getirir. |
 | `kamu_save_review` | Şart değerlendirmesini denetleyip kaydeder. |
+| `kamu_explain_codes` | Nitelik kodlarını açıklar ve profille karşılaştırır. |
 | `kamu_track_job` | İlanı takibe alır veya durumunu değiştirir. |
 | `kamu_list_tracked` | Takip listesini ve değişiklikleri gösterir. |
 | `kamu_mark_seen` | Gösterilen ilanları görüldü sayar. |
