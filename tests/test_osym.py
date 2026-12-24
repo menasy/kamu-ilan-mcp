@@ -166,10 +166,44 @@ async def test_a_half_stored_round_is_read_again(store: Store) -> None:
     assert site.documents() == 2 * len(DOCUMENTS)
 
 
-async def test_nothing_is_downloaded_after_the_round_closed(store: Store) -> None:
+async def test_a_new_install_after_closing_gets_only_the_code_book_once(store: Store) -> None:
     site = Site()
     assert await source(site, store, CLOSED).list_refs() == []
-    assert site.documents() == 0
+    assert sorted(p.rsplit("/", 1)[1] for p in site.asked if p.endswith(".pdf")) == sorted(
+        f"{name}.pdf" for name in DOCUMENTS if not name.startswith("t")
+    )
+    book = store.code_book()
+    assert book is not None and book.round == "KPSS-2026/2"
+    assert book.codes["4003"].programs == ["Türk Dili ve Edebiyatı"]
+    site.asked.clear()
+    assert await source(site, store, CLOSED).list_refs() == []
+    assert site.asked == ["/SinavGrubu/Index/3", DATES]  # not even the round page
+    assert store.list_jobs() == []
+
+
+async def test_the_next_round_loads_in_full_after_a_closed_one(store: Store) -> None:
+    site = Site()
+    await source(site, store, CLOSED).list_refs()
+    await read_all(source(site, store), store)
+    assert store.list_jobs()
+
+
+async def test_a_failing_code_document_is_named_and_keeps_what_is_stored(store: Store) -> None:
+    def broken(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("lisans.pdf"):
+            return httpx.Response(404)
+        return Site()(request)
+
+    client = PoliteClient(transport=httpx.MockTransport(broken), sleep=no_sleep)
+    with pytest.raises(SourceError) as error:
+        await OSYM(client, store, clock=lambda: CLOSED).list_refs()
+    assert error.value.kind == "changed"
+    assert error.value.message.startswith("ÖSYM nitelik kodu belgeleri okunamadı: ")
+    assert store.code_book() is None
+
+
+async def test_nothing_is_downloaded_after_closing_when_the_book_is_stored(store: Store) -> None:
+    site = Site()
     await read_all(source(site, store), store)
     site.asked.clear()
     refs = await source(site, store, CLOSED).list_refs()

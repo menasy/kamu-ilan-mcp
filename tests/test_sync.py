@@ -906,3 +906,23 @@ async def test_refresh_one_falls_back_to_the_stored_copy(
 
 async def test_refresh_one_of_an_unknown_id(make: Callable[..., SyncService]) -> None:
     assert await make().refresh_one("sbb:yok") is None
+
+
+async def test_osym_says_when_no_preference_round_is_open(
+    make: Callable[..., SyncService], store: Store
+) -> None:
+    listed: list[JobRef] = []
+
+    class Rounds(FakeSource):
+        async def list_refs(self) -> list[JobRef]:
+            return listed
+
+    service = make(Rounds(SourceName.osym))
+    assert status_of(service, SourceName.osym).note is None  # not read yet
+    await service.refresh()
+    status = status_of(service, SourceName.osym)
+    assert (status.ok, status.error) == (True, None)
+    assert status.note == "açık ÖSYM tercih dönemi yok"
+    open_round = await FakeSource(SourceName.osym).fetch(ref("a"))
+    store.upsert_jobs(SourceName.osym, [open_round], False, NOW)
+    assert status_of(service, SourceName.osym).note is None

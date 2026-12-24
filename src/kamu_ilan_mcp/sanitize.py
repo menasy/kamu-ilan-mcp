@@ -19,6 +19,7 @@ _HOSTS = frozenset(
         "www.kamuik.com",
     }
 )
+_OSYM_SUBDOMAIN = re.compile(r"(?:[a-z0-9-]+\.)+osym\.gov\.tr")
 # No brackets, quotes or spaces: the link cannot turn into markdown around it.
 _URL = re.compile(r"[A-Za-z0-9\-._~:/?#@!$&'+,;=%]{1,300}")
 _HOST = re.compile(r"(?=.{4,100}$)(?:[a-z0-9-]+\.)+[a-z]{2,}")
@@ -76,14 +77,15 @@ def short(text: str, limit: int = 100) -> str:
 
 
 def safe_link(url: str) -> str:
-    """The address if it is https on one of the three sources; otherwise no link."""
+    """The address if it is https on one of the sources; otherwise no link."""
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""
         plain = parts.port is None and "@" not in parts.netloc
     except ValueError:
         return "(bağlantı gösterilmedi)"
-    if parts.scheme == "https" and host in _HOSTS and plain and _URL.fullmatch(url):
+    ours = host in _HOSTS or host == "osym.gov.tr" or bool(_OSYM_SUBDOMAIN.fullmatch(host))
+    if parts.scheme == "https" and ours and plain and _URL.fullmatch(url):
         return url
     if _HOST.fullmatch(host):
         return f"{host} (bağlantı gösterilmedi)"

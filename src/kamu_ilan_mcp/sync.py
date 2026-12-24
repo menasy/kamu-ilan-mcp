@@ -39,6 +39,7 @@ _LEASE_SECONDS = 90.0
 _RENEW_SECONDS = 20.0
 _CRASHED = "Kaynak okunurken beklenmeyen bir hata oldu."
 _EMPTY_LIST = "Kaynak boş liste döndürdü; sayfa yapısı değişmiş olabilir. Eski ilanlar korundu."
+_NO_ROUND = "açık ÖSYM tercih dönemi yok"
 _COOLING = "Site isteği reddetti; bir süre sonra yeniden denenecek."
 _SHRUNK = (
     "Kaynak beklenenden çok kısa bir liste döndürdü; sayfa yapısı değişmiş olabilir. "
@@ -357,6 +358,12 @@ class SyncService:
             return stored
         return await asyncio.to_thread(self._store.get_job, job_id) or stored
 
+    def _note(self, name: SourceName, ok: bool | None, now: datetime) -> str | None:
+        """ÖSYM has something to list only while a preference round is open."""
+        if name != SourceName.osym or not ok or self._store.has_open_jobs(name, now):
+            return None
+        return _NO_ROUND
+
     def status(self, now: datetime) -> list[SourceStatus]:
         health = {h.name: h for h in self._store.source_health()}
         totals = self._store.job_counts()
@@ -369,11 +376,13 @@ class SyncService:
             error = known.error
             if count := broken.get(name):
                 error = f"{error or ''} {count} bozuk kayıt atlandı.".strip()
+            ok = known.ok if name in health else None
             found.append(
                 SourceStatus(
                     name=name,
                     enabled=enabled,
-                    ok=known.ok if name in health else None,
+                    ok=ok,
+                    note=self._note(name, ok, now) if enabled else None,
                     error=error,
                     last_attempt=known.last_attempt,
                     last_success=known.last_success,

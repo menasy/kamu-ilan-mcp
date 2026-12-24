@@ -428,6 +428,17 @@ class Store:
         self._skipped.pop(ident, None)
         return job
 
+    def has_open_jobs(self, source: SourceName, now: datetime) -> bool:
+        """Whether a listed announcement of the source is still open."""
+        rows = self._rows(
+            "SELECT closes_at FROM jobs WHERE source=? AND misses<? AND cancelled=0",
+            source.value,
+            MISSES_BEFORE_MISSING,
+        )
+        return any(
+            closes is None or datetime.fromisoformat(str(closes)) >= now for (closes,) in rows
+        )
+
     def skipped_counts(self) -> dict[SourceName, int]:
         """Broken records met so far, per source."""
         return dict(Counter(self._skipped.values()))

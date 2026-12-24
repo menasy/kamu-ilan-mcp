@@ -1,8 +1,9 @@
 """ÖSYM central placement: one announcement per institution of the current KPSS round.
 
 The round and its documents are found from ÖSYM's own KPSS listing. The documents
-are large, so they are downloaded only when the round's links change and never
-after preferences closed; what was read is already in the store.
+are large, so they are downloaded only when the round's links change; what was
+read is already in the store. After preferences closed no table is read: only an
+install that lacks the round's code book downloads the code documents, once.
 """
 
 import asyncio
@@ -80,6 +81,7 @@ _BOOKS: dict[str, CodeLevel] = {
     "onlisans": "onlisans",
     "lisans": "lisans",
 }
+_CODE_DOCUMENTS = ("genel", *_BOOKS)  # what explains the codes, without the tables
 _COLUMNS = {
     "osym kodu": "osym_code",
     "kurum adi": "institution",
@@ -235,7 +237,9 @@ class OSYM:
         round_ = await self._round(entries)
         stored = await asyncio.to_thread(self._stored)
         if self._clock() > round_.closes_at:
-            # Nothing is downloaded any more; what is stored stays listed.
+            # No positions any more; the codes still have to be explained.
+            if await asyncio.to_thread(self._store.code_book, round_.name) is None:
+                await self._read_closed_book(round_)
             return [_ref(job) for job in stored]
         version = round_.version
         held = [j for j in self._jobs.values() if j.fingerprint.startswith(version)]
@@ -309,17 +313,7 @@ class OSYM:
         closes = max(moments["sona er"])
         documents: dict[str, str] = {}
         if self._clock() <= closes:
-            tree = await self._page(url)
-            for link in tree.css("a[href]"):
-                address = urljoin(url, link.attributes.get("href") or "")
-                text = fold(collapse(link.text()))
-                if not address.startswith(DOCUMENT_HOST) or not address.endswith(".pdf"):
-                    continue
-                for key, start in _DOCUMENTS.items():
-                    if text.startswith(start):
-                        documents.setdefault(key, address)
-            if missing := _DOCUMENTS.keys() - documents.keys():
-                raise SourceError("changed", f"ÖSYM sayfasında {len(missing)} belge bulunamadı.")
+            documents = await self._documents(url, tuple(_DOCUMENTS))
         return _Round(
             name=label.upper(),
             number=f"{year}-{number}",
@@ -328,6 +322,45 @@ class OSYM:
             closes_at=closes,
             documents=documents,
         )
+
+    async def _documents(self, url: str, needed: tuple[str, ...]) -> dict[str, str]:
+        """The addresses of the needed documents on a round's page."""
+        tree = await self._page(url)
+        found: dict[str, str] = {}
+        for link in tree.css("a[href]"):
+            address = urljoin(url, link.attributes.get("href") or "")
+            text = fold(collapse(link.text()))
+            if not address.startswith(DOCUMENT_HOST) or not address.endswith(".pdf"):
+                continue
+            for key in needed:
+                if text.startswith(_DOCUMENTS[key]):
+                    found.setdefault(key, address)
+        if missing := len(needed) - len(found):
+            raise SourceError("changed", f"ÖSYM sayfasında {missing} belge bulunamadı.")
+        return found
+
+    async def _read_closed_book(self, round_: _Round) -> None:
+        try:
+            documents = await self._documents(round_.url, _CODE_DOCUMENTS)
+            files = {key: await self._download(url) for key, url in documents.items()}
+            await self._save_book(round_.name, files)
+        except SourceError as error:
+            message = f"ÖSYM nitelik kodu belgeleri okunamadı: {error.message}"
+            raise SourceError(error.kind, message) from error
+
+    async def _save_book(self, round_name: str, files: dict[str, bytes]) -> CodeBook:
+        codes: dict[str, QualificationCode] = {}
+        for key, kind in _BOOKS.items():
+            codes |= book_entries(await read_grid(files[key], self._pdf_timeout), kind)
+        if not codes:
+            raise SourceError("changed", "ÖSYM nitelik kodları okunamadı.")
+        guide = await extract_pdf_text(files["genel"], self._pdf_timeout)
+        see = {code for code, entry in codes.items() if fold(entry.text).startswith("bakiniz")}
+        for code, detail in guide_details(guide, see).items():
+            codes[code] = codes[code].model_copy(update={"detail": detail})
+        book = CodeBook(round=round_name, codes=codes)
+        await asyncio.to_thread(self._store.save_code_book, book)
+        return book
 
     async def _download(self, url: str) -> bytes:
         response = await self._client.request("GET", url)
@@ -351,17 +384,7 @@ class OSYM:
         if rejected:
             log.warning("ÖSYM: %d tablo satırı okunamadı", rejected)
 
-        codes: dict[str, QualificationCode] = {}
-        for key, kind in _BOOKS.items():
-            codes |= book_entries(await read_grid(files[key], self._pdf_timeout), kind)
-        guide = await extract_pdf_text(files["genel"], self._pdf_timeout)
-        see = {code for code, entry in codes.items() if fold(entry.text).startswith("bakiniz")}
-        for code, detail in guide_details(guide, see).items():
-            codes[code] = codes[code].model_copy(update={"detail": detail})
-        if not codes:
-            raise SourceError("changed", "ÖSYM nitelik kodları okunamadı.")
-        book = CodeBook(round=round_.name, codes=codes)
-        await asyncio.to_thread(self._store.save_code_book, book)
+        book = await self._save_book(round_.name, files)
 
         grouped: dict[str, list[tuple[Row, EducationLevel]]] = {}
         for row, level in tables:

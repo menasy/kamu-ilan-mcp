@@ -674,6 +674,7 @@ class SourceStatus(BaseModel):
     unread: int = 0
     total: int = 0
     refreshing: bool = False
+    note: str | None = None  # Turkish: a normal state worth telling, not an error
 
 
 class SourceSyncResult(BaseModel):
