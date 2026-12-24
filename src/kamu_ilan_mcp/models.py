@@ -562,9 +562,23 @@ class Eligibility(BaseModel):
     missing_profile_fields: list[str] = Field(default_factory=list)
 
 
+class SettledClause(BaseModel):
+    """A sentence the server decided in full, so that no answer is needed."""
+
+    clause: Clause
+    verdict: Verdict  # "met" or "not_met"
+
+
 class ReviewClauses(BaseModel):
+    """``review`` must be answered; the other lists are for showing only."""
+
     review: list[Clause] = Field(default_factory=list)
-    procedural: list[Clause] = Field(default_factory=list)
+    procedural: list[Clause] = Field(default_factory=list)  # what the institution does
+    settled: list[SettledClause] = Field(default_factory=list)
+    # Read at the position's own copy, or about other positions only.
+    elsewhere: list[Clause] = Field(default_factory=list)
+    # The application is void without this action; may also be in ``review``.
+    required_actions: list[Clause] = Field(default_factory=list)
 
 
 class ReviewResult(BaseModel):

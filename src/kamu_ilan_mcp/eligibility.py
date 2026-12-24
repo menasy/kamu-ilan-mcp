@@ -30,6 +30,7 @@ from .models import (
     ReviewClauses,
     ReviewGroup,
     ReviewResult,
+    SettledClause,
     SourceName,
     Status,
     Verdict,
@@ -66,6 +67,13 @@ _BY_POST = re.compile(
     r"(?:sahsen, )?(?:posta|kargo|elden|e-?posta|faks)[a-z ,/]{0,80}?"
     r"yapil(?:an|acak) (?:muracaat|basvuru)lar (?:kesinlikle )?(?:dikkate )?"
     r"(?:kabul edil|alin|degerlendiril)[a-z]*"
+)
+# Something the applicant must do, or the application does not count.
+_REQUIRED_ACTION = re.compile(
+    r"(?:teslim etmeyen|teslim edilmeyen|gondermeyen|gonderilmeyen|yuklemeyen|yuklenmeyen"
+    r"|ibraz etmeyen|onaylamayan|onaylatmayan|onaylanmayan|ulastirilmayan|gorulmeyen)"
+    r".{0,200}?(?:gecersiz|kabul edilme|alinmaya|degerlendirilme|dikkate alinma|iptal)"
+    r"|kabul edilebilmesi icin.{0,600}?(?:teslim|gonder|yukle|ibraz|onay)"
 )
 _PURE_TITLE = re.compile(r"(?:sartlar|sartlari|kosullar|kosullari|nitelikler)[\W]*$")
 
@@ -185,40 +193,80 @@ def _post_named(heading: str) -> str:
 
 
 def clauses_to_review(job: Job, position: Position, checks: list[Check]) -> ReviewClauses:
-    result = ReviewClauses()
     # An open server check needs its clause answered, wherever the sentence is.
     open_ids = {c.condition.clause_id for c in checks if c.verdict == Verdict.unknown}
     elsewhere = _reviewed_elsewhere(job, position) - open_ids
     decided: dict[str | None, list[Check]] = {}
     for c in checks:
         decided.setdefault(c.condition.clause_id, []).append(c)
-    for clauses in (job.clauses, position.clauses):
-        in_procedure = False
-        for clause in clauses:
-            folded = fold(clause.text)
-            title = len(folded) <= 80 and bool(_PROCEDURAL_HEADING.search(folded))
-            if is_heading(clause.text, folded) or (title and not folded.endswith(".")):
-                in_procedure = bool(_PROCEDURAL_HEADING.search(folded))
-                if len(folded) <= 60 and _PURE_TITLE.search(folded):
-                    result.procedural.append(clause)
-                    continue
-            elif re.search(r"(?:sartlar|kosullar)", folded) and len(folded) <= 80:
-                in_procedure = False
-            if _covered(clause, decided.get(clause.id, [])):
-                continue
-            if clause.id in elsewhere or (clause.id not in open_ids and _states_nothing(clause)):
+    own = _sorted_clauses(position.clauses, set(), open_ids, decided)
+    shared = _sorted_clauses(job.clauses, elsewhere, open_ids, decided)
+
+    # A shared sentence the position repeats goes where its copy went.
+    verdicts = {bare_sentence(x.clause.text): x.verdict for x in own.settled}
+    hidden = {bare_sentence(c.text) for c in own.procedural}
+    for clause in list(shared.elsewhere):
+        sentence = bare_sentence(clause.text)
+        if sentence in verdicts:
+            shared.settled.append(SettledClause(clause=clause, verdict=verdicts[sentence]))
+        elif sentence in hidden:
+            shared.procedural.append(clause)
+        else:
+            continue
+        shared.elsewhere.remove(clause)
+    return ReviewClauses(
+        review=shared.review + own.review,
+        procedural=shared.procedural + own.procedural,
+        settled=shared.settled + own.settled,
+        elsewhere=shared.elsewhere,
+        required_actions=shared.required_actions + own.required_actions,
+    )
+
+
+def _sorted_clauses(
+    clauses: list[Clause],
+    elsewhere: set[str],
+    open_ids: set[str | None],
+    decided: dict[str | None, list[Check]],
+) -> ReviewClauses:
+    result = ReviewClauses()
+    in_procedure = False
+    for clause in clauses:
+        folded = fold(clause.text)
+        title = len(folded) <= 80 and bool(_PROCEDURAL_HEADING.search(folded))
+        if is_heading(clause.text, folded) or (title and not folded.endswith(".")):
+            in_procedure = bool(_PROCEDURAL_HEADING.search(folded))
+            if len(folded) <= 60 and _PURE_TITLE.search(folded):
                 result.procedural.append(clause)
                 continue
+        elif re.search(r"(?:sartlar|kosullar)", folded) and len(folded) <= 80:
+            in_procedure = False
+        own = decided.get(clause.id, [])
+        if _covered(clause, own):
+            failed = any(c.verdict == Verdict.not_met for c in own)
+            verdict = Verdict.not_met if failed else Verdict.met
+            result.settled.append(SettledClause(clause=clause, verdict=verdict))
+            continue
+        if clause.id in elsewhere:
+            result.elsewhere.append(clause)
+            continue
+        # An appeal that lapses does not void the application.
+        action = "itiraz" not in folded and bool(_REQUIRED_ACTION.search(folded))
+        if action:
+            result.required_actions.append(clause)
+        nothing = clause.id not in open_ids and _states_nothing(clause)
+        if not nothing:
             hidden = (
                 _CONDITION_HINT.search(folded)
                 or analyse(clause.text).conditions
                 or _too_long(clause)
                 or _refuses(sentences_of(clause.text))
             )
-            if in_procedure and not hidden:
-                result.procedural.append(clause)
-            else:
+            if not in_procedure or hidden:
                 result.review.append(clause)
+                continue
+        if not action:
+            result.procedural.append(clause)
     return result
 
 
@@ -268,6 +316,27 @@ def _parent_answers(store: Store, job: Job, owner: str) -> list[ClauseReview]:
     return [a for a in stored.answers if a.verdict == Verdict.met and a.clause_id in shared]
 
 
+def _copies(job: Job, position: Position) -> dict[str, list[str]]:
+    """The position's copies of each shareable parent clause."""
+    mine: dict[str, list[str]] = {}
+    for clause in position.clauses:
+        mine.setdefault(bare_sentence(clause.text), []).append(clause.id)
+    shared = _shareable(job)
+    return {c.id: mine.get(bare_sentence(c.text), []) for c in job.clauses if c.id in shared}
+
+
+def _shared_answers(store: Store, job: Job, position: Position, owner: str) -> list[ClauseReview]:
+    """The parent's answers, also given to the position's copies of those sentences."""
+    parent = _parent_answers(store, job, owner)
+    copies = _copies(job, position)
+    repeated = {
+        ident: answer.model_copy(update={"clause_id": ident})
+        for answer in parent
+        for ident in copies[answer.clause_id]
+    }
+    return parent + list(repeated.values())
+
+
 def load_review(
     store: Store,
     job: Job,
@@ -281,7 +350,7 @@ def load_review(
     stored = store.get_review(position.id, owner, version)
     if stored:
         return stored
-    parent = _parent_answers(store, job, owner)
+    parent = _shared_answers(store, job, position, owner)
     if not parent:
         return None
     return Review(position_id=position.id, profile_hash=owner, text_version=version, answers=parent)
@@ -309,7 +378,7 @@ def save_review(
     owner = profile_hash(profile, education_indexes)
     reused = [
         a
-        for a in _parent_answers(store, job, owner)
+        for a in _shared_answers(store, job, position, owner)
         if a.clause_id in allowed and a.clause_id not in given
     ]
     answered = set(given) | {a.clause_id for a in reused}
@@ -333,21 +402,34 @@ def save_review(
         saved_at=now,
     )
     store.save_review(review)
-    _share_with_siblings(store, job, owner, answers, now)
+    _share_with_siblings(store, job, position, owner, answers, now)
     eligibility = final_status(job, position, profile, checks, review, education_indexes)
     return ReviewResult(review=review, eligibility=eligibility)
 
 
 def _share_with_siblings(
-    store: Store, job: Job, owner: str, answers: list[ClauseReview], now: datetime
+    store: Store,
+    job: Job,
+    position: Position,
+    owner: str,
+    answers: list[ClauseReview],
+    now: datetime,
 ) -> None:
-    shared = _shareable(job)
+    # An answer on a copy speaks for the parent clause it copies.
+    speaks_for: dict[str, list[str]] = {ident: [ident] for ident in _shareable(job)}
+    for parent, copies in _copies(job, position).items():
+        for copy in copies:
+            speaks_for.setdefault(copy, []).append(parent)
     merged = {a.clause_id: a for a in _parent_answers(store, job, owner)}
+    doubted: set[str] = set()
     for answer in answers:
-        if answer.clause_id in shared and answer.verdict == Verdict.met:
-            merged[answer.clause_id] = answer
-        else:
-            merged.pop(answer.clause_id, None)  # a later doubt withdraws it
+        for ident in speaks_for.get(answer.clause_id, []):
+            if answer.verdict == Verdict.met:
+                merged[ident] = answer.model_copy(update={"clause_id": ident})
+            else:
+                doubted.add(ident)  # a later doubt withdraws it
+    for ident in doubted:
+        merged.pop(ident, None)
     version = text_version(job.clauses)
     if merged or store.get_review(job.id, owner, version):
         store.save_review(
@@ -439,19 +521,35 @@ def final_status(
     if failed:
         return result(Status.not_eligible, "ai", failed)
 
-    open_reasons = []
+    # An identical sentence answered "met" elsewhere speaks for its copies too.
+    met_texts = {
+        bare_sentence(texts[i]): a
+        for i, a in answers.items()
+        if a.verdict == Verdict.met and i in texts
+    }
+    copies = {i: met_texts[s] for i, t in texts.items() if (s := bare_sentence(t)) in met_texts}
+    settling = copies | answers
+
+    first: list[str] = []  # one of each kind of open requirement, so that a short list names all
+    again: list[str] = []
+    named: set[str] = set()
     for c in checks:
-        answer = answers.get(c.condition.clause_id or "")
+        answer = settling.get(c.condition.clause_id or "")
+        # A review reads the sentence; it cannot supply what the profile does not record.
         settled = (
-            c.condition.kind in _SETTLED_BY_REVIEW
-            and answer is not None
+            answer is not None
             and answer.verdict != Verdict.unknown
+            and (
+                c.condition.kind in _SETTLED_BY_REVIEW
+                or not _missing_field(c.condition.kind, profile)
+            )
         )
         if c.verdict == Verdict.unknown and not settled:
             quote = c.condition.value.options == [UNCLEAR]
-            open_reasons.append(
-                _quoted(texts, c.condition.clause_id, c.reason) if quote else c.reason
-            )
+            reason = _quoted(texts, c.condition.clause_id, c.reason) if quote else c.reason
+            (again if c.reason in named else first).append(reason)
+            named.add(c.reason)
+    open_reasons = first + again
     open_reasons += [
         _quoted(texts, a.clause_id, a.reason)
         for a in answers.values()
@@ -468,7 +566,7 @@ def final_status(
     if open_reasons:
         return result(Status.maybe, "ai" if current else "server", open_reasons)
 
-    met = [c.reason for c in checks]
+    met = [c.reason for c in checks if c.verdict == Verdict.met]
     if not met and not answers:
         empty = "Doğrulanmış hiçbir şart yok; resmî ilandan kontrol edin."
         return result(Status.maybe, "server", [empty])

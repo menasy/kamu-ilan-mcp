@@ -8,6 +8,7 @@ from kamu_ilan_mcp.eligibility import (
     expand_groups,
     final_status,
     load_review,
+    profile_hash,
     save_review,
     text_version_of,
 )
@@ -17,8 +18,10 @@ from kamu_ilan_mcp.models import (
     Education,
     EducationLevel,
     Job,
+    Kpss,
     Position,
     Profile,
+    Review,
     ReviewGroup,
     SourceName,
     Status,
@@ -139,7 +142,7 @@ def test_procedural_sections_are_separate_but_hidden_conditions_stay():
     assert "2- Adayların güvenlik kartına sahip olmak zorundadır." in review
     assert "4- Mezuniyet belgesi teslim edilir." in review
     assert "1- Seyahate engeli bulunmamak." in review
-    assert len(review) + len(procedural) == len(job.positions[0].clauses)
+    assert len(review) + len(procedural) + len(found.settled) == len(job.positions[0].clauses)
 
 
 def test_grouped_answers_expand():
@@ -266,20 +269,134 @@ def test_position_specific_parent_wording_is_not_reused(store):
         "Askerlik hizmetini tabloda gösterildiği şekilde yapmış olmak.",
     ],
 )
-def test_an_ai_answer_cannot_settle_what_the_server_could_not_read(store, clause):
+def test_an_answered_sentence_settles_what_the_server_could_not_read(store, clause):
     profile = Profile(
         educations=[Education(level=EducationLevel.lisans)],
         birth_date=date(1995, 1, 1),
         gender="male",
         military_status="completed",
+        kpss=[Kpss(type="P3", score=80, year=2026)],
     )
     job = make(f"1- {clause}")
     ids = [c.id for c in job.clauses + job.positions[0].clauses]
     result = save(store, job, answers(*[(i, "met") for i in ids]), profile=profile)
-    assert result.eligibility.status == Status.maybe
-    assert any(clause in reason for reason in result.eligibility.reasons)
+    assert result.eligibility.status == Status.eligible
+    unsure = save(store, job, answers(*[(i, "unknown") for i in ids]), profile=profile)
+    assert unsure.eligibility.status == Status.maybe
     refused = save(store, job, answers(*[(i, "not_met") for i in ids]), profile=profile)
     assert refused.eligibility.status == Status.not_eligible
+
+
+def test_an_answer_never_stands_in_for_a_missing_profile_field(store):
+    job = make("1- 35 yaşından gün almamış bulunmak.")
+    ids = [c.id for c in job.clauses + job.positions[0].clauses]
+    result = save(store, job, answers(*[(i, "met") for i in ids]), profile=Profile(gender="male"))
+    assert result.eligibility.status == Status.maybe
+
+
+def test_a_server_rejection_is_not_undone_by_an_answer(store):
+    job = make("En az doktora mezunu olmak.")
+    ids = [c.id for c in job.clauses + job.positions[0].clauses]
+    result = save(store, job, answers(*[(i, "met") for i in ids]))
+    assert result.eligibility.status == Status.not_eligible
+
+
+@pytest.mark.parametrize("source", [SourceName.kamu_ik, SourceName.kariyer_kapisi])
+def test_without_a_readable_announcement_a_full_review_stays_maybe(store, source):
+    status = "ok" if source == SourceName.kamu_ik else "missing"
+    job = make("1- 35 yaşından gün almamış bulunmak.", source=source, status=status)
+    ids = [c.id for c in job.clauses + job.positions[0].clauses]
+    result = save(store, job, answers(*[(i, "met") for i in ids]))
+    assert result.eligibility.status == Status.maybe
+
+
+def test_the_first_reasons_name_every_kind_of_open_requirement():
+    lines = [f"{n}- Herhangi bir fakültenin {n}. alanlarından mezun sayılmak." for n in range(1, 9)]
+    job = make("\n".join(lines) + "\n9- 35 yaşından gün almamış bulunmak.", parent="")
+    target = job.positions[0]
+    found = final_status(job, target, PROFILE, check(extract(job, target), PROFILE, NOW), None)
+    assert any("yaş şartı" in reason for reason in found.reasons[:2])
+
+
+def test_an_answered_identical_copy_settles_a_sentence(store):
+    sentence = "1- Cinsiyeti tabloda gösterildiği gibi olmak."
+    job = make(sentence, parent=sentence)
+    target = job.positions[0]
+    profile = PROFILE.model_copy(update={"gender": "male"})
+    checks = check(extract(job, target), profile, NOW)
+    review = Review(
+        position_id=target.id,
+        profile_hash=profile_hash(profile),
+        text_version=text_version_of(job, target),
+        answers=answers(("c1", "met")),
+    )
+    found = final_status(job, target, profile, checks, review)
+    assert not any("çözemedi" in reason for reason in found.reasons)
+
+
+# --- Hidden sentences --------------------------------------------------------
+
+
+def hidden(job, position=0):
+    target = job.positions[position]
+    return clauses_to_review(job, target, check(extract(job, target), PROFILE, NOW))
+
+
+@pytest.mark.parametrize(("level", "verdict"), [("lise", "met"), ("doktora", "not_met")])
+def test_sentences_the_server_decided_are_listed_with_their_verdict(level, verdict):
+    found = hidden(make(f"En az {level} mezunu olmak.", parent=""))
+    assert [(x.clause.id, x.verdict) for x in found.settled] == [("p1c1", Verdict(verdict))]
+    assert not found.procedural and not found.review
+
+
+def test_a_sentence_repeated_by_the_position_follows_its_copy():
+    sentence = "En az lise mezunu olmak."
+    found = hidden(make(sentence, parent=sentence))
+    assert [x.clause.id for x in found.settled] == ["c1", "p1c1"]
+    asked = hidden(make("Seyahate engeli bulunmamak.", parent="Seyahate engeli bulunmamak."))
+    assert [c.id for c in asked.elsewhere] == ["c1"] and not asked.procedural
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Başvurusunu yaptıktan sonra belgeyi en geç 05/01/2027 tarihine kadar elden teslim "
+        "etmeyen adayların başvuruları geçersiz sayılacaktır.",
+        "Başvurunun kabul edilebilmesi için başvuru belgesini Genel Evrak Birimine şahsen "
+        "teslim etmeleri gerekmektedir.",
+    ],
+)
+def test_an_action_the_application_depends_on_is_shown(store, sentence):
+    job = make(parent=f"BAŞVURU ŞEKLİ VE TARİHİ\n{sentence}")
+    found = hidden(job)
+    assert [c.id for c in found.required_actions] == ["c2"]
+    assert "c2" not in [c.id for c in found.procedural]
+    plain = hidden(make(parent="BAŞVURU ŞEKLİ VE TARİHİ\nBaşvurular internetten alınır."))
+    assert not plain.required_actions and found.review == plain.review
+
+
+# --- Position copies of a shared sentence -------------------------------------
+
+
+def copies():
+    general = "Gece çalışabilmek."
+    return make(general, parent=general, count=2)
+
+
+def test_a_met_copy_of_a_general_sentence_is_not_asked_again(store):
+    job = copies()
+    save(store, job, answers(("p1c1", "met")))
+    review = load_review(store, job, job.positions[1], PROFILE)
+    assert review is not None and "p2c1" in {a.clause_id for a in review.answers}
+    save(store, job, [], position=1)
+
+
+@pytest.mark.parametrize("verdict", ["not_met", "unknown", "not_a_condition"])
+def test_only_a_met_copy_is_reused(store, verdict):
+    job = copies()
+    save(store, job, answers(("p1c1", "met")))
+    save(store, job, answers(("p1c1", verdict)))
+    assert load_review(store, job, job.positions[1], PROFILE) is None
 
 
 # --- Review load -------------------------------------------------------------
