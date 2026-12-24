@@ -1,0 +1,281 @@
+"""Keep the stored announcements fresh in the background.
+
+Sources run side by side; within one source every request waits for the previous
+one. A lease in the database lets only one server process sync at a time.
+"""
+
+import asyncio
+import logging
+from collections.abc import Callable, Sequence
+from datetime import date, datetime, timedelta
+from uuid import uuid4
+
+from .merge import merge_stored
+from .models import (
+    ISTANBUL,
+    Job,
+    SourceHealth,
+    SourceName,
+    SourceStatus,
+    SourceSyncResult,
+    SyncReport,
+)
+from .sources.base import JobRef, Source, SourceError
+from .store import Store
+
+STALE_AFTER = timedelta(minutes=60)
+MAX_DETAIL_ATTEMPTS = 3
+_RETRY_BAD_AFTER = timedelta(hours=24)
+_MAX_TRANSPORT_FAILURES = 3  # in a row: the site is not answering
+_CHECK_SECONDS = 300.0
+_LEASE_SECONDS = 180.0
+_RENEW_SECONDS = 30.0
+_CRASHED = "Kaynak okunurken beklenmeyen bir hata oldu."
+_EMPTY_LIST = "Kaynak boş liste döndürdü; sayfa yapısı değişmiş olabilir. Eski ilanlar korundu."
+
+log = logging.getLogger(__name__)
+
+_Attempt = tuple[SourceName, str, str]
+
+
+def _closed(ref: JobRef, today: date) -> bool:
+    closes = getattr(ref, "closes", None)  # adapters that list the last day
+    return isinstance(closes, date) and closes < today
+
+
+class SyncService:
+    def __init__(
+        self,
+        store: Store,
+        sources: Sequence[Source],
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(ISTANBUL),
+    ) -> None:
+        self._store = store
+        self._sources = {source.name: source for source in sources}
+        self._clock = clock
+        self._owner = uuid4().hex
+        self._lock = asyncio.Lock()
+        self._task: asyncio.Task[None] | None = None
+        self._lease_lost = False
+        self._unread: dict[SourceName, int] = {}  # sources being read right now
+        # (source, key, fingerprint) -> failed reads and the last one; lost on restart.
+        self._failures: dict[tuple[SourceName, str, str], tuple[int, datetime]] = {}
+
+    # --- lifecycle ----------------------------------------------------------
+
+    def start(self) -> None:
+        """Begin refreshing in the background; returns at once."""
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def stop(self) -> None:
+        if self._task is None:
+            return
+        task, self._task = self._task, None
+        task.cancel()
+        await asyncio.wait([task])
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                await self.refresh()
+            except Exception as error:
+                log.error("Eşitleme başarısız: %s", type(error).__name__)
+            await asyncio.sleep(_CHECK_SECONDS)
+
+    # --- a sync cycle -------------------------------------------------------
+
+    async def refresh(self, force: bool = False) -> SyncReport:
+        """Read every source whose data is older than an hour, or all of them."""
+        async with self._lock:
+            if not force and not await asyncio.to_thread(self._due):
+                return SyncReport()
+            # Lease writes stay on the loop: one finishing in a thread after a
+            # cancellation could take the lease back after it was released.
+            if not self._take_lease():
+                return SyncReport(lease_acquired=False)
+            try:
+                return await self._cycle(force)
+            finally:
+                self._unread.clear()
+                self._store.release_sync_lease(self._owner)
+
+    def _take_lease(self) -> bool:
+        return self._store.try_sync_lease(self._owner, self._clock(), _LEASE_SECONDS)
+
+    def _due(self) -> list[Source]:
+        health = {h.name: h for h in self._store.source_health()}
+        now = self._clock()
+        return [
+            source
+            for name, source in self._sources.items()
+            if (last := health.get(name)) is None
+            or last.last_attempt is None
+            or now - last.last_attempt >= STALE_AFTER
+        ]
+
+    async def _cycle(self, force: bool) -> SyncReport:
+        # Asked again under the lease: another process may just have finished.
+        due = list(self._sources.values()) if force else await asyncio.to_thread(self._due)
+        self._lease_lost = False
+        heartbeat = asyncio.create_task(self._renew())
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(self._sync_source(source)) for source in due]
+            if due and not self._lease_lost:
+                await asyncio.to_thread(self._save_joins)
+        finally:
+            heartbeat.cancel()
+        return SyncReport(results=[task.result() for task in tasks])
+
+    async def _renew(self) -> None:
+        while True:
+            await asyncio.sleep(_RENEW_SECONDS)
+            if not self._take_lease():
+                self._lease_lost = True
+                return
+
+    def _save_joins(self) -> None:
+        # A join is permanent, so wait until every source has been read once:
+        # until then a rival candidate may simply not have arrived yet.
+        read = {h.name for h in self._store.source_health() if h.last_success}
+        if set(self._sources) <= read:
+            merge_stored(self._store)
+
+    async def _sync_source(self, source: Source) -> SourceSyncResult:
+        name = source.name
+        result = SourceSyncResult(name=name, ok=True)
+        unread = 0
+        self._unread[name] = 0
+        try:
+            refs = list({ref.key: ref for ref in await source.list_refs()}.values())
+            known = await asyncio.to_thread(self._store.fingerprints, name)
+            if not refs and known:
+                raise SourceError("changed", _EMPTY_LIST)
+            result.listed = len(refs)
+            result.missing = len(
+                await asyncio.to_thread(
+                    self._store.mark_missing, name, [ref.key for ref in refs], self._clock()
+                )
+            )
+            today = self._clock().astimezone(ISTANBUL).date()
+            todo = [r for r in refs if known.get(r.key) != r.fingerprint and not _closed(r, today)]
+            todo.sort(key=lambda ref: ref.published or date.min, reverse=True)
+            unread = len(todo)
+            self._unread[name] = unread
+            # Timeouts in a row: blamed on the items only if the site then answers.
+            unanswered: list[_Attempt] = []
+            for ref in todo:
+                if self._lease_lost:
+                    break
+                attempt = (name, ref.key, ref.fingerprint)
+                if self._given_up(attempt):
+                    continue
+                try:
+                    job = await self._fetch(source, ref)
+                except SourceError as error:
+                    result.failed += 1
+                    if error.kind == "blocked":
+                        raise
+                    log.warning("%s: bir ilan okunamadı (%s)", name.value, error.kind)
+                    if error.kind in ("timeout", "network"):
+                        unanswered.append(attempt)
+                        if len(unanswered) >= _MAX_TRANSPORT_FAILURES:
+                            raise
+                        continue
+                    self._count_failures([*unanswered, attempt])
+                except Exception as error:
+                    result.failed += 1
+                    log.warning("%s: bir ilan okunamadı (%s)", name.value, type(error).__name__)
+                    self._count_failures([*unanswered, attempt])
+                else:
+                    self._count_failures(unanswered)
+                    await asyncio.to_thread(
+                        self._store.upsert_jobs, name, [job], False, self._clock()
+                    )
+                    self._failures.pop(attempt, None)
+                    result.fetched += 1
+                    unread -= 1
+                    self._unread[name] = unread
+                unanswered.clear()
+            self._count_failures(unanswered)
+        except SourceError as error:
+            result.ok, result.error = False, error.message
+            log.warning("%s okunamadı (%s)", name.value, error.kind)
+        except Exception as error:
+            result.ok, result.error = False, _CRASHED
+            log.error("%s okunamadı (%s)", name.value, type(error).__name__)
+        await asyncio.to_thread(
+            self._store.record_source, name, result.ok, result.error, self._clock(), unread
+        )
+        del self._unread[name]
+        return result
+
+    def _given_up(self, attempt: _Attempt) -> bool:
+        count, last = self._failures.get(attempt, (0, self._clock()))
+        return count >= MAX_DETAIL_ATTEMPTS and self._clock() - last < _RETRY_BAD_AFTER
+
+    def _count_failures(self, attempts: list[_Attempt]) -> None:
+        for attempt in attempts:
+            count = self._failures.get(attempt, (0, self._clock()))[0]
+            self._failures[attempt] = (count + 1, self._clock())
+
+    async def _fetch(self, source: Source, ref: JobRef) -> Job:
+        job = await source.fetch(ref)
+        return job.model_copy(update={"fingerprint": ref.fingerprint})
+
+    # --- one job and status -------------------------------------------------
+
+    async def refresh_one(self, job_id: str) -> Job | None:
+        """The stored job, read again from its source when older than an hour.
+
+        Falls back to the stored copy on any failure; ``fetched_at`` shows its age.
+        """
+        stored = await asyncio.to_thread(self._store.get_job, job_id)
+        if stored is None:
+            return None
+        source = self._sources.get(stored.source)
+        if source is None or (
+            stored.fetched_at is not None and self._clock() - stored.fetched_at < STALE_AFTER
+        ):
+            return stored
+        try:
+            # Listed afresh: some sources' links only work within a session.
+            refs = await source.list_refs()
+            ref = next((r for r in refs if r.key == stored.source_key), None)
+            if ref is None:
+                return stored
+            job = await self._fetch(source, ref)
+            await asyncio.to_thread(
+                self._store.upsert_jobs, stored.source, [job], False, self._clock()
+            )
+        except Exception as error:
+            log.warning("%s: ilan yenilenemedi (%s)", stored.source.value, type(error).__name__)
+            return stored
+        return await asyncio.to_thread(self._store.get_job, job_id) or stored
+
+    def status(self, now: datetime) -> list[SourceStatus]:
+        health = {h.name: h for h in self._store.source_health()}
+        totals: dict[SourceName, int] = {}
+        for job in self._store.list_jobs():
+            totals[job.source] = totals.get(job.source, 0) + 1
+        elsewhere = not self._lock.locked() and self._store.sync_running(now)
+        found = []
+        for name in SourceName:
+            known = health.get(name) or SourceHealth(name=name, ok=False)
+            enabled = name in self._sources
+            found.append(
+                SourceStatus(
+                    name=name,
+                    enabled=enabled,
+                    ok=known.ok if name in health else None,
+                    error=known.error,
+                    last_attempt=known.last_attempt,
+                    last_success=known.last_success,
+                    unread=self._unread.get(name, known.unread),
+                    total=totals.get(name, 0),
+                    refreshing=enabled and (name in self._unread or elsewhere),
+                )
+            )
+        return found
