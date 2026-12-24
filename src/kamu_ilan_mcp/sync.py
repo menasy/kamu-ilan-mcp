@@ -25,7 +25,10 @@ from .store import ReadState, Store, lease_owner
 STALE_AFTER = timedelta(minutes=60)
 MAX_DETAIL_ATTEMPTS = 3
 COOLDOWN = timedelta(hours=1)  # after a site refused a request
-REFETCH_AFTER = timedelta(hours=24)  # an open job's details may change unannounced
+# An open job's details may change unannounced, so they are read again this often.
+# SBB lists title, institution and dates itself and each text is a large PDF;
+# Kamu IK is not here because its listing is the whole record.
+REREAD_AFTER = {SourceName.kariyer_kapisi: timedelta(hours=24), SourceName.sbb: timedelta(days=7)}
 REFRESH_PER_CYCLE = 20  # such rereads per source and cycle, soonest closing first
 _CLOSING_DAY_WINDOW = timedelta(days=7)
 _UNREADABLE_DELAY = timedelta(hours=1)  # doubles with every bad read in a row
@@ -61,10 +64,13 @@ def _waiting(state: ReadState, now: datetime) -> bool:
 
 
 def _plan(
-    refs: list[JobRef], known: dict[str, ReadState], now: datetime
+    source: SourceName, refs: list[JobRef], known: dict[str, ReadState], now: datetime
 ) -> tuple[list[JobRef], set[str], int]:
     """What to read now in order, the unread keys among it, and those still waiting."""
     today = now.astimezone(ISTANBUL).date()
+    age = REREAD_AFTER.get(source)
+    # Its feed does not show a moved closing day.
+    recheck_closing = source == SourceName.kariyer_kapisi
     new: list[JobRef] = []
     closing: list[JobRef] = []  # last checked before the day they close
     old: list[tuple[date, JobRef]] = []
@@ -87,11 +93,18 @@ def _plan(
         if unread:
             new.append(ref)
             continue
+        if age is None:
+            continue
         closes = None if state.closes_at is None else state.closes_at.astimezone(ISTANBUL).date()
         checked = state.fetched_at.astimezone(ISTANBUL).date()
-        if closes and checked < closes <= today and today - closes <= _CLOSING_DAY_WINDOW:
+        if (
+            recheck_closing
+            and closes
+            and checked < closes <= today
+            and today - closes <= _CLOSING_DAY_WINDOW
+        ):
             closing.append(ref)
-        elif (closes is None or closes >= today) and now - state.fetched_at >= REFETCH_AFTER:
+        elif (closes is None or closes >= today) and now - state.fetched_at >= age:
             old.append((closes or date.max, ref))
     new.sort(key=lambda ref: ref.published or date.min, reverse=True)
     old.sort(key=lambda entry: entry[0])
@@ -215,7 +228,7 @@ class SyncService:
                 )
             else:
                 result.ok, result.error = False, _SHRUNK
-            todo, unread_keys, waiting = _plan(refs, known, self._clock())
+            todo, unread_keys, waiting = _plan(name, refs, known, self._clock())
             unread = len(unread_keys) + waiting
             self._unread[name] = unread
             # Timeouts in a row: blamed on the items only if the site then answers.

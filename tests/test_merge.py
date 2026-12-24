@@ -874,9 +874,9 @@ _HOSTILE = [
 @pytest.mark.parametrize("text", _HOSTILE, ids=lambda t: f"{t[:12]!r}x{len(t)}")
 def test_hostile_names_and_titles_are_handled_quickly(text: str) -> None:
     jobs = [job(SBB, "a", text, text), job(KIK, "b", text, text)]
-    started = time.perf_counter()
+    started = time.process_time()  # a busy machine must not fail this
     merge_jobs(jobs)
-    assert time.perf_counter() - started < 1.0
+    assert time.process_time() - started < 1.0
 
 
 FAR = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)  # past the calendar once in Istanbul

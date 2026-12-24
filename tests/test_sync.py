@@ -555,6 +555,43 @@ async def test_rereads_are_spread_and_start_with_the_soonest_closing(
     assert sorted(source.fetched) == sorted(r.key for r in many(REFRESH_PER_CYCLE + 5))
 
 
+@pytest.mark.parametrize(
+    ("name", "after_hours", "again"),
+    [
+        (KK, 23, False),
+        (KK, 25, True),
+        (SBB, 25, False),
+        (SBB, 6 * 24, False),
+        (SBB, 7 * 24 + 1, True),
+        (KIK, 30 * 24, False),
+    ],
+)
+async def test_how_old_an_open_record_gets_depends_on_its_source(
+    make: Callable[..., SyncService], clock: Clock, name: SourceName, after_hours: int, again: bool
+) -> None:
+    source = FakeSource(name, ref("a"))
+    source.closes = datetime(2027, 3, 1, 23, 59, tzinfo=ISTANBUL)
+    service = make(source)
+    await service.refresh()
+    clock.pass_minutes(after_hours * 60)
+    await service.refresh()
+    assert source.fetched == ["a"] * (2 if again else 1)
+
+
+@pytest.mark.parametrize("name", [SBB, KIK])
+async def test_only_kariyer_kapisi_is_read_again_just_because_it_closes_today(
+    make: Callable[..., SyncService], clock: Clock, name: SourceName
+) -> None:
+    source = FakeSource(name, ref("a"))
+    source.closes = datetime(2026, 12, 25, 17, 0, tzinfo=ISTANBUL)
+    clock.now = datetime(2026, 12, 24, 23, 0, tzinfo=ISTANBUL)
+    service = make(source)
+    await service.refresh()
+    clock.pass_minutes(120)
+    await service.refresh()
+    assert source.fetched == ["a"]
+
+
 # --- an SBB announcement whose dates, and so whose id, changed ----------------
 
 

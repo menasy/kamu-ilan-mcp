@@ -277,6 +277,6 @@ def test_user_data_has_upper_bounds(
 
 def test_hostile_text_is_checked_quickly() -> None:
     for text in ("1" * 200_000, "1 " * 100_000, "1.-" * 60_000, "sifre " * 30_000, "a" * 200_000):
-        started = time.perf_counter()
+        started = time.process_time()
         refuse_national_id(text)
-        assert time.perf_counter() - started < 1.0, text[:10]
+        assert time.process_time() - started < 1.0, text[:10]
