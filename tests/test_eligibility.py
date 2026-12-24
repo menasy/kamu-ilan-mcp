@@ -4,6 +4,7 @@ import pytest
 
 from kamu_ilan_mcp.conditions import check, extract
 from kamu_ilan_mcp.eligibility import (
+    GUIDE_NOTES,
     clauses_to_review,
     expand_groups,
     final_status,
@@ -767,14 +768,15 @@ def test_an_unproven_code_never_yields_uygun():
 GUIDE = "Bütün kodlar profilinize uyuyor; kılavuzda bu kuruma özel şart olup olmadığına bakın."
 
 
-def only_the_guide_is_open(found):
+def only_the_guide_is_open(found, note=GUIDE):
     """Every code is met, yet the guide may hold conditions the row does not show."""
     assert found.status == Status.maybe
-    assert found.reasons == [GUIDE]
+    assert found.reasons == [note]
 
 
 def test_all_codes_proven_or_answered_is_still_not_uygun(store):
-    only_the_guide_is_open(verdict_of(["4689", "7257"], ENGINEER, store, answered="met"))
+    found = verdict_of(["4689", "7257"], ENGINEER, store, answered="met")
+    only_the_guide_is_open(found, BY_REVIEW)  # 7257 is closed by the answer
 
 
 def test_an_empty_review_cannot_raise_a_row_the_server_already_proves(store):
@@ -1028,3 +1030,38 @@ def test_a_table_row_with_an_open_code_is_not_sorted_either(monkeypatch):
 
     monkeypatch.setattr("kamu_ilan_mcp.eligibility.clauses_to_review", sorted_anyway)
     assert final_status(job, position, PROGRAMMER, checks, None) == expected
+
+
+# --- the guide sentence is said only where it is true ------------------------
+
+BY_REVIEW = (
+    "Kodlar profilinize ve değerlendirmeye göre uyuyor; "
+    "kılavuzda bu kuruma özel şart olup olmadığına bakın."
+)
+
+
+@pytest.mark.parametrize(
+    ("codes", "given", "status", "note"),
+    [
+        (["3173"], [("k3173", "not_met")], Status.not_eligible, None),  # the review rejects
+        (["3173"], [("k3173", "unknown")], Status.maybe, None),  # a code stays open
+        (["3249", "6551"], [("k6551", "unknown")], Status.maybe, None),
+        (["3173"], [("k3173", "met")], Status.maybe, BY_REVIEW),
+        (["3249", "6551"], [("k6551", "met")], Status.maybe, BY_REVIEW),
+        (["3249"], [], Status.maybe, GUIDE),  # the server proves every code
+    ],
+)
+def test_the_guide_sentence_says_how_the_codes_were_met(store, codes, given, status, note):
+    job, position, _checks = judged(codes)
+    version = text_version_of(job, position)
+    saved = save_review(store, job, position, PROGRAMMER, version, answers(*given), now=NOW)
+    assert saved.eligibility.status == status
+    said = [r for r in saved.eligibility.reasons if r in GUIDE_NOTES]
+    assert said == ([note] if note else [])
+
+
+def test_a_server_rejection_says_nothing_about_the_guide():
+    unwilling = PROGRAMMER.model_copy(update={"codes_not_met": ["3249"]})
+    job, position, checks = judged(["3249"], unwilling)
+    found = final_status(job, position, unwilling, checks, None)
+    assert found.status == Status.not_eligible and not set(found.reasons) & set(GUIDE_NOTES)

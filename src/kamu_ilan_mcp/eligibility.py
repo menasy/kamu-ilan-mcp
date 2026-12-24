@@ -143,6 +143,12 @@ def with_codes(job: Job, position: Position, book: CodeBook | None) -> Position:
 _GUIDE_UNREAD = (
     "Bütün kodlar profilinize uyuyor; kılavuzda bu kuruma özel şart olup olmadığına bakın."
 )
+_GUIDE_UNREAD_AFTER_REVIEW = (
+    "Kodlar profilinize ve değerlendirmeye göre uyuyor; "
+    "kılavuzda bu kuruma özel şart olup olmadığına bakın."
+)
+# Both claim that the codes are met: a list of what is unknown besides a failure drops them.
+GUIDE_NOTES = (_GUIDE_UNREAD, _GUIDE_UNREAD_AFTER_REVIEW)
 
 
 def unlisted_department(checks: list[Check], review: Review | None = None) -> bool:
@@ -691,7 +697,9 @@ def final_status(
     elif current and unread:
         open_reasons.append("Bazı şart cümleleri henüz değerlendirilmedi.")
     if placement and not open_reasons:
-        open_reasons = [_GUIDE_UNREAD]
+        # A code the server could not prove was closed by the assistant's answer.
+        by_review = any(c.verdict == Verdict.unknown for c in checks)
+        open_reasons = [_GUIDE_UNREAD_AFTER_REVIEW if by_review else _GUIDE_UNREAD]
     # An empty review has read nothing and is not named as the judge.
     judge = "ai" if answers else "server"
     if open_reasons:
