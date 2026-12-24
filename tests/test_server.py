@@ -1551,7 +1551,8 @@ async def test_a_row_asking_for_one_programme_is_never_open_to_every_department(
     job = add_rows(ctx, "A", [("Mühendis", "Ankara", ["4611"])])
     row = job.positions[0]
     level = row.structured.model_copy(update={"education": models.EducationLevel.lisans})
-    job = job.model_copy(update={"positions": [row.model_copy(update={"structured": level})]})
+    changed = {"structured": level, "text": "İstihdam şekli: MEMUR"}  # as a real row has
+    job = job.model_copy(update={"positions": [row.model_copy(update=changed)]})
     ctx.store.upsert_jobs(job.source, [job.model_copy(update={"fingerprint": "2"})], False, NOW)
     async with Client(ctx.server) as client:
         result = await call(
