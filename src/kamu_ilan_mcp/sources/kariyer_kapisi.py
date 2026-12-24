@@ -31,7 +31,7 @@ from .base import JobRef, SourceError
 FEED_URL = "https://kariyerkapisi.gov.tr/RSS"
 API = "https://api.kariyerkapisi.gov.tr"
 DETAIL_URL = f"{API}/api/ilan/GetIlanPreviewPublic"
-POSITIONS_URL = f"{API}/altilan/GetAltIlanInfoByIlanIdPublic"
+POSITIONS_URL = f"{API}/api/altilan/GetAltIlanInfoByIlanIdPublic"
 PAGE_URL = "https://kariyerkapisi.gov.tr/IlanDetay?i="
 
 # Keys are folded values of ``ilanTuru``. "Merkezi Yerleştirme" says how people are

@@ -156,5 +156,6 @@ class PoliteClient:
         if status in (403, 429) or _REJECTED in response.content[:2000]:
             raise SourceError("blocked", f"{host} isteği reddetti ({status}).")
         if not (response.is_success or status == 304):
-            raise SourceError("changed", f"{host} beklenmeyen yanıt verdi ({status}).")
+            address = f"{host}{response.request.url.path}"
+            raise SourceError("changed", f"{address} beklenmeyen yanıt verdi ({status}).")
         return response

@@ -101,7 +101,7 @@ async def test_detail_requests_and_job_fields():
         job = await adapter.fetch(REF)
     assert [(r.method, r.url.host, r.url.path) for r in seen] == [
         ("POST", "api.kariyerkapisi.gov.tr", "/api/ilan/GetIlanPreviewPublic"),
-        ("POST", "api.kariyerkapisi.gov.tr", "/altilan/GetAltIlanInfoByIlanIdPublic"),
+        ("POST", "api.kariyerkapisi.gov.tr", "/api/altilan/GetAltIlanInfoByIlanIdPublic"),
     ]
     assert [json.loads(r.content) for r in seen] == [{"ilanGuid": KEY}] * 2
     assert job.id == f"kariyer_kapisi:{KEY}"
@@ -287,3 +287,15 @@ async def test_key_that_is_not_a_guid_is_not_sent():
         with pytest.raises(SourceError):
             await adapter.fetch(REF.model_copy(update={"key": "../x"}))
     assert seen == []
+
+
+@pytest.mark.anyio
+async def test_missing_detail_names_the_address_that_failed():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404)
+
+    async with PoliteClient(transport=httpx.MockTransport(handler), sleep=no_sleep) as client:
+        with pytest.raises(SourceError) as caught:
+            await KariyerKapisi(client).fetch(REF)
+    assert caught.value.kind == "changed"
+    assert "/api/ilan/GetIlanPreviewPublic" in caught.value.message
