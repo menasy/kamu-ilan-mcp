@@ -1,0 +1,372 @@
+{
+ "v": 1,
+ "uretildi": "2026-12-24T08:00:00.000Z",
+ "iller": {
+  "ankara": "Ankara",
+  "konya": "Konya"
+ },
+ "ilceler": {
+  "ankara/cankaya": "Çankaya"
+ },
+ "bolumler": {
+  "muhasebe": "Muhasebe ve Vergi Uygulamaları"
+ },
+ "ilanlar": [
+  {
+   "id": "aaa1",
+   "y": "/ankara/ilan/ornek-aaa1/",
+   "b": "Örnek uzun başlık",
+   "bk": "Örnek kısa başlık",
+   "bh": "ÖK",
+   "kt": "belediye",
+   "yer": "Ankara",
+   "eg": [
+    "lise"
+   ],
+   "ko": "KPSS şartsız",
+   "ir": null,
+   "k": "Örnek Belediyesi Personel A.Ş.",
+   "t": "surekli_isci",
+   "bit": "2026-12-28",
+   "sa": "17:00",
+   "yay": "2026-12-22",
+   "yol": [
+    "sahsen",
+    "posta",
+    "bilinmeyen"
+   ],
+   "kd": [
+    {
+     "u": "Büro Personeli",
+     "a": 2,
+     "e": "onlisans",
+     "eu": null,
+     "kp": "gerekli",
+     "pt": [
+      "P93"
+     ],
+     "tb": 70,
+     "kg": 70,
+     "il": [
+      "ankara"
+     ],
+     "ic": "ankara/cankaya",
+     "ya": 18,
+     "yu": 35,
+     "c": "kadin",
+     "as": "tecil",
+     "eh": [
+      "B"
+     ],
+     "yd": 50,
+     "dg": 1,
+     "dy": 2,
+     "dt": 1,
+     "al": 1,
+     "ap": 70,
+     "at": [
+      "sayisal"
+     ],
+     "ok": "engelli",
+     "cs": "g",
+     "ik": 1,
+     "ii": "ankara",
+     "iz": [
+      "cankaya"
+     ],
+     "ikr": "Ankara",
+     "b": [
+      "muhasebe",
+      "bilinmeyen-bolum"
+     ],
+     "bk": 1,
+     "zz": "bilinmeyen"
+    },
+    {
+     "u": "Temizlik Görevlisi",
+     "a": null,
+     "e": "belirtilmemis",
+     "eu": null,
+     "kp": "girmeyen_puani_sayilir",
+     "pt": [],
+     "tb": null,
+     "kg": null,
+     "il": [],
+     "ic": null,
+     "ya": null,
+     "yu": null,
+     "c": null,
+     "as": null,
+     "eh": null,
+     "yd": null,
+     "dg": 0,
+     "dy": null,
+     "dt": 0,
+     "al": 0,
+     "ap": null,
+     "at": [],
+     "ok": "teror_magduru_sehit_yakini",
+     "cs": "",
+     "ik": 0,
+     "ii": null,
+     "iz": [],
+     "ikr": null
+    }
+   ]
+  },
+  {
+   "id": "bbb2-lise",
+   "y": "/ankara/ilan/ornek-bbb2-lise/",
+   "b": "Örnek uzun başlık",
+   "bk": "Örnek kısa başlık",
+   "bh": "ÖK",
+   "kt": "kurum",
+   "yer": "Türkiye geneli",
+   "eg": [
+    "lise"
+   ],
+   "ko": "KPSS şartsız",
+   "ir": null,
+   "k": "Örnek Belediyesi Personel A.Ş.",
+   "t": "sozlesmeli",
+   "bit": "2026-12-24",
+   "sa": null,
+   "yay": "2026-12-22",
+   "yol": [
+    "iskur"
+   ],
+   "kd": [
+    {
+     "u": "Temizlik Görevlisi",
+     "a": null,
+     "e": "belirtilmemis",
+     "eu": null,
+     "kp": "girmeyen_puani_sayilir",
+     "pt": [],
+     "tb": null,
+     "kg": null,
+     "il": [],
+     "ic": null,
+     "ya": null,
+     "yu": null,
+     "c": null,
+     "as": null,
+     "eh": null,
+     "yd": null,
+     "dg": 0,
+     "dy": null,
+     "dt": 0,
+     "al": 0,
+     "ap": null,
+     "at": [],
+     "ok": "teror_magduru_sehit_yakini",
+     "cs": "",
+     "ik": 0,
+     "ii": null,
+     "iz": [],
+     "ikr": null
+    }
+   ]
+  },
+  {
+   "id": "ccc3",
+   "y": "/ankara/ilan/ornek-ccc3/",
+   "b": "Örnek uzun başlık",
+   "bk": "Örnek kısa başlık",
+   "bh": "ÖK",
+   "kt": "belediye",
+   "yer": "Ankara",
+   "eg": [
+    "lise"
+   ],
+   "ko": "KPSS şartsız",
+   "ir": null,
+   "k": "Örnek Belediyesi Personel A.Ş.",
+   "t": "surekli_isci",
+   "bit": null,
+   "sa": null,
+   "yay": "2026-12-22",
+   "yol": [
+    "sahsen",
+    "posta",
+    "bilinmeyen"
+   ],
+   "kd": [
+    {
+     "u": "Temizlik Görevlisi",
+     "a": null,
+     "e": "belirtilmemis",
+     "eu": null,
+     "kp": "girmeyen_puani_sayilir",
+     "pt": [],
+     "tb": null,
+     "kg": null,
+     "il": [],
+     "ic": null,
+     "ya": null,
+     "yu": null,
+     "c": null,
+     "as": null,
+     "eh": null,
+     "yd": null,
+     "dg": 0,
+     "dy": null,
+     "dt": 0,
+     "al": 0,
+     "ap": null,
+     "at": [],
+     "ok": "teror_magduru_sehit_yakini",
+     "cs": "",
+     "ik": 0,
+     "ii": null,
+     "iz": [],
+     "ikr": null
+    }
+   ]
+  },
+  {
+   "id": "ddd4",
+   "y": "/ankara/ilan/ornek-ddd4/",
+   "b": "Örnek uzun başlık",
+   "bk": "Örnek kısa başlık",
+   "bh": "ÖK",
+   "kt": "belediye",
+   "yer": "Ankara",
+   "eg": [
+    "lise"
+   ],
+   "ko": "KPSS şartsız",
+   "ir": null,
+   "k": "Örnek Belediyesi Personel A.Ş.",
+   "t": "surekli_isci",
+   "bit": "2026-12-23",
+   "sa": "23:59",
+   "yay": "2026-12-22",
+   "yol": [
+    "sahsen",
+    "posta",
+    "bilinmeyen"
+   ],
+   "kd": [
+    {
+     "u": "Büro Personeli",
+     "a": 2,
+     "e": "onlisans",
+     "eu": null,
+     "kp": "gerekli",
+     "pt": [
+      "P93"
+     ],
+     "tb": 70,
+     "kg": 70,
+     "il": [
+      "ankara"
+     ],
+     "ic": "ankara/cankaya",
+     "ya": 18,
+     "yu": 35,
+     "c": "kadin",
+     "as": "tecil",
+     "eh": [
+      "B"
+     ],
+     "yd": 50,
+     "dg": 1,
+     "dy": 2,
+     "dt": 1,
+     "al": 1,
+     "ap": 70,
+     "at": [
+      "sayisal"
+     ],
+     "ok": "engelli",
+     "cs": "g",
+     "ik": 1,
+     "ii": "ankara",
+     "iz": [
+      "cankaya"
+     ],
+     "ikr": "Ankara",
+     "b": [
+      "muhasebe",
+      "bilinmeyen-bolum"
+     ],
+     "bk": 1,
+     "zz": "bilinmeyen"
+    }
+   ]
+  },
+  {
+   "id": "eee5",
+   "y": "/ankara/ilan/ornek-eee5/",
+   "b": "Örnek uzun başlık",
+   "bk": "Örnek kısa başlık",
+   "bh": "ÖK",
+   "kt": "belediye",
+   "yer": "Ankara",
+   "eg": [
+    "lise"
+   ],
+   "ko": "KPSS şartsız",
+   "ir": null,
+   "k": "Örnek Belediyesi Personel A.Ş.",
+   "t": "surekli_isci",
+   "bit": "2026-12-24",
+   "sa": "09:00",
+   "yay": "2026-12-22",
+   "yol": [
+    "sahsen",
+    "posta",
+    "bilinmeyen"
+   ],
+   "kd": [
+    {
+     "u": "Büro Personeli",
+     "a": 2,
+     "e": "onlisans",
+     "eu": null,
+     "kp": "gerekli",
+     "pt": [
+      "P93"
+     ],
+     "tb": 70,
+     "kg": 70,
+     "il": [
+      "ankara"
+     ],
+     "ic": "ankara/cankaya",
+     "ya": 18,
+     "yu": 35,
+     "c": "kadin",
+     "as": "tecil",
+     "eh": [
+      "B"
+     ],
+     "yd": 50,
+     "dg": 1,
+     "dy": 2,
+     "dt": 1,
+     "al": 1,
+     "ap": 70,
+     "at": [
+      "sayisal"
+     ],
+     "ok": "engelli",
+     "cs": "g",
+     "ik": 1,
+     "ii": "ankara",
+     "iz": [
+      "cankaya"
+     ],
+     "ikr": "Ankara",
+     "b": [
+      "muhasebe",
+      "bilinmeyen-bolum"
+     ],
+     "bk": 1,
+     "zz": "bilinmeyen"
+    }
+   ]
+  }
+ ]
+}
