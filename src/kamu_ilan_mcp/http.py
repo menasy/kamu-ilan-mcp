@@ -130,7 +130,9 @@ class PoliteClient:
         except (httpx.TimeoutException, TimeoutError) as error:
             raise _Retryable(SourceError("timeout", f"{host} zamanında yanıt vermedi.")) from error
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-            raise SourceError("network", f"{host} adresine bağlanılamadı.") from error
+            # Output defangs "www.", which would read as "www .kamuik.com".
+            name = host.removeprefix("www.")
+            raise SourceError("network", f"{name} adresine bağlanılamadı.") from error
         finally:
             self._finished[host] = self._clock()
         if response.status_code >= 500:

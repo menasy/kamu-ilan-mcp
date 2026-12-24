@@ -379,3 +379,11 @@ async def test_two_calls_to_one_host_never_overlap():
     async with make(handler) as client:
         await asyncio.gather(*(client.request("GET", url) for url in [SBB, SBB, SBB, KK]))
     assert peak == {"kamuilan.sbb.gov.tr": 1, "kariyerkapisi.gov.tr": 1}
+
+
+@pytest.mark.anyio
+async def test_an_error_names_the_site_without_a_www_that_output_would_break():
+    handler, _ = counting(httpx.ConnectError("down"))
+    async with make(handler) as client:
+        error = await error_of(client, "https://www.kamuik.com/index.json")
+    assert str(error) == "kamuik.com adresine bağlanılamadı."
