@@ -108,6 +108,8 @@ Claude Desktop'ta **Settings → Developer → Edit Config** dosyayı açar.
 Bilgileriniz onayınızla bir kez kaydedilir, sonraki sohbetlerde yeniden sorulmaz. Kaydettiğiniz her
 aramaya **iş hedefi** denir.
 
+İlk açılışta ilanlar indirilir; bu birkaç dakika sürebilir. O sırada sonuçlar eksik görünebilir.
+
 Sonra şöyle sorabilirsiniz:
 
 - "Bana uygun ne var?"
