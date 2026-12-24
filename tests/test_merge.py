@@ -1002,3 +1002,64 @@ def test_an_empty_announcement_joins_the_tables_of_its_institution_and_round() -
 )
 def test_nothing_else_joins_the_tables_without_proof(other: Job) -> None:
     assert len(merge_jobs([placement(), other])) == 2
+
+
+# --- the job type only Kamu İK states ----------------------------------------
+
+
+def typed(official: JobType | None, *others: JobType | None) -> MergedJob:
+    # Two rows of its own, so Kamu İK's rows neither replace nor fill them.
+    primary = job(KK, "a", UNI, "Personel Alımı", positions=["Büro", "Şoför"], job_type=official)
+    extras = [
+        job(KIK, f"k{n}", UNI, "Memur Alımı", job_type=kind) for n, kind in enumerate(others, 1)
+    ]
+    every = [primary, *extras]
+    return MergedJob(id=primary.id, primary=primary, sources=every)
+
+
+def test_the_job_type_kamu_ik_states_fills_an_official_silence() -> None:
+    view = job_view(typed(None, JobType.memur))
+    assert [p.borrowed_job_type for p in view.positions] == [JobType.memur] * 2
+    assert view.details_from == {p.id: KIK for p in view.positions}
+    assert view.job.job_type is None  # nothing that judges a row may see it
+
+
+def test_an_official_job_type_is_never_replaced() -> None:
+    merged = typed(JobType.sozlesmeli, JobType.memur)
+    view = job_view(merged)
+    assert view.job.job_type == JobType.sozlesmeli
+    assert [p.borrowed_job_type for p in view.positions] == [None] * 2
+    assert view.details_from == {}
+
+
+def test_two_kamu_ik_types_that_differ_leave_it_empty() -> None:
+    view = job_view(typed(None, JobType.memur, JobType.sozlesmeli))
+    assert [p.borrowed_job_type for p in view.positions] == [None] * len(view.positions)
+
+
+def test_a_switched_off_kamu_ik_lends_no_job_type() -> None:
+    view = job_view(typed(None, JobType.memur), exclude={KIK})
+    assert [p.borrowed_job_type for p in view.positions] == [None] * 2
+
+
+def test_a_different_official_job_type_is_recorded_as_a_conflict() -> None:
+    merged = merge_jobs(
+        [
+            job(SBB, "a", UNI, "Sözleşmeli Personel Alımı", job_type=JobType.sozlesmeli, count=3),
+            job(KIK, "b", UNI, "Sözleşmeli Personel Alımı", job_type=JobType.memur, count=3),
+        ]
+    )[0]
+    assert len(merged.sources) == 2
+    conflict = next(c for c in merged.conflicts if c.field == "job_type")
+    assert (conflict.kept, conflict.other, conflict.source) == ("sozlesmeli", "memur", KIK)
+
+
+def test_a_kind_of_worker_does_not_contradict_worker() -> None:
+    merged = merge_jobs(
+        [
+            job(SBB, "a", UNI, "İşçi Alımı", job_type=JobType.isci, count=3),
+            job(KIK, "b", UNI, "İşçi Alımı", job_type=JobType.surekli_isci, count=3),
+        ]
+    )[0]
+    assert len(merged.sources) == 2
+    assert not [c for c in merged.conflicts if c.field == "job_type"]

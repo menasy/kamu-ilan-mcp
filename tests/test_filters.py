@@ -832,3 +832,23 @@ def test_an_osym_row_has_its_own_employment_type():
     )
     found = {o.value: o.count for o in filter_options("job_type", None, [job])}
     assert found == {"memur": 1, "sozlesmeli": 1}
+
+
+def test_a_borrowed_job_type_serves_the_job_type_filter_only() -> None:
+    official = Job(
+        id="sbb:a",
+        source=SourceName.sbb,
+        source_key="a",
+        institution="ANKARA ÜNİVERSİTESİ",
+        title="Personel Alımı",
+        official_url="https://example.invalid/a",
+    )
+    row = Position(id="sbb:a#1", title="İşçi", borrowed_job_type=JobType.surekli_isci)
+    workers = Filter(field="job_type", values=["isci"])
+    assert match_filter(workers, official, row) == "match"
+    # An official type wins, and nothing else reads the borrowed one.
+    stated = official.model_copy(update={"job_type": JobType.memur})
+    assert match_filter(workers, stated, row) == "no_match"
+    assert match_filter(Filter(field="duration", values=["daimi"]), official, row) == "unknown"
+    listed = filter_options("job_type", None, [official.model_copy(update={"positions": [row]})])
+    assert [o.value for o in listed] == ["surekli_isci"]

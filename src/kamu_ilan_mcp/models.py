@@ -180,6 +180,9 @@ class Position(BaseModel):
     structured: PositionDetails = Field(default_factory=PositionDetails)
     codes: list[str] = Field(default_factory=list)  # ÖSYM qualification codes of the row
     osym_code: str | None = None  # the code of the row itself, used in preferences
+    # What Kamu İK states where the official record states no job type. Only the
+    # job-type filter reads it, so that no verdict rests on it.
+    borrowed_job_type: JobType | None = None
 
 
 class Job(BaseModel):
@@ -763,6 +766,9 @@ class SearchGroup(BaseModel):
     goal_id: str | None = None
     goal_name: str
     items: list[SearchItem] = Field(default_factory=list)
+    total: int = 0  # everything the goal lists in this section
+    shown: int = 0  # of those, on this page, under whichever heading
+    status_counts: dict[Status, int] = Field(default_factory=dict)  # over the total
 
 
 class RestrictiveFilter(BaseModel):

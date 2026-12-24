@@ -21,8 +21,8 @@ Sonuç: 40 isteğin 40'ı araçlarla ifade edildi ve aşağıdaki denetimden ge�
 
 ## Açık noktalar
 
-1. SBB ile birleşen Kamu İK kayıtlarında ilan türü (memur vb.) düşüyor (`merge.py`); bu kadrolar ilan
-   türü filtresinde "bilgisi yazmıyor" diye sayılıyor ve `include_unknown=true` ile geliyor (istek 7).
+1. Resmî kaydında il yazmayan birleşik kadrolar, Kamu İK ili bildirse bile il filtresinde ana listeye
+   girmiyor; `section=unknown_place` bölümünde listeleniyor (istek 7).
 2. Bölüm filtresi, "herhangi bir program" isteyen ortaöğretim ve ön lisans kadrolarını da not düşerek
    listeliyor; lisans kadroları için öğrenim düzeyi filtresi eklenmeli (istek 27).
 3. "(A ve B) veya (C ve D)" tek aramada kurulamaz; `group` yalnız tek tek filtreleri VEYA ile bağlar.
@@ -90,10 +90,10 @@ Sonuç: **Karşılandı**
 Sonuç: **Karşılandı**
 
 - `kamu_search_jobs` {"filters": [{"field": "province", "values": ["Ankara", "İzmir"]}, {"field": "job_type", "values": ["memur"]}], "ignore_saved_goals": true, "limit": 30}
-  → 33 ilan (14001 karakter, 1.1 sn); ilk: TÜRKİYE İNSAN HAKLARI VE EŞİTLİK KURUMU — KPSS-2026/2 merkezî yerleşti; KAMU GÖZETİMİ, MUHASEBE VE DENETİM STANDARTLARI KURUMU — KPSS-2026/2 m
+  → 37 ilan (17205 karakter); ilk: TÜRKİYE İNSAN HAKLARI VE EŞİTLİK KURUMU — KPSS-2026/2 merkezî yerleşti; KAMU GÖZETİMİ, MUHASEBE VE DENETİM STANDARTLARI KURUMU — KPSS-2026/2 m
   → Geçici filtre (yalnız bu arama): il Ankara, İzmir; ilan türü memur.
   - Bağımsız sayım (ÖSYM, pdftotext): koşulu sağlayan 84 kadro, 27 kurum; araç 27 kurum listeledi; listelenen satırlarda koşula uymayan: 0
-  - Bağımsız sayım (Kamu İK ham dizini, açık ilan): 12; bunlardan listede 12; yalnız Kamu İK ile gelip koşula uymayan: 0; 4 tanesi resmî kaynakta bu bilgi yazmadığı için ayrıca bildirildi ve include_unknown=true ile listeleniyor
+  - Bağımsız sayım (Kamu İK ham dizini, açık ilan): 12; 9'u ana listede, resmî kaydında il yazmayan 3'ü `section=unknown_place` bölümünde; `include_unknown` gerekmedi. Resmî kaydın ilan türü yazmadığı kadrolarda Kamu İK'nın türü kullanılır ve sonuçta "Kadro bilgisi Kamu İK'dan" notu çıkar (yeniden ölçüm: kılavuz PDF'i dahil).
 
 ## 8. İster İzmir'de olsun ister nerede olursa olsun 4611 isteyen.
 

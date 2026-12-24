@@ -194,6 +194,11 @@ class _View:
         return self.job.job_type
 
     @property
+    def listed_job_type(self) -> JobType | None:
+        """For the job-type filter: Kamu İK's where the official record is silent."""
+        return self.job_type or self.position.borrowed_job_type
+
+    @property
     def code_texts(self) -> list[str]:
         if not self.position.codes:
             return []
@@ -451,7 +456,7 @@ def _education(view: _View, f: Filter) -> Match:
 
 
 def _job_type(view: _View, f: Filter) -> Match:
-    have = view.job_type
+    have = view.listed_job_type
     if have is None:
         return "unknown"
     workers = {JobType.surekli_isci, JobType.gecici_isci}
@@ -970,7 +975,7 @@ _OPTIONS: dict[str, Callable[[_View], Iterable[str]]] = {
         if v.position.structured.education
         else [x.value for c in v.of(ConditionKind.education) for x in c.value.levels]
     ),
-    "job_type": lambda v: [v.job_type.value] if v.job_type else [],
+    "job_type": lambda v: [v.listed_job_type.value] if v.listed_job_type else [],
     "kpss_type": lambda v: v.position.structured.kpss_types or v.options(ConditionKind.kpss),
     "application_method": lambda v: [m.value for m in v.job.application_methods],
     "residence": lambda v: (

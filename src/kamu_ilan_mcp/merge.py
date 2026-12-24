@@ -621,6 +621,14 @@ def _merged_id(group: _Group, order: Mapping[str, int], preferred: Collection[st
     return min(group.ids, key=lambda ident: (ident not in preferred, order.get(ident, -1), ident))
 
 
+def _types_differ(kept: JobType, other: JobType) -> bool:
+    """Two stated job types; "worker" alone fits either kind of worker."""
+    if kept == other:
+        return False
+    workers = {JobType.surekli_isci, JobType.gecici_isci}
+    return not (JobType.isci in (kept, other) and {kept, other} & workers)
+
+
 def _conflicts(primary: Job, others: list[_Facts], count: int | None) -> list[Conflict]:
     found = []
     # Parts of a split announcement each state their own share of the count.
@@ -628,6 +636,11 @@ def _conflicts(primary: Job, others: list[_Facts], count: int | None) -> list[Co
         count = None
     for other in others:
         job = other.job
+        kept, stated = primary.job_type, job.job_type
+        if kept and stated and _types_differ(kept, stated):
+            found.append(
+                Conflict(field="job_type", kept=kept.value, other=stated.value, source=job.source)
+            )
         if primary.closes_at and job.closes_at:
             same_day = primary.closes_at.astimezone(ISTANBUL).date() == other.closes_on
             both_timed = primary.close_time_known and job.close_time_known
@@ -892,6 +905,24 @@ def job_view(merged: MergedJob, *, exclude: Collection[SourceName] = ()) -> JobV
     rows = [row for extra in extras for row in extra.positions]
     if job.source == SourceName.kamu_ik:
         return JobView(job=job, positions=rows if len(extras) > 1 else job.positions)
+    return _lend_job_type(_official_view(job, rows), extras)
+
+
+def _lend_job_type(view: JobView, extras: list[Job]) -> JobView:
+    """Where the official record states no job type, what Kamu İK agrees on."""
+    stated = {extra.job_type for extra in extras if extra.job_type}
+    if view.job.job_type or len(stated) != 1:
+        return view
+    kind = stated.pop()
+    positions = [row.model_copy(update={"borrowed_job_type": kind}) for row in view.positions]
+    borrowed = {row.id: SourceName.kamu_ik for row in positions}
+    return view.model_copy(
+        update={"positions": positions, "details_from": view.details_from | borrowed}
+    )
+
+
+def _official_view(job: Job, rows: list[Position]) -> JobView:
+    """An official job's rows, completed by the Kamu İK ``rows``."""
     if not rows:
         return JobView(job=job, positions=job.positions)
     if _placeholder(job):
