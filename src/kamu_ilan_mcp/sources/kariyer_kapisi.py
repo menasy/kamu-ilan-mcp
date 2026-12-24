@@ -21,12 +21,13 @@ from ..models import (
     InstitutionType,
     Job,
     JobType,
+    PlaceSet,
     Position,
     SourceName,
     job_id,
     position_id,
 )
-from ..places import parse_places
+from ..places import parse_places, provinces
 from ..text import fold, split_clauses, strip_bbcode
 from .base import JobRef, SourceError
 
@@ -126,6 +127,11 @@ def read_json(content: bytes) -> Any:
         raise SourceError("changed", "Kaynağın yanıtı okunamadı.") from error
 
 
+_LOCAL_TYPES = (
+    InstitutionType.belediye,
+    InstitutionType.universite,
+    InstitutionType.vakif_universitesi,
+)
 _REOPENS = re.compile(r"\biptal edilen\b.*\b(?:yeniden|tekrar)\b")
 
 
@@ -247,6 +253,36 @@ def _position(row: dict[str, Any], number: int, job: str, fallback: str, room: i
     )
 
 
+def _home_province(institution: str) -> str | None:
+    """The province a university or municipality is named after."""
+    folded = fold(institution)
+    if institution_type(institution) not in _LOCAL_TYPES:
+        return None
+    return next((n for n in provinces() if re.match(rf"{fold(n)}\b", folded)), None)
+
+
+def _place_at_home(positions: list[Position], institution: str, texts: list[str]) -> list[Position]:
+    """Read a local institution's "TÜRKİYE GENELİ" row as its own province.
+
+    The site states it as the province of ads that open a post in one place.
+    Anything that may name another workplace leaves the rows as stated.
+    """
+    home = _home_province(institution)
+    if home is None or any(p.places.provinces - {home} for p in positions):
+        return positions
+    whole = fold(" ".join([*texts, *(f"{p.title} {p.text}" for p in positions)]))
+    others = "|".join(fold(name) for name in provinces() if name != home)
+    if parse_places(whole).nationwide or re.search(rf"\b(?:{others})\b", whole):
+        return positions
+    place = PlaceSet(provinces={home})
+    return [
+        p.model_copy(update={"places": place})
+        if p.places.nationwide and not p.places.provinces
+        else p
+        for p in positions
+    ]
+
+
 def _positions(rows: list[Any], job: str, fallback: str, room: int) -> list[Position]:
     positions: list[Position] = []
     for row in rows[:POSITION_LIMIT]:
@@ -360,6 +396,7 @@ class KariyerKapisi:
             closes = end_of_day(closes.date())
 
         positions = _positions(rows, job, title, JOB_TEXT_CHARS - len(text))
+        positions = _place_at_home(positions, institution, [title, text])
         if not positions:
             positions = [
                 Position(

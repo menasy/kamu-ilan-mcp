@@ -453,3 +453,56 @@ async def test_unclosed_markup_does_not_stall_the_reading():
 async def test_ordinary_markup_is_still_removed():
     job = await fetch(ilanMetni="[b]Koşul[/b] [url=https://ornek.gov.tr/a]bağlantı[/url] [1]")
     assert job.text == "Koşul bağlantı [1]"
+
+
+# --- "TÜRKİYE GENELİ" on an institution that sits in one province ------------
+
+
+def nationwide_row(text: str = "", province: str = "TÜRKİYE GENELİ") -> dict[str, object]:
+    return {
+        "ilanBaslik": "Güvenlik Görevlisi",
+        "ilanMetni": text,
+        "kontenjanList": [{"il": province, "kontenjan": 4}],
+    }
+
+
+async def places_of(institution: str, *rows: dict[str, object], text: str = "Alım yapılacaktır."):
+    job = await fetch(
+        kurumAdi=institution, ilanBaslik="Personel Alımı", ilanMetni=text, positions=list(rows)
+    )
+    return [(p.places.provinces, p.places.nationwide) for p in job.positions]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("institution", "province"),
+    [
+        ("TRABZON ÜNİVERSİTESİ REKTÖRLÜĞÜ", "Trabzon"),
+        ("ANKARA HACI BAYRAM VELİ ÜNİVERSİTESİ REKTÖRLÜĞÜ", "Ankara"),
+        ("SAMSUN BÜYÜKŞEHİR BELEDİYE BAŞKANLIĞI", "Samsun"),
+    ],
+)
+async def test_the_name_places_a_local_institution_marked_nationwide(institution, province):
+    assert await places_of(institution, nationwide_row()) == [({province}, False)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("institution", "text"),
+    [
+        ("MARMARA ÜNİVERSİTESİ REKTÖRLÜĞÜ", "Alım yapılacaktır."),  # no province in the name
+        ("ANKARA İL ÖZEL KURUMU", "Alım yapılacaktır."),  # not a university or municipality
+        ("TRABZON ÜNİVERSİTESİ REKTÖRLÜĞÜ", "Görev yeri Giresun yerleşkesidir."),
+        ("TRABZON ÜNİVERSİTESİ REKTÖRLÜĞÜ", "Türkiye geneli görevlendirilecektir."),
+    ],
+)
+async def test_a_possibly_nationwide_ad_stays_nationwide(institution, text):
+    assert await places_of(institution, nationwide_row(), text=text) == [(set(), True)]
+
+
+@pytest.mark.anyio
+async def test_another_workplace_in_a_row_keeps_every_row_as_stated():
+    found = await places_of(
+        "TRABZON ÜNİVERSİTESİ REKTÖRLÜĞÜ", nationwide_row(), nationwide_row(province="RİZE")
+    )
+    assert found == [(set(), True), ({"Rize"}, False)]
