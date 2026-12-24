@@ -1,0 +1,38 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0">
+  <channel xml:base="https://kariyerkapisi.gov.tr/">
+    <title>Kariyer Kapısı - Kamu İşe Alım</title>
+    <link>https://kariyerkapisi.gov.tr/</link>
+    <description>Örnek akış</description>
+    <language>tr-TR</language>
+    <copyright>Copyright © 2026</copyright>
+    <lastBuildDate>Thu, 24 Dec 2026 13:55:08 +0300</lastBuildDate>
+    <generator>KariyerKapısı</generator>
+    <image>
+      <url>https://kariyerkapisi.gov.tr/img/logo-kariyerkapisi.png</url>
+      <title>Kariyer Kapısı - Kamu İşe Alım</title>
+      <link>https://kariyerkapisi.gov.tr/</link>
+    </image>
+    <link href="https://kariyerkapisi.gov.tr/" rel="self" type="application/rss+xml" xmlns="http://www.w3.org/2005/Atom" />
+    <item>
+      <guid isPermaLink="true">https://kariyerkapisi.gov.tr/IlanDetay?i=05df4018-1e84-446c-a0b1-df574f8647f1</guid>
+      <link>https://kariyerkapisi.gov.tr/IlanDetay?i=05df4018-1e84-446c-a0b1-df574f8647f1</link>
+      <category>Merkezi Yerleştirme (ÖSYM)</category>
+      <title>ELEKTRİK ÜRETİM ANONİM ŞİRKETİ GENEL MÜDÜRLÜĞÜ - ELEKTRİK ÜRETİM ANONİM ŞİRKETİ GENEL MÜDÜRLÜĞÜ - SÖZLEŞMELİ PERSONEL ALIMI</title>
+      <description>ELEKTRİK ÜRETİM ANONİM ŞİRKETİ GENEL MÜDÜRLÜĞÜ - ELEKTRİK ÜRETİM ANONİM ŞİRKETİ GENEL MÜDÜRLÜĞÜ - SÖZLEŞMELİ PERSONEL ALIMI</description>
+      <pubDate>Thu, 17 Dec 2026 17:10:00 +0300</pubDate>
+      <enclosure url="https://kariyerkapisi.gov.tr/UPS/6ecbf1b9-d371-49f7-87d8-504ec201eb49.png" type="image/png" length="40950" />
+      <content url="https://kariyerkapisi.gov.tr/UPS/6ecbf1b9-d371-49f7-87d8-504ec201eb49.png" type="image/png" medium="image" xmlns="http://search.yahoo.com/mrss/" />
+    </item>
+    <item>
+      <guid isPermaLink="true">https://kariyerkapisi.gov.tr/IlanDetay?i=0ae7c3a2-7bb6-4593-a1e0-63f967f8b7f5</guid>
+      <link>https://kariyerkapisi.gov.tr/IlanDetay?i=0ae7c3a2-7bb6-4593-a1e0-63f967f8b7f5</link>
+      <category>Merkezi Yerleştirme (ÖSYM)</category>
+      <title>TÜRKİYE ELEKTRİK İLETİM A.Ş. GENEL MÜDÜRLÜĞÜ (TEİAŞ) - ÖSYM Merkezi Yerleştirme</title>
+      <description>TÜRKİYE ELEKTRİK İLETİM A.Ş. GENEL MÜDÜRLÜĞÜ (TEİAŞ) - ÖSYM Merkezi Yerleştirme</description>
+      <pubDate>Fri, 18 Dec 2026 16:00:00 +0300</pubDate>
+      <enclosure url="https://kariyerkapisi.gov.tr/UPS/d83bc441-f5c1-4353-914b-b05d9b2f1067.png" type="image/png" length="69528" />
+      <content url="https://kariyerkapisi.gov.tr/UPS/d83bc441-f5c1-4353-914b-b05d9b2f1067.png" type="image/png" medium="image" xmlns="http://search.yahoo.com/mrss/" />
+    </item>
+  </channel>
+</rss>
