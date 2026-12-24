@@ -65,6 +65,7 @@ from .render import (
     TRACK_LABELS,
     SearchOut,
     compress_ids,
+    conflict_notes,
     day_text,
     deadline_text,
     describe_goal,
@@ -688,6 +689,7 @@ def _job_notes(
     if duplicates := [i for i in merged.possible_duplicates if safe_id(i)][:3]:
         notes.append(f"Aynı ilan olabilir: {', '.join(duplicates)}")
     notes += partial_notes(merged)
+    notes += conflict_notes(merged, now)
     notes += related_notes(merged, {i: j.view.job for i, j in jobs.items()})
     return notes
 

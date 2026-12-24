@@ -20,6 +20,7 @@ from .models import (
     Filter,
     Goal,
     Job,
+    MergedJob,
     Profile,
     SearchItem,
     SearchResult,
@@ -451,10 +452,11 @@ def _link(job: Job) -> str:
     return f"Resmî ilan: {safe_link(job.official_url)}"
 
 
-def _conflict_notes(item: SearchItem, now: datetime) -> list[str]:
+def conflict_notes(merged: MergedJob, now: datetime) -> list[str]:
+    """Where the sources of a merged job disagree about the deadline."""
     notes = []
-    primary = item.job.primary
-    for conflict in item.job.conflicts:
+    primary = merged.primary
+    for conflict in merged.conflicts:
         if conflict.field == "close_time" and conflict.other:
             hour = datetime.fromisoformat(conflict.other).astimezone(ISTANBUL)
             notes.append(
@@ -481,7 +483,7 @@ def item_output(item: SearchItem, now: datetime) -> ItemOut:
     job = item.job.primary
     counts = [r.position.count for r in item.positions]
     status = best.eligibility.status if best.eligibility else None
-    notes = list(dict.fromkeys(item.notes))[:8] + _conflict_notes(item, now)
+    notes = list(dict.fromkeys(item.notes))[:8] + conflict_notes(item.job, now)
     if best.position.id in item.details_from and job.source != SourceName.kamu_ik:
         notes.append("Kadro bilgisi Kamu İK'dan (resmî metin değil)")
     if item.tracking:

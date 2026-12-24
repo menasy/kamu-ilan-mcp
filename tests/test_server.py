@@ -1172,3 +1172,26 @@ async def test_an_argument_no_tool_takes_is_refused_not_dropped(ctx, tool, argum
         message = await error(client, tool, **arguments)
     assert unknown in message
     assert ctx.store.list_goals() == []
+
+
+async def test_job_detail_points_out_an_hour_only_kamu_ik_states(ctx):
+    job = ctx.add("a", closes_at=datetime(2027, 1, 7, 23, 59, 59, tzinfo=ISTANBUL))
+    ident = job_id(SourceName.kamu_ik, "k")
+    row = job.positions[0].model_copy(update={"id": position_id(ident, 1)})
+    other = job.model_copy(
+        update={
+            "id": ident,
+            "source": SourceName.kamu_ik,
+            "source_key": "k",
+            "official_url": "https://www.kamuik.com/ankara/ilan/a/",
+            "closes_at": datetime(2027, 1, 7, 17, 0, tzinfo=ISTANBUL),
+            "close_time_known": True,
+            "text": "",
+            "clauses": [],
+            "positions": [row],
+        }
+    )
+    ctx.store.upsert_jobs(SourceName.kamu_ik, [other], False, ctx.now)
+    async with Client(ctx.server) as client:
+        shown = await call(client, "kamu_get_job", position_ids=[job.positions[0].id])
+    assert "Kamu İK son başvuru saatini 17:00 gösteriyor" in text_of(shown)
