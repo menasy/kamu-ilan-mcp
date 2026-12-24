@@ -136,6 +136,13 @@ def with_codes(job: Job, position: Position, book: CodeBook | None) -> Position:
     return position.model_copy(update={"clauses": clauses})
 
 
+# The round's guide also sets conditions for some institutions, posts and codes that
+# neither the row nor the code texts carry, and the server does not attach them.
+_GUIDE_UNREAD = (
+    "Bütün kodlar profilinize uyuyor; kılavuzda bu kuruma özel şart olup olmadığına bakın."
+)
+
+
 def text_version_of(job: Job, position: Position) -> str:
     return text_version(job.clauses + position.clauses)
 
@@ -640,10 +647,16 @@ def final_status(
         open_reasons.append("Yalnız Kamu İK kaydı var; şartları resmî ilandan kontrol edin.")
     elif job.text_status != "ok" or not (job.clauses or position.clauses):
         open_reasons.append("Resmî ilan metni okunamadı; resmî ilandan kontrol edin.")
+    placement = job.source == SourceName.osym
+    unread = [c for c in clauses_to_review(job, position, checks).review if c.id not in answers]
     if not current:
-        open_reasons.append("Şart cümleleri henüz değerlendirilmedi.")
-    elif any(c.id not in answers for c in clauses_to_review(job, position, checks).review):
+        # A table row the server has judged in full has no sentence left to read.
+        if unread or not placement:
+            open_reasons.append("Şart cümleleri henüz değerlendirilmedi.")
+    elif unread:
         open_reasons.append("Bazı şart cümleleri henüz değerlendirilmedi.")
+    if placement and not open_reasons:
+        open_reasons = [_GUIDE_UNREAD]
     if open_reasons:
         return result(Status.maybe, "ai" if current else "server", open_reasons)
 

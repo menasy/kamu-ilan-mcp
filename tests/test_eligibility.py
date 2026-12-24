@@ -763,14 +763,32 @@ def test_an_unproven_code_never_yields_uygun():
     assert verdict_of(["4689", "7257"], ENGINEER).status == Status.maybe
 
 
-def test_all_codes_proven_or_answered_is_uygun(store):
-    found = verdict_of(["4689", "7257"], ENGINEER, store, answered="met")
-    assert found.status == Status.eligible
+GUIDE = "Bütün kodlar profilinize uyuyor; kılavuzda bu kuruma özel şart olup olmadığına bakın."
+
+
+def only_the_guide_is_open(found):
+    """Every code is met, yet the guide may hold conditions the row does not show."""
+    assert found.status == Status.maybe
+    assert found.reasons == [GUIDE]
+
+
+def test_all_codes_proven_or_answered_is_still_not_uygun(store):
+    only_the_guide_is_open(verdict_of(["4689", "7257"], ENGINEER, store, answered="met"))
+
+
+def test_an_empty_review_cannot_raise_a_row_the_server_already_proves(store):
+    job, position = row(["4689"])
+    checks = check(extract(job, position), ENGINEER, NOW)
+    assert not clauses_to_review(job, position, checks).review
+    # No sentence to review, so none is reported as unread.
+    only_the_guide_is_open(final_status(job, position, ENGINEER, checks, None))
+    version = text_version_of(job, position)
+    saved = save_review(store, job, position, ENGINEER, version, [], now=NOW)
+    only_the_guide_is_open(saved.eligibility)
 
 
 def test_one_education_code_of_the_row_is_enough(store):
-    found = verdict_of(["4685", "4689"], ENGINEER, store, answered="met")
-    assert found.status == Status.eligible
+    only_the_guide_is_open(verdict_of(["4685", "4689"], ENGINEER, store, answered="met"))
     job, position = row(["4685", "4689"])
     asked = clauses_to_review(job, position, check(extract(job, position), ENGINEER, NOW))
     assert "k4685" not in [c.id for c in asked.review]
@@ -811,7 +829,7 @@ def test_a_lower_diploma_cannot_meet_a_higher_one():
     ("update", "status"),
     [
         ({"codes_not_met": ["7257"]}, Status.not_eligible),
-        ({"codes": ["7257"]}, Status.eligible),
+        ({"codes": ["7257"]}, Status.maybe),
     ],
 )
 def test_the_codes_the_user_states_close_their_conditions(store, update, status):
@@ -824,6 +842,8 @@ def test_the_codes_the_user_states_close_their_conditions(store, update, status)
     version = text_version_of(job, position)
     saved = save_review(store, job, position, profile, version, given, now=NOW)
     assert saved.eligibility.status == status
+    if status == Status.maybe:
+        only_the_guide_is_open(saved.eligibility)
 
 
 def test_a_code_missing_from_the_book_stays_open():
