@@ -188,11 +188,15 @@ _KPSS = re.compile(
     r"(?: ve (?:uzeri|daha yukari|ustu))?(?: puan)?)?"
     r"(?P<verb> (?:almis olmak|almak|olmak|almis olmalari))?"
 )
+# Only a score given to them or their application being taken lets them in. A bare
+# "sayılacaktır" also ends refusals ("geçersiz sayılacaktır"), and "kabul
+# edilmeyecek" refuses them: the verb must be positive and follow one of the two.
 _KPSS_NOT_MANDATORY = re.compile(
     r"kpss (?:puani )?(?:olmayan|sinavina girme(?:mis|yen))[a-z]*.{0,200}?"
-    # "kabul edilmeyecek" refuses them: only the positive verb lets them in.
-    r"(?:kabul edil(?:ecek|ir|erek|mekte)|sayil(?:acak|ir|makta)"
-    r"|degerlendiril(?:ecek|ir|erek|mekte))"
+    r"(?:\b\d{2}(?: \([a-z ]+\))?(?: puan)?(?: (?:olarak|almis))?"
+    r"|\bbasvurulari(?: da| dahi)?)"
+    r" (?:kabul edil(?:ecek|ir|erek|mekte)|sayil(?:acak|ir|makta)"
+    r"|degerlendiril(?:ecek|ir|erek|mekte)|dikkate alin(?:acak|ir|arak|makta))"
 )
 
 _CITIZENSHIP = re.compile(
@@ -758,7 +762,8 @@ _KPSS_WORD = re.compile(r"kpss|kamu personeli? secme")
 _KPSS_DEMAND = re.compile(
     r"\bp[ -]?\d{1,3}\b|kpssp[ -]?\d|\b(?:en az|asgari|taban)\b"
     r"|(?:olmayan|girmeyen|girmemis)[a-z]*\b.{0,80}?"
-    r"(?:(?:kabul edil|sayil|degerlendiril|alin)m[ae]|basvurama)"
+    r"(?:(?:kabul edil|sayil|degerlendiril|alin)m[ae]|basvurama"
+    r"|gecersiz|yapilmamis|red(?:d| )edil|basarisiz|elen(?:ecek|ir|mis)|degerlendirme disi|iptal)"
     r"|puan[a-z]* (?:almis|almak|alan|olmak|sahip)|sinav[a-z]* (?:girmis|katilmis) ol"
     r"|ve (?:daha yukari|uzeri) puan"
 )

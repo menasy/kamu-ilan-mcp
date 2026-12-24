@@ -768,6 +768,11 @@ def test_a_military_item_still_binds_the_men_it_is_about():
         "KPSS sınavına girmemiş olanlar değerlendirilmeyecektir.",
         "KPSS puanı olmayanlar sayılmaz.",
         "KPSS puanı olmayan adayların başvurusu kabul edilmez.",
+        "KPSS puanı olmayan adayların başvurusu geçersiz sayılacaktır.",
+        "KPSS sınavına girmemiş olanların başvuruları yapılmamış sayılacaktır.",
+        "KPSS puanı olmayanların başvuruları reddedilmiş sayılacaktır.",
+        "KPSS puanı olmayan adaylar başarısız sayılacaktır.",
+        "KPSS puanı 70 puandan az veya KPSS puanı olmayanlar elenmiş sayılır.",
     ],
 )
 def test_a_refusal_never_reads_as_kpss_not_mandatory(text):
@@ -776,6 +781,22 @@ def test_a_refusal_never_reads_as_kpss_not_mandatory(text):
     assert not any(c.value.not_mandatory for c in found)
     (result,) = check(found, Profile(), NOW)
     assert (result.condition.kind, result.verdict) == (ConditionKind.kpss, Verdict.unknown)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "KPSS puanı olmayan adayların KPSS puanı 70 (yetmiş) olarak değerlendirilir.",
+        "KPSS puanı olmayan adayların puanı 70 olarak kabul edilecektir.",
+        "KPSS puanı olmayan adayın KPSS puanı 70 olarak dikkate alınacaktır.",
+        "KPSS sınavına girmemiş olanlar 60 puan almış sayılacaktır.",
+        "KPSS puanı olmayan adayların başvuruları da kabul edilecektir.",
+    ],
+)
+def test_a_score_or_an_application_given_to_those_without_one_means_not_mandatory(text):
+    job, position = make(text)
+    (found,) = extract(job, position)
+    assert found.value.not_mandatory
 
 
 @pytest.mark.parametrize("written", ["KPSS P93", "P-93", "p 93", "KPSSP93", "P93"])
