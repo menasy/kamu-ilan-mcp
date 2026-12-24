@@ -287,7 +287,7 @@ Sonuç: **Karşılandı**
   → 62 ilan (15863 karakter, 1.3 sn); ilk: TÜRKİYE ELEKTRİK İLETİM A.Ş. GENEL MÜDÜRLÜĞÜ — MÜHENDİS; NEVŞEHİR HACI BEKTAŞ VELİ ÜNİVERSİTESİ — DESTEK PERSONELİ
   → Geçici filtre (yalnız bu arama): bölüm Bilgisayar Mühendisliği.
   - `section=open_to_all` ilk sayfası: 30 ilan, herhangi bir program kodu taşımayan ÖSYM satırı: 0
-  - Koşula uymayan sayılan 30 satır ['lise', 'onlisans'] düzeyinde ve hepsi herhangi bir program kodu (2001/3001) taşıyor: True. Araç bunlara "herhangi bir programdan mezunlara açık" notunu yazıyor.
+  - Koşula uymayan sayılan 30 satır ['lise', 'onlisans'] düzeyinde ve hepsi herhangi bir program kodu (2001/3001) taşıyor: True. Araç bunlara "herhangi bir ortaöğretim alanından / ön lisans programından mezunlara açık" notunu yazıyor.
   - Öğrenim düzeyi lisans eklenince: 21 kurum, bağımsız sayım 21, uymayan satır 0
   - Bağımsız sayım (ÖSYM, pdftotext): koşulu sağlayan 35 kadro, 21 kurum; araç 21 kurum listeledi; listelenen satırlarda koşula uymayan: 0
 
@@ -335,7 +335,7 @@ Sonuç: **Karşılandı**
   → Kaydedildi: / harita (hedef id: <id>) /   - Nitelik kodu: 4689 (Jeodezi ve Fotogrametri Mühendisliği,…) (şart) (filtre id: <id>)
 - `kamu_search_jobs` {"filters": [{"field": "province", "values": ["İzmir"]}], "add_to_saved": true}
   → 6 ilan (2482 karakter, 1.4 sn); ilk: Yenimahalle SYDV — Temizlik Görevlisi; Akyurt SYDV — Temizlik Personeli
-  → Geçici filtre (yalnız bu arama): il İzmir. Kayıtlı listeye eklendi: temizlik (Ankara + İzmir); harita (Konya + İzmir).
+  → Geçici filtre (yalnız bu arama): il İzmir. Yalnız bu aramaya eklendi, kayıtlı hedef değişmedi: temizlik (Ankara + İzmir); harita (Konya + İzmir).
   - Bağımsız sayım (ÖSYM, pdftotext): koşulu sağlayan 1 kadro, 1 kurum; araç 1 kurum listeledi; listelenen satırlarda koşula uymayan: 0
   - Bağımsız sayım (Kamu İK ham dizini, açık ilan): 5; bunlardan listede 5; yalnız Kamu İK ile gelip koşula uymayan: 0
 
