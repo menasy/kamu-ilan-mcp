@@ -1,20 +1,31 @@
 from datetime import date, datetime, time
+from typing import get_args
 
+import pytest
+
+from kamu_ilan_mcp.conditions import UNCLEAR
 from kamu_ilan_mcp.models import (
     ISTANBUL,
+    ApplicationMethod,
     Condition,
     ConditionKind,
     ConditionValue,
+    Duration,
     EducationLevel,
     Eligibility,
     Filter,
+    Gender,
+    InstitutionType,
     Job,
+    JobType,
     Kpss,
     MergedJob,
+    MilitaryStatus,
     PlaceSet,
     Position,
     PositionResult,
     Profile,
+    QuotaType,
     SearchGroup,
     SearchItem,
     SearchResult,
@@ -25,6 +36,7 @@ from kamu_ilan_mcp.models import (
 from kamu_ilan_mcp.render import (
     SOURCE_END,
     SOURCE_START,
+    VALUE_LABELS,
     compress_ids,
     conditions_summary,
     deadline_text,
@@ -104,6 +116,7 @@ def test_footer_reports_counts_and_source_health():
         name=SourceName.sbb, ok=False, error="SBB zamanında yanıt vermedi.", last_success=NOW
     )
     result = _result(None, unknown_place_count=3, open_to_all_departments_count=6, sources=[status])
+    result = result.model_copy(update={"total": 12})
     text = render_search(search_output(result, NOW))
     assert "İli belirsiz 3 ilan" in text
     assert "Her bölüme açık 6 ilan daha" in text
@@ -207,3 +220,46 @@ def test_long_text_is_cut_between_words():
     assert short("birinci ikinci üçüncü", 14) == "birinci…"
     assert short("birinci ikinci üçüncü", 16) == "birinci ikinci…"
     assert short("a" * 30, 10) == "a" * 9 + "…"
+
+
+@pytest.mark.parametrize("kind", list(ConditionKind))
+def test_an_unclear_condition_is_said_in_turkish(kind):
+    value = ConditionValue(options=[UNCLEAR])
+    text = conditions_summary([Condition(kind=kind, value=value)])
+    assert "unclear" not in text
+    if kind == ConditionKind.kpss:
+        assert text == "Şartlar: KPSS şartı belirsiz"
+
+
+def test_every_stored_code_has_a_turkish_label():
+    codes = [
+        *EducationLevel,
+        *JobType,
+        *InstitutionType,
+        *ApplicationMethod,
+        *SourceName,
+        *Status,
+        *get_args(Gender),
+        *get_args(MilitaryStatus),
+        *get_args(QuotaType),
+        *get_args(Duration),
+        "sayisal",
+        "sozel",
+        "esit_agirlik",
+    ]
+    assert [str(c) for c in codes if str(c) not in VALUE_LABELS] == []
+
+
+def test_a_short_main_list_points_at_the_other_sections_first():
+    empty = SearchResult(nationwide_count=1, unknown_deadline_count=2)
+    text = render_search(search_output(empty, NOW))
+    head = text.split("\n\n")[0]
+    assert "Ana listede 0 ilan" in head and "mutlaka" in head
+    assert "Türkiye geneli ilanlar: 1 (section=nationwide)" in head
+    assert "Son günü okunamayan ilanlar: 2 (section=unknown_deadline)" in head
+    assert "açık ilan bulunamadı" not in text
+    assert text.count("section=nationwide") == 1
+
+    plenty = _result(None, nationwide_count=1).model_copy(update={"total": 12})
+    text = render_search(search_output(plenty, NOW))
+    assert "Ana listede" not in text and "Türkiye geneli 1 ilan var" in text

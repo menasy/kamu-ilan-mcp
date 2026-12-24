@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 
 from pydantic import BaseModel, Field
 
+from .conditions import UNCLEAR
 from .models import (
     ISTANBUL,
     Condition,
@@ -110,6 +111,9 @@ VALUE_LABELS = {
     "lisans": "lisans",
     "yuksek_lisans": "yüksek lisans",
     "doktora": "doktora",
+    "sayisal": "sayısal",
+    "sozel": "sözel",
+    "esit_agirlik": "eşit ağırlık",
     "female": "kadın",
     "male": "erkek",
     "daimi": "daimi",
@@ -318,6 +322,8 @@ def _capital(text: str) -> str:
 def _condition_piece(condition: Condition) -> str | None:
     value = condition.value
     kind = condition.kind
+    if value.options == [UNCLEAR]:
+        return f"{CONDITION_LABELS[kind]} şartı belirsiz"
     if kind == ConditionKind.education:
         return _capital("/".join(value_label(x.value) for x in value.levels))
     if kind == ConditionKind.kpss:
@@ -544,15 +550,16 @@ _ADD_PROFILE = {
 }
 
 
-def _footer(result: SearchResult, now: datetime) -> list[str]:
-    lines = []
-    shown = sum(len(g.items) for g in result.groups)
-    if result.total > shown:
-        first = result.offset + 1
-        last = result.offset + shown
-        lines.append(f"Toplam {result.total} ilan; {first}-{last} arası gösterildi.")
-    if result.section == "main":
-        for count, text, section in (
+_SHORT_MAIN = 5  # a main list shorter than this must not be read as "nothing else"
+
+
+def _other_sections(result: SearchResult) -> list[tuple[int, str, str]]:
+    """(count, footer wording, section) of the ads listed apart from the main list."""
+    if result.section != "main":
+        return []
+    return [
+        found
+        for found in (
             (result.nationwide_count, "Türkiye geneli {} ilan var", "nationwide"),
             (result.unknown_place_count, "İli belirsiz {} ilan var", "unknown_place"),
             (
@@ -561,9 +568,34 @@ def _footer(result: SearchResult, now: datetime) -> list[str]:
                 "open_to_all",
             ),
             (result.unknown_deadline_count, "Son günü okunamayan {} ilan var", "unknown_deadline"),
-        ):
-            if count:
-                lines.append(f"{text.format(count)} (section={section}).")
+        )
+        if found[0]
+    ]
+
+
+def _sections_notice(result: SearchResult) -> str | None:
+    found = _other_sections(result)
+    if not found or result.total >= _SHORT_MAIN:
+        return None
+    listed = "; ".join(
+        f"{SECTION_LABELS[section]}: {count} (section={section})" for count, _, section in found
+    )
+    return (
+        f"DİKKAT: Ana listede {result.total} ilan var, ama başka bölümlerde de ilan var. "
+        f"Kullanıcıya sayılarıyla mutlaka söyleyin. {listed}."
+    )
+
+
+def _footer(result: SearchResult, now: datetime) -> list[str]:
+    lines = []
+    shown = sum(len(g.items) for g in result.groups)
+    if result.total > shown:
+        first = result.offset + 1
+        last = result.offset + shown
+        lines.append(f"Toplam {result.total} ilan; {first}-{last} arası gösterildi.")
+    if not _sections_notice(result):
+        for count, text, section in _other_sections(result):
+            lines.append(f"{text.format(count)} (section={section}).")
     if result.not_eligible_hidden:
         lines.append(
             f"Şartlarınıza uymayan {result.not_eligible_hidden} ilan gösterilmedi "
@@ -595,8 +627,12 @@ def search_output(result: SearchResult, now: datetime) -> SearchOut:
         summary = ", ".join(f"{n} {label.lower()}" for label, n in counts.items())
         groups.append(GroupOut(goal=short(group.goal_name, 80), summary=summary, items=items))
     message = result.message
+    notice = _sections_notice(result)
     if not groups and not message:
-        message = _unreadable(result.sources, now) or "Bu ölçütlere uyan açık ilan bulunamadı."
+        message = _unreadable(result.sources, now) or (
+            None if notice else "Bu ölçütlere uyan açık ilan bulunamadı."
+        )
+    message = "\n".join(x for x in (message, notice) if x) or None
     return SearchOut(
         message=message,
         section=SECTION_LABELS.get(result.section),

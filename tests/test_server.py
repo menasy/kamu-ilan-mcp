@@ -1025,3 +1025,45 @@ def test_a_reason_names_the_copy_still_to_answer_and_is_listed_once():
         ("Profil eksik.", []),
     ]
     assert reason_lines(reasons[:1], clauses, [set()]) == [("Belirsiz.", ["c4"])]
+
+
+async def test_instructions_cover_what_assistants_got_wrong(ctx):
+    async with Client(ctx.server) as client:
+        text = " ".join(client.instructions.split())
+        tools = {t.name: t.description for t in (await client.list_tools()).tools}
+    for rule in (
+        "only when a tool returned it for that exact position",
+        "not evaluated",
+        "only ids that appear in your reply",
+        "counts of ads in other sections",
+        "exact profile values and every filter of each goal",
+        "facts",
+    ):
+        assert rule in text, rule
+    assert "only ids that appear in your reply" in " ".join(tools["kamu_mark_seen"].split())
+
+
+async def test_mark_seen_names_what_it_marked(ctx):
+    jobs = [ctx.add(f"k{n}") for n in range(12)]
+    async with Client(ctx.server) as client:
+        one = await call(client, "kamu_mark_seen", ids=[jobs[0].positions[0].id])
+        many = await call(client, "kamu_mark_seen", ids=[j.id for j in jobs])
+    assert "k0 Belediyesi — Temizlik görevlisi" in text_of(one)
+    assert text_of(many).count("Belediyesi —") == 10
+    assert "… 2 ilan daha" in text_of(many)
+
+
+async def test_search_points_at_a_nationwide_ad_when_the_main_list_is_empty(ctx):
+    job = ctx.add("genel")
+    position = job.positions[0].model_copy(update={"places": PlaceSet(nationwide=True)})
+    wide = job.model_copy(update={"positions": [position], "fingerprint": "wide"})
+    ctx.store.upsert_jobs(job.source, [wide], False, NOW)
+    filters = [{"field": "province", "values": ["Ankara"]}]
+    async with Client(ctx.server) as client:
+        found = await call(client, "kamu_search_jobs", filters=filters)
+        await call(client, "kamu_mark_seen", ids=[job.id])
+        new = await call(client, "kamu_search_jobs", filters=filters, only_new=True)
+    head = text_of(found).split("\n\n")[0]
+    assert "Türkiye geneli ilanlar: 1 (section=nationwide)" in head
+    # What was already shown is not announced again as new.
+    assert "section=nationwide" not in text_of(new)

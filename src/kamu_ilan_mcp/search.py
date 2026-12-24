@@ -661,6 +661,12 @@ def search(
         entries = [e for e in entries if not e.job.ids & seen]
         offset = 0
     listed = {e.job.merged.id for e in entries}
+
+    def apart(name: str) -> int:
+        """Ads counted outside the main list; only unseen ones when asked for new."""
+        found = buckets[name].values()
+        return sum(1 for e in found if not (only_new and e.job.ids & seen))
+
     ordered = _cluster(entries)
 
     size = min(limit or active[0].limit, MAX_LIMIT)
@@ -737,10 +743,10 @@ def search(
         total=len(ordered),
         has_more=end < len(ordered),
         next_offset=end if end < len(ordered) and not only_new else None,
-        unknown_place_count=len(buckets["unknown_place"]),
-        nationwide_count=len(buckets["nationwide"]),
-        unknown_deadline_count=len(buckets["unknown_deadline"]),
-        open_to_all_departments_count=len(buckets["open_to_all"]),
+        unknown_place_count=apart("unknown_place"),
+        nationwide_count=apart("nationwide"),
+        unknown_deadline_count=apart("unknown_deadline"),
+        open_to_all_departments_count=apart("open_to_all"),
         unknown_filter_counts=unknown,
         most_restrictive_filter=restrictive,
         sources=list(sources),
