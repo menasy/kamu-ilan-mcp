@@ -41,6 +41,7 @@ SOURCE_LABELS = {
     SourceName.sbb: "SBB Kamu İlan",
     SourceName.kariyer_kapisi: "Kariyer Kapısı",
     SourceName.kamu_ik: "Kamu İK",
+    SourceName.osym: "ÖSYM",
 }
 TRACK_LABELS = {
     TrackState.saved: "Kaydedildi",

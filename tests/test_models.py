@@ -30,7 +30,7 @@ from kamu_ilan_mcp.sources.base import JobRef, SourceError
 
 
 def test_enum_values_are_stable() -> None:
-    assert [s.value for s in SourceName] == ["sbb", "kariyer_kapisi", "kamu_ik"]
+    assert [s.value for s in SourceName] == ["sbb", "kariyer_kapisi", "kamu_ik", "osym"]
     assert [v.value for v in Verdict] == ["met", "not_met", "unknown", "not_a_condition"]
     assert [s.value for s in Status] == ["eligible", "maybe", "not_eligible"]
     assert [e.value for e in EducationLevel] == [

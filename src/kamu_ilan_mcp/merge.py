@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from .models import (
     ISTANBUL,
+    ApplicationMethod,
     Conflict,
     Job,
     JobType,
@@ -42,7 +43,12 @@ from .text import fold
 
 log = logging.getLogger(__name__)
 
-_PRIORITY = {SourceName.kariyer_kapisi: 0, SourceName.sbb: 1, SourceName.kamu_ik: 2}
+_PRIORITY = {
+    SourceName.osym: 0,  # the tables themselves; other sources only announce them
+    SourceName.kariyer_kapisi: 1,
+    SourceName.sbb: 2,
+    SourceName.kamu_ik: 3,
+}
 
 # --- institutions ------------------------------------------------------------
 
@@ -264,8 +270,35 @@ def _differ(a: _Facts, b: _Facts) -> bool:
     return bool(a.kinds and b.kinds and not a.kinds & b.kinds)
 
 
+_STATED_ROUND = re.compile(r"\b(20\d\d)\s?[/-]\s?(\d{1,2})\b")
+
+
+def _announces(tables: _Facts, other: _Facts) -> bool:
+    """An empty announcement of one institution's posts in ÖSYM's tables.
+
+    Only the institution and the round may prove it: the round by its preference
+    days, and by the title when the title names one.
+    """
+    job, round_ = other.job, tables.job.code_round
+    if job.source != SourceName.kariyer_kapisi or job.text_status == "ok" or job.text:
+        return False
+    if ApplicationMethod.osym not in job.application_methods or round_ is None:
+        return False
+    if tables.institution != other.institution or not _same_area(tables, other):
+        return False
+    if tables.closes_on is None or tables.closes_on != other.closes_on:
+        return False
+    if tables.job.opens_at is None or job.opens_at is None:
+        return False
+    if job.opens_at.astimezone(ISTANBUL).date() < tables.job.opens_at.astimezone(ISTANBUL).date():
+        return False
+    return all(f"KPSS-{year}/{int(n)}" == round_ for year, n in _STATED_ROUND.findall(job.title))
+
+
 def _fits(a: _Facts, b: _Facts) -> bool:
     """Enough agreement to call two sources' records one announcement."""
+    if SourceName.osym in (a.job.source, b.job.source):
+        return False  # joined by institution and round only, see _join_announcements
     if a.closes_on is None or a.closes_on != b.closes_on:
         return False
     if not _employers_fit(a, b) or _contradicts(a, b):
@@ -419,6 +452,24 @@ def _join(groups: list[_Group]) -> list[_Group]:
     return joined
 
 
+def _join_announcements(groups: list[_Group]) -> list[_Group]:
+    """Give ÖSYM's table rows the announcement that only says they exist.
+
+    Only one announcement per institution is taken: with two, neither is proven.
+    """
+    tables = [g for g in groups if SourceName.osym in g.sources]
+    alone = [g for g in groups if len(g.members) == 1 and SourceName.osym not in g.sources]
+    taken: set[int] = set()
+    for table in tables:
+        found = [g for g in alone if _announces(table.members[0], g.members[0])]
+        if len(found) == 1 and id(found[0]) not in taken:
+            table.ids += found[0].ids
+            table.members += found[0].members
+            table.notices += found[0].notices
+            taken.add(id(found[0]))
+    return [g for g in groups if id(g) not in taken]
+
+
 def _can_be_part(group: _Group, part: _Facts) -> bool:
     for member in group.members:
         if member.closes_on is None or member.closes_on != part.closes_on:
@@ -444,7 +495,8 @@ def _join_parts(groups: list[_Group]) -> list[_Group]:
     official = [
         g
         for g in groups
-        if SourceName.kamu_ik not in g.sources and any(m.count is not None for m in g.members)
+        if not g.sources & {SourceName.kamu_ik, SourceName.osym}
+        and any(m.count is not None for m in g.members)
     ]
     loose = [g for g in groups if g.sources == {SourceName.kamu_ik} and len(g.members) == 1]
     owners = [[g for g in official if _can_be_part(g, part.members[0])] for part in loose]
@@ -684,7 +736,7 @@ def merge_jobs(
             groups.append(known[root])
         known[root].members.append(facts[job.id])
 
-    groups = _join_parts(_join(groups))
+    groups = _join_announcements(_join_parts(_join(groups)))
     loose: list[Job] = []
     own: list[Job] = []  # partial cancellations listed as jobs of their own
     for notice in notices:

@@ -744,6 +744,7 @@ async def test_status_lists_every_source(make: Callable[..., SyncService]) -> No
         (SBB, True, None),
         (KK, False, None),
         (KIK, False, None),
+        (SourceName.osym, False, None),
     ]
     await service.refresh()
     status = status_of(service, SBB)

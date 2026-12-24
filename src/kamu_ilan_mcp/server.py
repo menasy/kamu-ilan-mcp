@@ -101,6 +101,7 @@ from .search import (
 from .sources.base import Source
 from .sources.kamu_ik import KamuIK
 from .sources.kariyer_kapisi import KariyerKapisi
+from .sources.osym import OSYM
 from .sources.sbb import SBB
 from .store import Store, default_db_path
 from .sync import STALE_AFTER, SyncService
@@ -1767,7 +1768,7 @@ async def _run() -> None:
     store = Store(default_db_path())
     try:
         async with PoliteClient() as client:
-            sources: list[Source] = [KariyerKapisi(client), SBB(client)]
+            sources: list[Source] = [KariyerKapisi(client), SBB(client), OSYM(client, store)]
             if os.environ.get("KAMU_ILAN_DISABLE_KAMU_IK") != "1":
                 sources.append(KamuIK(client))
             await serve(store, sources)

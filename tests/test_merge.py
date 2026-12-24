@@ -14,6 +14,7 @@ from kamu_ilan_mcp.merge import (
 )
 from kamu_ilan_mcp.models import (
     ISTANBUL,
+    ApplicationMethod,
     Job,
     JobType,
     MergedJob,
@@ -945,3 +946,59 @@ def test_a_ministry_unit_record_joins_the_whole_official_pair() -> None:
         KIK, "c", f"{name} Sağlık Bilgi Sistemleri", "9 alım", positions=["Yazılım Uzmanı"], count=9
     )
     assert together(kk, sbb, kik)
+
+
+# --- ÖSYM central placement --------------------------------------------------
+
+TUIK = "TÜRKİYE İSTATİSTİK KURUMU BAŞKANLIĞI"
+
+
+def placement() -> Job:
+    found = job(SourceName.osym, "2026-2-a", TUIK, "KPSS-2026/2 merkezî yerleştirme", day=24)
+    positions = [found.positions[0].model_copy(update={"count": 3, "title": "İstatistikçi"})]
+    return found.model_copy(
+        update={"code_round": "KPSS-2026/2", "opens_at": at(17, 14, 45), "positions": positions}
+    )
+
+
+def announcement(
+    title: str = "TÜİK - ÖSYM MERKEZİ YERLEŞTİRME DUYURUSU",
+    institution: str = "TÜRKİYE İSTATİSTİK KURUMU (TÜİK)",
+    source: SourceName = KK,
+    **changes: object,
+) -> Job:
+    found = job(source, "duyuru", institution, title, day=24)
+    update: dict[str, object] = {
+        "application_methods": [ApplicationMethod.osym],
+        "text_status": "missing",
+        "opens_at": at(17, 10, 0),
+    }
+    return found.model_copy(update=update | changes)
+
+
+def test_an_empty_announcement_joins_the_tables_of_its_institution_and_round() -> None:
+    merged = merge_jobs([announcement(closes_at=at(24, 23, 0)), placement()])
+    assert len(merged) == 1
+    assert merged[0].primary.source == SourceName.osym
+    assert {j.source for j in merged[0].sources} == {SourceName.osym, KK}
+    assert job_view(merged[0]).job.positions[0].title == "İstatistikçi"
+    named = announcement("TÜİK KPSS-2026/2 merkezi yerleştirme")
+    assert len(merge_jobs([placement(), named])) == 1
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        announcement("TÜİK KPSS 2026/1 merkezi yerleştirme"),
+        announcement(institution="ET VE SÜT KURUMU GENEL MÜDÜRLÜĞÜ"),
+        announcement(closes_at=at(31)),
+        announcement(opens_at=at(10)),
+        announcement(opens_at=None),
+        announcement(text_status="ok", text="Sınavla personel alınacaktır."),
+        announcement(application_methods=[]),
+        announcement(source=KIK),
+    ],
+    ids=["round", "institution", "closing", "opening", "undated", "text", "method", "kamu_ik"],
+)
+def test_nothing_else_joins_the_tables_without_proof(other: Job) -> None:
+    assert len(merge_jobs([placement(), other])) == 2

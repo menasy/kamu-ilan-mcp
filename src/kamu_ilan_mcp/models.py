@@ -34,6 +34,7 @@ class SourceName(StrEnum):
     sbb = "sbb"
     kariyer_kapisi = "kariyer_kapisi"
     kamu_ik = "kamu_ik"
+    osym = "osym"  # central placement tables
 
 
 class EducationLevel(StrEnum):
@@ -319,7 +320,7 @@ _DIGIT_RUN = re.compile(r"\d(?:[\s.\-\u2010-\u2015\u2212]*\d)*")
 _PHONE = re.compile(r"(?:00)?90[2-5]\d{9}")  # a Turkish number with its country code
 # Ids of announcements and positions, which may hold long rows of digits.
 _ANNOUNCEMENT_ID = re.compile(
-    r"\b(?:sbb:[0-9a-f]{16}|kamu_ik:[0-9a-f]{10}"
+    r"\b(?:sbb:[0-9a-f]{16}|kamu_ik:[0-9a-f]{10}|(?:osym:)?20\d\d-\d{1,2}-[0-9a-f]{10}"
     r"|(?:kariyer_kapisi:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
     re.IGNORECASE,
 )
