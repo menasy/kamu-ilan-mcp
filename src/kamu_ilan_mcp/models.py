@@ -578,6 +578,8 @@ class SearchItem(BaseModel):
     is_new: bool = False
     tracking: TrackState | None = None
     notes: list[str] = Field(default_factory=list)  # Turkish, user-visible
+    # Position ids whose content (all or part) is not the official announcement's.
+    details_from: dict[str, SourceName] = Field(default_factory=dict)
 
 
 class SearchGroup(BaseModel):
@@ -606,3 +608,9 @@ class SearchResult(BaseModel):
     sources: list[SourceStatus] = Field(default_factory=list)
     first_sync_running: bool = False
     message: str | None = None  # Turkish, user-visible
+    section: str = "main"
+    offset: int = 0
+    not_eligible_hidden: int = 0
+    tracked_change_count: int = 0
+    missing_profile_fields: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)  # Turkish, user-visible

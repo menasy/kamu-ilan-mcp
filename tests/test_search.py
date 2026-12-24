@@ -1,0 +1,290 @@
+from datetime import date, datetime, time, timedelta
+
+import pytest
+
+from kamu_ilan_mcp.models import (
+    ISTANBUL,
+    Education,
+    EducationLevel,
+    Filter,
+    Goal,
+    Job,
+    PlaceSet,
+    Position,
+    Profile,
+    SourceName,
+    SourceStatus,
+    TrackState,
+    job_id,
+    position_id,
+)
+from kamu_ilan_mcp.search import evaluate, search, tracked_changes
+from kamu_ilan_mcp.store import Store
+from kamu_ilan_mcp.text import split_clauses
+
+NOW = datetime(2026, 12, 24, 12, 0, tzinfo=ISTANBUL)
+
+
+def _end(day: date) -> datetime:
+    return datetime.combine(day, time(23, 59, 59), ISTANBUL)
+
+
+def make(
+    key: str,
+    *,
+    institution: str = "",
+    title: str = "Temizlik görevlisi",
+    province: str | None = "Ankara",
+    closes: date | None = date(2027, 1, 7),
+    text: str = "1. Lise mezunu olmak.",
+    source: SourceName = SourceName.kariyer_kapisi,
+    **extra: object,
+) -> Job:
+    ident = job_id(source, key)
+    places = PlaceSet(provinces={province}) if province else PlaceSet(unknown=True)
+    return Job(
+        id=ident,
+        source=source,
+        source_key=key,
+        institution=institution or f"{key} Belediyesi",
+        title=title,
+        closes_at=None if closes is None else _end(closes),
+        official_url=f"https://kariyerkapisi.gov.tr/IlanDetay?i={key}",
+        text=text,
+        clauses=split_clauses(text),
+        positions=[Position(id=position_id(ident, 1), title=title, places=places, text=text)],
+        fingerprint=key,
+    ).model_copy(update=extra)
+
+
+@pytest.fixture
+def store(tmp_path):
+    found = Store(tmp_path / "kamu.sqlite3")
+    yield found
+    found.close()
+
+
+def save(store: Store, *jobs: Job) -> None:
+    for job in jobs:
+        store.upsert_jobs(job.source, [job], False, NOW)
+
+
+def keys(result) -> list[str]:
+    return [item.job.primary.source_key for group in result.groups for item in group.items]
+
+
+ALL = Goal(name="Hepsi")
+
+
+def test_expired_is_absent_and_today_without_time_stays_until_midnight(store):
+    save(
+        store,
+        make("dun", closes=date(2026, 12, 23)),
+        make("bugun", closes=date(2026, 12, 24)),
+        make("saatli", closes=None).model_copy(
+            update={"closes_at": NOW - timedelta(minutes=1), "close_time_known": True}
+        ),
+    )
+    assert keys(search(store, [ALL], NOW)) == ["bugun"]
+    late = NOW.replace(hour=23, minute=59)
+    assert keys(search(store, [ALL], late)) == ["bugun"]
+    assert keys(search(store, [ALL], NOW + timedelta(days=1))) == []
+
+
+def test_cancelled_is_absent(store):
+    save(store, make("iptal", cancelled=True), make("acik"))
+    assert keys(search(store, [ALL], NOW)) == ["acik"]
+
+
+def test_unknown_deadline_is_counted_and_listed_apart(store):
+    save(store, make("tarihsiz", closes=None), make("acik"))
+    result = search(store, [ALL], NOW)
+    assert keys(result) == ["acik"]
+    assert result.unknown_deadline_count == 1
+    assert keys(search(store, [ALL], NOW, section="unknown_deadline")) == ["tarihsiz"]
+
+
+def test_one_job_in_two_goals_is_listed_once_with_both_names(store):
+    save(store, make("a"))
+    first = Goal(name="Temizlik", filters=[Filter(field="occupation", values=["temizlik"])])
+    second = Goal(name="Ankara", filters=[Filter(field="province", values=["Ankara"])])
+    result = search(store, [first, second], NOW)
+    assert result.total == 1
+    assert keys(result) == ["a"]
+    assert result.groups[0].items[0].goal_names == ["Temizlik", "Ankara"]
+
+
+def test_temporary_filter_replaces_the_same_field_and_is_not_saved(store):
+    save(store, make("ankara"), make("izmir", province="İzmir"))
+    goal = Goal(name="Ankara", filters=[Filter(field="province", values=["Ankara"])])
+    store.save_goal(goal)
+    extra = [Filter(field="province", values=["İzmir"])]
+    assert keys(search(store, store.list_goals(), NOW, temporary_filters=extra)) == ["izmir"]
+    assert store.list_goals() == [goal]
+    cleared = [Filter(field="province", values=[])]
+    assert search(store, [goal], NOW, temporary_filters=cleared).total == 2
+
+
+def test_pages_have_no_repeats_or_gaps(store):
+    save(store, *[make(f"k{n:02}", closes=date(2027, 1, 1 + n % 3)) for n in range(25)])
+    seen: list[str] = []
+    offset = 0
+    while True:
+        result = search(store, [ALL], NOW, offset=offset)
+        seen += keys(result)
+        if not result.has_more:
+            break
+        offset = result.next_offset
+    assert result.total == 25
+    assert len(seen) == len(set(seen)) == 25
+
+
+def test_only_new_keeps_the_unshown_eleventh_job(store):
+    save(store, *[make(f"k{n:02}") for n in range(11)])
+    first = search(store, [ALL], NOW)
+    assert len(keys(first)) == 10
+    store.mark_seen([item.job.id for item in first.groups[0].items], NOW)
+    again = search(store, [ALL], NOW, only_new=True)
+    assert keys(again) == ["k10"]
+
+
+def test_ignored_job_disappears(store):
+    save(store, make("a"), make("b"))
+    store.set_tracking(job_id(SourceName.kariyer_kapisi, "a"), TrackState.ignored, "", NOW)
+    assert keys(search(store, [ALL], NOW)) == ["b"]
+
+
+def test_empty_profile_gives_conditions_and_no_status(store):
+    save(store, make("a"))
+    position = search(store, [ALL], NOW).groups[0].items[0].positions[0]
+    assert position.eligibility is None
+    assert position.conditions
+
+
+def test_not_eligible_is_hidden_unless_asked(store):
+    save(store, make("a", text="1. En az lisans mezunu olmak."), make("b"))
+    store.save_profile(Profile(educations=[Education(level=EducationLevel.lise)]))
+    result = search(store, [ALL], NOW)
+    assert keys(result) == ["b"]
+    assert result.not_eligible_hidden == 1
+    shown = Goal(name="Hepsi", show_not_eligible=True)
+    assert set(keys(search(store, [shown], NOW))) == {"a", "b"}
+    asked = Goal(name="x", filters=[Filter(field="status", values=["Uygun değil"])])
+    assert keys(search(store, [asked], NOW)) == ["a"]
+
+
+def test_first_sync_is_reported_with_progress(store):
+    status = SourceStatus(name=SourceName.sbb, refreshing=True, unread=30, total=10)
+    result = search(store, [ALL], NOW, sources=[status])
+    assert result.first_sync_running
+    assert "İlanlar ilk kez indiriliyor" in result.message
+    assert "30" in result.message
+
+
+def test_department_goal_lists_open_to_all_apart(store):
+    department = "Muhasebe ve Vergi Uygulamaları"
+    save(
+        store,
+        make("bolum", text=f"1. {department} programından mezun olmak."),
+        make("herkes", text="1. Herhangi bir ön lisans programından mezun olmak."),
+    )
+    store.save_profile(
+        Profile(educations=[Education(level=EducationLevel.onlisans, department=department)])
+    )
+    goal = Goal(name="Bölüm", filters=[Filter(field="department", values=[department])])
+    result = search(store, [goal], NOW)
+    assert keys(result) == ["bolum"]
+    assert result.open_to_all_departments_count == 1
+    assert keys(search(store, [goal], NOW, section="open_to_all")) == ["herkes"]
+
+
+def test_nationwide_and_unknown_place_are_listed_apart(store):
+    save(store, make("yersiz", province=None), make("ankara"))
+    goal = Goal(name="Ankara", filters=[Filter(field="province", values=["Ankara"])])
+    result = search(store, [goal], NOW)
+    assert keys(result) == ["ankara"]
+    assert result.unknown_place_count == 1
+    assert keys(search(store, [goal], NOW, section="unknown_place")) == ["yersiz"]
+
+
+def test_zero_result_names_the_most_restrictive_filter(store):
+    save(store, make("a"), make("b"))
+    goal = Goal(
+        name="Dar",
+        filters=[
+            Filter(field="province", values=["Ankara"]),
+            Filter(field="occupation", values=["şoför"]),
+        ],
+    )
+    result = search(store, [goal], NOW)
+    assert result.total == 0
+    assert result.most_restrictive_filter.filter.field == "occupation"
+    assert result.most_restrictive_filter.restores == 2
+
+
+def test_possible_duplicates_sit_together_with_a_note(store):
+    official = make("x", institution="Ankara Belediyesi", title="5 temizlik personeli")
+    other = make(
+        "y",
+        institution="Ankara Belediyesi",
+        title="8 temizlik personeli",
+        source=SourceName.sbb,
+    )
+    save(store, official, make("m", closes=date(2027, 1, 1)), other)
+    result = search(store, [ALL], NOW)
+    order = keys(result)
+    assert abs(order.index("x") - order.index("y")) == 1
+    noted = [i for i in result.groups[0].items if "Aynı ilan olabilir" in i.notes]
+    assert len(noted) == 2
+
+
+def test_disabled_kamu_ik_is_left_out(store):
+    save(store, make("k", source=SourceName.kamu_ik, text=""), make("a"))
+    result = search(store, [ALL], NOW, exclude={SourceName.kamu_ik})
+    assert keys(result) == ["a"]
+
+
+def test_kamu_ik_only_job_is_at_most_maybe(store):
+    save(store, make("k", source=SourceName.kamu_ik, text=""))
+    store.save_profile(Profile(educations=[Education(level=EducationLevel.lise)]))
+    job = store.list_jobs()[0]
+    found = evaluate(store, job, job.positions[0], store.get_profile(), NOW)
+    assert found.status == "maybe"
+
+
+def test_tracked_changes_are_reported_once(store):
+    job = make("a")
+    save(store, job)
+    store.set_tracking(job.id, TrackState.applied, "", NOW)
+    assert tracked_changes(store, NOW) == []
+    save(store, job.model_copy(update={"closes_at": _end(date(2027, 1, 20))}))
+    (change,) = tracked_changes(store, NOW)
+    assert change.kind == "deadline_moved"
+    assert change.new_deadline == _end(date(2027, 1, 20))
+    assert tracked_changes(store, NOW) == []
+    save(store, job.model_copy(update={"closes_at": change.new_deadline, "cancelled": True}))
+    assert [c.kind for c in tracked_changes(store, NOW)] == ["cancelled"]
+
+
+def test_applied_expired_job_stays_tracked(store):
+    job = make("a", closes=date(2026, 12, 25))
+    save(store, job)
+    store.set_tracking(job.id, TrackState.applied, "", NOW)
+    later = NOW + timedelta(days=10)
+    assert keys(search(store, [ALL], later)) == []
+    assert [t.job_id for t in store.list_tracking()] == [job.id]
+
+
+def test_zero_result_suggests_a_side_filter_before_what_is_searched(store):
+    others = [make(k, title="Şoför", province="İzmir") for k in "bc"]
+    save(store, make("a"), *others)
+    goal = Goal(
+        name="Dar",
+        filters=[
+            Filter(field="occupation", values=["temizlik"]),
+            Filter(field="province", values=["İzmir"]),
+        ],
+    )
+    result = search(store, [goal], NOW)
+    assert result.total == 0
+    assert result.most_restrictive_filter.filter.field == "province"
