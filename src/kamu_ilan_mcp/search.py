@@ -764,17 +764,17 @@ def search(
 
 
 def _filter_warnings(found: list[tuple[str, str, int]], name_goal: bool) -> list[str]:
-    from .render import FIELD_LABELS
+    from .render import FIELD_LABELS, lower
 
     lines = []
     for goal, name, count in found:
-        label = FIELD_LABELS.get(name, name).lower()
         prefix = f"{goal} – " if name_goal else ""
-        lines.append(
-            f"{prefix}{count} kadroda {label} bilgisi yazmıyor; "
-            "bunları da görmek isterseniz söyleyin."
-        )
-    return lines
+        if name == "text":
+            why = "ilan metni okunamadığı için kelime aranamadı"
+        else:
+            why = f"{lower(FIELD_LABELS.get(name, name))} bilgisi yazmıyor"
+        lines.append(f"{prefix}{count} kadroda {why}; bunları da görmek isterseniz söyleyin.")
+    return list(dict.fromkeys(lines))
 
 
 # --- tracking ----------------------------------------------------------------

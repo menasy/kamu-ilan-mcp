@@ -298,6 +298,7 @@ class PositionOut(BaseModel):
     facts: str
     text_version: str | None = None  # None: nothing to review
     status: str | None = None
+    status_note: str | None = None  # why the status is not yet an evaluation
     reasons: list[str] = Field(default_factory=list)
     answer_ids: str = ""
     structured: str | None = None
@@ -687,6 +688,23 @@ def reason_lines(
     return list(found.items())
 
 
+_NOT_EVALUATED = "cümleler henüz değerlendirilmedi"
+
+
+def _once_per_job(notes: list[str], positions: list["PositionOut"]) -> list[str]:
+    """A source warning the job's notes carry is not repeated under its positions.
+
+    Where a position says no review is possible, that line stays and the note goes.
+    """
+    for prefix in ("Resmî ilan metni okunamadı", "Yalnız Kamu İK"):
+        if any(_NO_TEXT in p.reasons for p in positions) and prefix.startswith("Resmî"):
+            notes = [n for n in notes if not n.startswith(prefix)]
+        elif any(n.startswith(prefix) for n in notes):
+            for p in positions:
+                p.reasons = [r for r in p.reasons if not r.startswith(prefix)]
+    return list(dict.fromkeys(notes))
+
+
 def _listed(lines: Sequence[str]) -> list[str]:
     """The first reasons and how many are left out."""
     left = len(lines) - _MAX_REASONS
@@ -722,7 +740,8 @@ def _render_jobs(out: JobsOut) -> str:
             if p.text_version:
                 lines.append(f"  text_version: {p.text_version}")
             if p.status:
-                lines.append(f"  Durum: {p.status}")
+                note = f" ({p.status_note})" if p.status_note else ""
+                lines.append(f"  Durum: {p.status}{note}")
             if p.goal_note:
                 lines.append(f"  {p.goal_note}")
             lines += [f"  - {reason}" for reason in p.reasons]
@@ -1273,12 +1292,16 @@ def create_server(
                     reasons = _listed(
                         [r + (f" (cümle {', '.join(ids)})" if ids else "") for r, ids in cited]
                     )
+                readable = bool(job.clauses or position.clauses)
+                status_note = None
+                if readable and needed and found and found.status == Status.maybe:
+                    status_note = _NOT_EVALUATED
+                    reasons = [r for r in reasons if not r.startswith("Şart cümleleri henüz")]
                 places = sorted(position.places.provinces)
                 facts = [
                     ", ".join(short(x, 30) for x in places[:5]) or None,
                     f"{position.count} kişi" if position.count else None,
                 ]
-                readable = bool(job.clauses or position.clauses)
                 if not readable:
                     unusable = ("Resmî ilan metni okunamadı", "Şart cümleleri henüz")
                     reasons = [r for r in reasons if not r.startswith(unusable)] + [_NO_TEXT]
@@ -1289,6 +1312,7 @@ def create_server(
                         facts=" · ".join(x for x in facts if x) or "il/sayı belirtilmemiş",
                         text_version=text_version_of(job, position) if readable else None,
                         status=closed or (STATUS_LABELS[found.status] if found else None),
+                        status_note=status_note,
                         reasons=reasons,
                         answer_ids=compress_ids(needed) if found else "",
                         structured=_details(position),
@@ -1305,6 +1329,7 @@ def create_server(
             header += f"\nKaynak: {SOURCE_LABELS[job.source]} {link}\n{deadline_text(job, now)}"
             borrowed_any = any(b for _, b in rows) and job.source != SourceName.kamu_ik
             notes = _job_notes(owner, borrowed_any, now, index) if owner else []
+            notes = _once_per_job(notes, positions)
             own = [c for p, _ in rows for c in p.clauses]
             clauses = job.clauses + own
             if include_all:
@@ -1451,9 +1476,11 @@ def create_server(
     @server.tool(
         name="kamu_save_review",
         description="Save your verdict on every sentence in the position's answer_ids in one "
-        "call. clause_ids takes ids and ranges such as c3-c17. reason (Turkish) is required for "
-        "not_met and unknown. unknown: the profile does not say; not_a_condition: only concerns "
-        "other positions. Pass the goal_id that kamu_get_job showed. Returns the final status.",
+        "call; ranges such as c3-c17 work. reason (Turkish) is required for not_met and "
+        "unknown. A conditional rule that cannot apply to this user is met (diplomas from "
+        "abroad, when theirs is domestic); unknown if the profile does not say whether it "
+        "applies. not_a_condition: headings, application procedure, other positions only. "
+        "Pass any goal_id kamu_get_job showed.",
         **_hints("Değerlendirmeyi kaydet", read=False),
     )
     async def kamu_save_review(

@@ -314,6 +314,14 @@ def describe_profile(profile: Profile) -> list[str]:
     ]
 
 
+def lower(text: str) -> str:
+    """Lower case the Turkish way ("İlan" → "ilan"); acronyms such as KPSS stay."""
+    return " ".join(
+        w if len(w) > 1 and w.isupper() else w.replace("I", "ı").replace("İ", "i").lower()
+        for w in text.split(" ")
+    )
+
+
 def _capital(text: str) -> str:
     head = "İ" if text[:1] == "i" else text[:1].upper()
     return head + text[1:]
@@ -467,7 +475,7 @@ def item_output(item: SearchItem, now: datetime) -> ItemOut:
     job = item.job.primary
     counts = [r.position.count for r in item.positions]
     status = best.eligibility.status if best.eligibility else None
-    notes = item.notes[:8] + _conflict_notes(item, now)
+    notes = list(dict.fromkeys(item.notes))[:8] + _conflict_notes(item, now)
     if best.position.id in item.details_from and job.source != SourceName.kamu_ik:
         notes.append("Kadro bilgisi Kamu İK'dan (resmî metin değil)")
     if item.tracking:
@@ -624,7 +632,7 @@ def search_output(result: SearchResult, now: datetime) -> SearchOut:
     for group in result.groups:
         items = [item_output(item, now) for item in group.items]
         counts = Counter(i.status for i in items if i.status)
-        summary = ", ".join(f"{n} {label.lower()}" for label, n in counts.items())
+        summary = ", ".join(f"{n} {lower(label)}" for label, n in counts.items())
         groups.append(GroupOut(goal=short(group.goal_name, 80), summary=summary, items=items))
     message = result.message
     notice = _sections_notice(result)
@@ -661,7 +669,22 @@ def render_item(item: ItemOut, number: int) -> str:
     return "\n".join(lines)
 
 
+# Warnings about a source, not about the person: several items can carry the same one.
+_SOURCE_WARNINGS = ("Resmî ilan metni okunamadı", "Yalnız Kamu İK")
+
+
+def _shared_warnings(out: SearchOut) -> dict[str, list[int]]:
+    """Source warnings two or more items carry, with the numbers of those items."""
+    found: dict[str, list[int]] = {}
+    for number, item in enumerate((i for g in out.groups for i in g.items), 1):
+        for reason in item.reasons:
+            if reason.startswith(_SOURCE_WARNINGS):
+                found.setdefault(reason, []).append(number)
+    return {reason: numbers for reason, numbers in found.items() if len(numbers) > 1}
+
+
 def render_search(out: SearchOut) -> str:
+    shared = _shared_warnings(out)
     blocks = [out.message] if out.message else []
     if out.section:
         blocks.append(out.section)
@@ -671,8 +694,10 @@ def render_search(out: SearchOut) -> str:
         items = []
         for item in group.items:
             number += 1
-            items.append(render_item(item, number))
+            own = [r for r in item.reasons if r not in shared]
+            items.append(render_item(item.model_copy(update={"reasons": own}), number))
         blocks.append("\n".join([head, *items]))
-    if out.footer:
-        blocks.append("\n".join(out.footer))
+    footer = [f"{r} ({', '.join(map(str, n))})" for r, n in shared.items()]
+    if footer := list(dict.fromkeys(footer + out.footer)):
+        blocks.append("\n".join(footer))
     return "\n\n".join(blocks)

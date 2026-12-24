@@ -35,6 +35,7 @@ from .models import (
     Status,
     Verdict,
 )
+from .sanitize import short
 from .store import Store
 from .text import fold, text_version
 
@@ -556,7 +557,10 @@ def final_status(
         if c.verdict == Verdict.unknown and not settled:
             reason = c.reason
             if dismissed:
-                reason += " Bu cümle değerlendirmede doğrulanmadı; resmî ilandan kontrol edin."
+                reason = (
+                    f"{ident} cümlesi (“{short(texts.get(ident, ''), 40)}”) değerlendirmede "
+                    f"doğrulanmadı; resmî ilandan kontrol edin. {reason}"
+                )
             if dismissed or c.condition.value.options == [UNCLEAR]:
                 reason = _quoted(texts, ident, reason)
             (again if c.reason in named else first).append(reason)

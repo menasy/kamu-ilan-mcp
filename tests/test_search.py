@@ -23,7 +23,7 @@ from kamu_ilan_mcp.models import (
     position_id,
 )
 from kamu_ilan_mcp.render import render_search, search_output
-from kamu_ilan_mcp.search import evaluate, search, tracked_changes
+from kamu_ilan_mcp.search import _filter_warnings, evaluate, search, tracked_changes
 from kamu_ilan_mcp.store import Store
 from kamu_ilan_mcp.text import split_clauses
 
@@ -526,3 +526,12 @@ def test_a_review_is_bound_to_the_diploma_choice(store):
     # Choosing every diploma is no choice at all.
     assert profile_hash(profile, [1, 0]) == profile_hash(profile)
     assert profile_hash(profile, [0]) != profile_hash(profile)
+
+
+def test_filter_warnings_are_readable_turkish():
+    lines = _filter_warnings([("A", "text", 3), ("A", "text", 3), ("B", "province", 1)], False)
+    assert lines == [
+        "3 kadroda ilan metni okunamadığı için kelime aranamadı; "
+        "bunları da görmek isterseniz söyleyin.",
+        "1 kadroda il bilgisi yazmıyor; bunları da görmek isterseniz söyleyin.",
+    ]

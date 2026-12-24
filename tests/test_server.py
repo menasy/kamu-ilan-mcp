@@ -894,7 +894,7 @@ async def test_the_tool_list_stays_short_and_explains_the_new_steps(ctx):
     dumped = [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in tools.values()]
     size = len(json.dumps(dumped, ensure_ascii=False, separators=(",", ":")))
     assert len(instructions) < 2500
-    assert size < 17_500
+    assert size < 17_600
     assert "goal_id" in instructions
     assert "goal_id" in tools["kamu_get_job"].description
     assert "goal_id" in tools["kamu_save_review"].description
@@ -1067,3 +1067,36 @@ async def test_search_points_at_a_nationwide_ad_when_the_main_list_is_empty(ctx)
     assert "Türkiye geneli ilanlar: 1 (section=nationwide)" in head
     # What was already shown is not announced again as new.
     assert "section=nationwide" not in text_of(new)
+
+
+async def test_get_job_says_the_sentences_are_not_evaluated_yet(ctx):
+    job = ctx.add("a", "1. Lise mezunu olmak.\n2. Takım çalışmasına yatkın olmak.")
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        before = await call(client, "kamu_get_job", position_ids=[ident])
+        await _review(client, ident, [{"verdict": "met", "clause_ids": ["c2"]}])
+        after = await call(client, "kamu_get_job", position_ids=[ident])
+    assert "Durum: Uygun olabilir (cümleler henüz değerlendirilmedi)" in text_of(before)
+    assert text_of(before).count("değerlendirilmedi") == 1
+    entry = before.structured_content["jobs"][0]["positions"][0]
+    assert entry["status"] == "Uygun olabilir" and entry["status_note"]
+    assert "değerlendirilmedi" not in text_of(after)
+
+
+async def test_a_source_warning_is_written_once_in_job_detail(ctx):
+    unread = ctx.add("a", "", text_status="unreadable")
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        shown = await call(client, "kamu_get_job", position_ids=[unread.positions[0].id])
+    text = text_of(shown)
+    assert text.count("Resmî ilan metni okunamadı") == 1
+    assert "değerlendirme yapılamaz" in text
+
+
+async def test_review_description_says_how_to_answer_conditions_and_headings(ctx):
+    async with Client(ctx.server) as client:
+        tools = {t.name: t.description for t in (await client.list_tools()).tools}
+    text = tools["kamu_save_review"]
+    for rule in ("cannot apply to this user is met", "whether it applies", "headings", "procedure"):
+        assert rule in text, rule

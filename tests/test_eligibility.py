@@ -14,7 +14,11 @@ from kamu_ilan_mcp.eligibility import (
 )
 from kamu_ilan_mcp.models import (
     ISTANBUL,
+    Check,
     ClauseReview,
+    Condition,
+    ConditionKind,
+    ConditionValue,
     Education,
     EducationLevel,
     Job,
@@ -638,3 +642,32 @@ def test_nothing_checked_and_nothing_answered_is_never_eligible(store):
 def test_a_heading_about_evaluation_is_not_read_as_a_refusal():
     job = make(parent="BAŞVURULARIN DEĞERLENDİRİLMESİ VE SONUÇLARIN DUYURULMASI\nMetin.")
     assert "c1" not in review_ids(job)
+
+
+def test_an_unconfirmed_sentence_is_named_with_a_short_quote(store):
+    sentence = "Adayların öğrenim durumu uygun görülen belgelerle ayrıca değerlendirilecek olanlar."
+    job = make(parent=sentence)
+    profile = PROFILE.model_copy(update={"gender": "male"})
+    target = job.positions[0]
+    checks = [
+        Check(
+            condition=Condition(
+                kind=ConditionKind.gender,
+                value=ConditionValue(options=["unclear"]),
+                clause_id="c1",
+            ),
+            verdict=Verdict.unknown,
+            reason="İlanda cinsiyet şartı olabilecek bir ifade var; sunucu bunu çözemedi.",
+        )
+    ]
+    review = Review(
+        position_id=target.id,
+        profile_hash=profile_hash(profile),
+        text_version=text_version_of(job, target),
+        answers=answers(("c1", "not_a_condition")),
+    )
+    found = final_status(job, target, profile, checks, review)
+    assert found.status == Status.maybe
+    reason = next(r for r in found.reasons if "doğrulanmadı" in r)
+    assert reason.startswith("c1 cümlesi (“Adayların öğrenim durumu")
+    assert "…”)" in reason.split(" İlandaki cümle:")[0]

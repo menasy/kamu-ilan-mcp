@@ -37,11 +37,14 @@ from kamu_ilan_mcp.render import (
     SOURCE_END,
     SOURCE_START,
     VALUE_LABELS,
+    GroupOut,
+    SearchOut,
     compress_ids,
     conditions_summary,
     deadline_text,
     describe_filter,
     describe_profile,
+    lower,
     main_reasons,
     render_search,
     search_output,
@@ -263,3 +266,21 @@ def test_a_short_main_list_points_at_the_other_sections_first():
     plenty = _result(None, nationwide_count=1).model_copy(update={"total": 12})
     text = render_search(search_output(plenty, NOW))
     assert "Ana listede" not in text and "Türkiye geneli 1 ilan var" in text
+
+
+def test_lowercasing_keeps_turkish_letters_and_acronyms():
+    assert lower("İlan türü") == "ilan türü"
+    assert lower("Iğdır İkamet") == "ığdır ikamet"
+    assert lower("KPSS taban puanı") == "KPSS taban puanı"
+
+
+def test_a_source_warning_is_written_once_in_a_search_answer():
+    warning = "Resmî ilan metni okunamadı; resmî ilandan kontrol edin."
+    item = search_output(_result(None), NOW).groups[0].items[0]
+    item.reasons = [warning]
+    out = SearchOut(groups=[GroupOut(goal="g", items=[item, item.model_copy()])], total=2)
+    out.footer = ["Aynı satır.", "Aynı satır."]
+    text = render_search(out)
+    assert text.count(warning) == 1 and f"{warning} (1, 2)" in text
+    assert text.count("Aynı satır.") == 1
+    assert out.groups[0].items[0].reasons == [warning]
