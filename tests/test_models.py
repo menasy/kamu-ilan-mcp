@@ -9,6 +9,7 @@ from kamu_ilan_mcp.models import (
     STORED,
     Clause,
     ClauseReview,
+    CodeBook,
     EducationLevel,
     Filter,
     Goal,
@@ -17,6 +18,7 @@ from kamu_ilan_mcp.models import (
     Position,
     PositionDetails,
     Profile,
+    QualificationCode,
     ReviewGroup,
     SourceName,
     Status,
@@ -280,3 +282,40 @@ def test_hostile_text_is_checked_quickly() -> None:
         started = time.process_time()
         refuse_national_id(text)
         assert time.process_time() - started < 1.0, text[:10]
+
+
+# --- qualification codes -----------------------------------------------------
+
+
+def test_a_code_book_keeps_the_meaning_of_each_code_per_round() -> None:
+    code = QualificationCode(
+        code="7302", text="Bakınız: Başvurma Özel Şartları - Şoför", level="ozel"
+    )
+    book = CodeBook(round="KPSS-2026/2", codes={code.code: code})
+    assert CodeBook.model_validate_json(book.model_dump_json()) == book
+    assert code.programs == [] and code.detail == ""
+
+
+def test_positions_jobs_and_profiles_carry_codes() -> None:
+    position = Position(id="osym:x#1", title="Teknisyen")
+    assert position.codes == [] and position.osym_code is None
+    job = Job(
+        id="sbb:x",
+        source=SourceName.sbb,
+        source_key="x",
+        institution="A",
+        title="B",
+        official_url="https://osym.gov.tr/x",
+    )
+    assert job.code_round is None
+    profile = Profile(codes=[" 4001 ", "6506", ""], codes_not_met=["7225"])
+    assert profile.codes == ["4001", "6506"] and profile.codes_not_met == ["7225"]
+    with pytest.raises(ValidationError):
+        Profile(codes=["1"] * 201)
+
+
+def test_filters_accept_the_new_operators_and_a_group() -> None:
+    for op in ("all", "only"):
+        assert Filter(field="code", op=op, values=["6506"], group="a").group == "a"
+    stored = Filter.model_validate({"field": "province", "values": ["Ankara"]})
+    assert stored.group is None

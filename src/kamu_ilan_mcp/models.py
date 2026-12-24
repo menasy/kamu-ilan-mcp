@@ -177,6 +177,8 @@ class Position(BaseModel):
     text: str = ""
     clauses: list[Clause] = Field(default_factory=list)
     structured: PositionDetails = Field(default_factory=PositionDetails)
+    codes: list[str] = Field(default_factory=list)  # ÖSYM qualification codes of the row
+    osym_code: str | None = None  # the code of the row itself, used in preferences
 
 
 class Job(BaseModel):
@@ -202,6 +204,7 @@ class Job(BaseModel):
     text_status: TextStatus = "ok"
     fingerprint: str = ""  # copied from the JobRef that produced this job
     fetched_at: AwareDatetime | None = None  # set by the store when saved
+    code_round: str | None = None  # the round whose code book explains the codes
     missing: bool = False  # set by the store: gone from two complete listings
 
 
@@ -223,6 +226,26 @@ class MergedJob(BaseModel):
     possible_duplicates: list[str] = Field(default_factory=list)
     # Ids of unattached cancellations or extensions that may concern this job.
     related_notices: list[str] = Field(default_factory=list)
+
+
+# --- Qualification codes -----------------------------------------------------
+
+CodeLevel = Literal["ortaogretim", "onlisans", "lisans", "ozel"]
+
+
+class QualificationCode(BaseModel):
+    """What one code means in one round; codes may change between rounds."""
+
+    code: str
+    text: str  # the official wording
+    level: CodeLevel
+    programs: list[str] = Field(default_factory=list)  # accepted programmes of study
+    detail: str = ""  # the text a "Bakınız" code points to
+
+
+class CodeBook(BaseModel):
+    round: str  # "KPSS-2026/2"
+    codes: dict[str, QualificationCode] = Field(default_factory=dict)
 
 
 # --- Profile and goals -------------------------------------------------------
@@ -404,11 +427,18 @@ class Profile(_UserModel):
     former_convict: bool | None = None
     general_conditions_confirmed_on: date | None = None
     facts: dict[str, str] = Field(default_factory=dict)  # reusable answers
+    codes: list[str] = Field(default_factory=list)  # qualification codes the user meets
+    codes_not_met: list[str] = Field(default_factory=list)
 
     @field_validator("driving_licences")
     @classmethod
     def _upper_licences(cls, value: list[str]) -> list[str]:
         return [upper(item.strip()) for item in value]
+
+    @field_validator("codes", "codes_not_met")
+    @classmethod
+    def _bare_codes(cls, value: list[str]) -> list[str]:
+        return [code for item in value if (code := item.strip())]
 
     @model_validator(mode="after")
     def _safe(self, info: ValidationInfo) -> "Profile":
@@ -433,6 +463,9 @@ def _new_id() -> str:
 
 
 FilterOp = Literal["in", "contains", "gte", "lte", "is"]
+# "all": every value; "only": nothing outside the values. The tools offer them once
+# the filters understand them.
+SetOp = Literal["all", "only"]
 Effect = Literal["must", "prefer", "exclude"]
 SortOrder = Literal["best", "deadline", "newest"]
 
@@ -440,11 +473,12 @@ SortOrder = Literal["best", "deadline", "newest"]
 class Filter(BaseModel):
     id: str = Field(default_factory=_new_id)
     field: str  # a name from filters.FIELDS; unknown names are kept, not rejected
-    op: FilterOp = "in"
+    op: FilterOp | SetOp = "in"
     values: list[str]
     effect: Effect = "must"
     active: bool = True
     include_unknown: bool = False
+    group: str | None = None  # filters of one group are joined with OR
 
 
 class Goal(BaseModel):

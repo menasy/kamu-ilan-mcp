@@ -6,6 +6,7 @@ data. Nested models are stored as JSON; ids, source, dates and state have column
 
 import logging
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -24,6 +25,7 @@ from platformdirs import user_data_path
 from .models import (
     ISTANBUL,
     STORED,
+    CodeBook,
     Goal,
     Job,
     Position,
@@ -42,7 +44,7 @@ from .text import fold
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 MISSES_BEFORE_MISSING = 2
 # A listing that holds less than half of the jobs still open is taken for a
 # broken one until it has lasted this long. Smaller sources are always believed.
@@ -85,7 +87,9 @@ _SCHEMA_2 = (
 )
 
 _SCHEMA_3 = ("CREATE TABLE cooldowns (source TEXT PRIMARY KEY, until TEXT NOT NULL)",)
-_MIGRATIONS = (_SCHEMA, _SCHEMA_2, _SCHEMA_3)
+# Public data like the jobs: what the codes of one round mean.
+_SCHEMA_4 = ("CREATE TABLE code_books (round TEXT PRIMARY KEY, data TEXT NOT NULL)",)
+_MIGRATIONS = (_SCHEMA, _SCHEMA_2, _SCHEMA_3, _SCHEMA_4)
 
 _USER_TABLES = ("profile", "goals", "tracking", "seen", "reviews")
 
@@ -100,6 +104,11 @@ class ReadState:
     text_status: TextStatus
     tries: int  # bad reads in a row
     tried_at: datetime | None
+
+
+def _round_order(round_: str) -> list[int]:
+    """ "KPSS-2026/10" comes after "KPSS-2026/9"."""
+    return [int(number) for number in re.findall(r"\d+", round_)]
 
 
 def _bare(job: Job) -> bool:
@@ -738,6 +747,30 @@ class Store:
                 sql = f"SELECT COUNT(*) FROM {table}"  # noqa: S608
                 counts[table] = int(self._db.execute(sql).fetchone()[0])
         return counts
+
+    # --- code books ---------------------------------------------------------
+
+    def save_code_book(self, book: CodeBook) -> None:
+        with self._write() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO code_books VALUES (?, ?)",
+                (book.round, book.model_dump_json()),
+            )
+
+    def code_book(self, round: str | None = None) -> CodeBook | None:
+        """The book of one round; without a name, of the newest round."""
+        rounds = [str(name) for (name,) in self._rows("SELECT round FROM code_books")]
+        if not rounds:
+            return None
+        wanted = round if round is not None else max(rounds, key=_round_order)
+        rows = self._rows("SELECT data FROM code_books WHERE round=?", wanted)
+        if not rows:
+            return None
+        try:
+            return CodeBook.model_validate_json(str(rows[0][0]))
+        except ValueError:
+            log.warning("Bozuk nitelik kodu sözlüğü atlandı.")
+            return None
 
     def delete_user_data(self) -> Deleted:
         """Delete everything about the user; public jobs and source state stay."""

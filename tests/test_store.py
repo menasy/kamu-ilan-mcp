@@ -14,10 +14,12 @@ from pydantic import ValidationError
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     ClauseReview,
+    CodeBook,
     Goal,
     Job,
     Position,
     Profile,
+    QualificationCode,
     Review,
     SourceName,
     TrackState,
@@ -244,7 +246,7 @@ def test_loose_file_permissions_are_tightened_but_the_users_folder_is_left(path:
 def test_schema_is_versioned_and_newer_files_are_refused(path: Path) -> None:
     Store(path).close()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         db.execute("PRAGMA user_version=99")
     db.close()
@@ -258,6 +260,7 @@ def test_a_version_one_database_is_migrated_with_its_data(path: Path) -> None:
         # Back to the first schema.
         db.execute("ALTER TABLE jobs DROP COLUMN tries")
         db.execute("ALTER TABLE jobs DROP COLUMN tried_at")
+        db.execute("DROP TABLE code_books")
         db.execute("DROP TABLE cooldowns")
         db.execute("DROP TABLE shrinks")
         db.execute("DROP TABLE enabled_sources")
@@ -518,3 +521,39 @@ def test_saved_data_over_the_new_limits_still_loads(store: Store, path: Path) ->
     store.update_profile(lambda p: p.model_copy(update={"facts": {}}))  # it can be removed
     store.update_goal("g", lambda g: g.model_copy(update={"name": "kısa"}))
     assert store.get_profile().facts == {}
+
+
+def book(round_: str, text: str = "B Sınıfı Sürücü Belgesi sahibi olmak.") -> CodeBook:
+    code = QualificationCode(code="6506", text=text, level="ozel")
+    return CodeBook(round=round_, codes={code.code: code})
+
+
+def test_code_books_are_kept_per_round(path: Path) -> None:
+    store = Store(path)
+    assert store.code_book() is None
+    store.save_code_book(book("KPSS-2026/2"))
+    store.save_code_book(book("KPSS-2026/1", "eski"))
+    store.close()
+    store = Store(path)
+    assert store.code_book("KPSS-2026/1") == book("KPSS-2026/1", "eski")
+    assert store.code_book("KPSS-2025/2") is None
+    assert store.code_book() == book("KPSS-2026/2")  # the newest round, not the last saved
+    store.save_code_book(book("KPSS-2026/2", "yeni"))
+    assert store.code_book("KPSS-2026/2") == book("KPSS-2026/2", "yeni")
+    store.delete_user_data()
+    assert store.code_book() is not None  # public data
+
+
+def test_the_newest_round_is_chosen_by_year_and_number(store: Store) -> None:
+    for round_ in ("KPSS-2026/10", "KPSS-2026/9", "KPSS-2025/11"):
+        store.save_code_book(book(round_))
+    newest = store.code_book()
+    assert newest is not None and newest.round == "KPSS-2026/10"
+
+
+def test_a_broken_code_book_is_not_returned(store: Store, path: Path) -> None:
+    store.save_code_book(book("KPSS-2026/2"))
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE code_books SET data='{'")
+    db.close()
+    assert store.code_book() is None
