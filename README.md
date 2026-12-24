@@ -108,8 +108,6 @@ Değiştirmeden önce dosyanın bir kopyasını alın. Dosyada başka sunucular 
         "run",
         "--frozen",
         "--no-dev",
-        "--with",
-        "tzdata",
         "kamu-ilan-mcp"
       ]
     }
@@ -119,8 +117,6 @@ Değiştirmeden önce dosyanın bir kopyasını alın. Dosyada başka sunucular 
 
 - Büyük harfli yolları kendi yollarınızla değiştirin.
 - Windows'ta her `\` işaretini `\\` olarak yazın.
-- Windows'ta `--with tzdata` gereklidir. Windows'ta saat dilimi bilgisi hazır gelmez; bu ek olmadan
-  program açılmaz.
 
 ### 2.4. Çalıştığını kontrol edin
 
