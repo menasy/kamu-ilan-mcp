@@ -788,13 +788,15 @@ def _conditions(source: _Source) -> tuple[Condition, ...]:
 def extract(job: Job, position: Position) -> list[Condition]:
     """Conditions that may decide eligibility; anything doubtful is left out."""
     # A row without the job's own id was attached from Kamu İK.
-    row = job.source == SourceName.kamu_ik or not position.id.startswith(f"{job.id}#")
     whole = job.source == SourceName.sbb
+    attached = not position.id.startswith(f"{job.id}#")
+    row = job.source == SourceName.kamu_ik or attached
     return list(
         _conditions(
             _Source(
                 shared=tuple((c.id, c.text) for c in job.clauses),
-                shared_strict=whole or len(job.positions) > 1,
+                # An attached row is one of those the whole announcement text covers.
+                shared_strict=whole or attached or len(job.positions) > 1,
                 own=tuple((c.id, c.text) for c in position.clauses),
                 own_strict=whole and not row,
                 closes_at=job.closes_at,

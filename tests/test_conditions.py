@@ -528,3 +528,10 @@ def test_cached_extraction_follows_the_content():
     assert [c.value.options for c in extract(second, other)] == [["male"]]
     extract(first, position).clear()
     assert extract(first, position)
+
+
+@pytest.mark.parametrize("source", [SourceName.sbb, SourceName.kariyer_kapisi])
+def test_announcement_text_never_rejects_an_attached_row(source):
+    job, position = make("", job_text="En az lisans mezunu olmak.", source=source)
+    position.id = "kamu_ik:abc#1"
+    assert extract(job, position) == []
