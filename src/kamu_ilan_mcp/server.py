@@ -127,7 +127,8 @@ Workflow:
 conditions once, as one list.
 3. Call kamu_search_jobs. It also works with no profile, using filters only.
 4. Unless the user asks for more, review only the jobs in needs_review (at most 3): \
-kamu_get_job, then kamu_save_review.
+kamu_get_job (read every page), then kamu_save_review once per position, also when answer_ids \
+is empty (answers=[]). Where needs_review gives a goal_id, pass it to both.
 5. Show results briefly: status, the reason that matters, deadline and official source. \
 Status words are exactly Uygun, Uygun olabilir, Uygun değil; never upgrade one.
 6. Call kamu_mark_seen for the jobs you showed. For further jobs after that, search with \
@@ -370,8 +371,55 @@ def _invalid(error: ValidationError) -> str:
     return "Geçersiz giriş. " + "; ".join(short(x, 120) for x in list(dict.fromkeys(found))[:5])
 
 
+def _compact(schema: Any, *, keep_null: bool, output: bool = False) -> Any:
+    """The same JSON schema without what only costs the client space.
+
+    Titles go, and so does "or null" on optional values unless null says
+    something (it clears a profile field). Validation does not use this.
+    """
+    if isinstance(schema, list):
+        return [_compact(x, keep_null=keep_null, output=output) for x in schema]
+    if not isinstance(schema, dict):
+        return schema
+    branches = schema.get("anyOf")
+    if branches and {"type": "null"} in branches:
+        rest = [b for b in branches if b != {"type": "null"}]
+        if len(rest) == 1:
+            extra = {k: v for k, v in schema.items() if k not in ("anyOf", "default")}
+            schema = {**rest[0], **extra}
+            if keep_null and isinstance(schema.get("type"), str):
+                schema["type"] = [schema["type"], "null"]
+            elif keep_null:
+                schema = {**extra, "anyOf": branches}
+    found = {}
+    for key, value in schema.items():
+        if key == "title" and isinstance(value, str):
+            continue
+        if key == "default" and output:  # nobody fills a result in
+            continue
+        if key in ("properties", "$defs"):  # their keys are names, not keywords
+            found[key] = {
+                k: _compact(v, keep_null=keep_null, output=output) for k, v in value.items()
+            }
+        else:
+            found[key] = _compact(value, keep_null=keep_null, output=output)
+    return found
+
+
 class _Server(MCPServer[Any]):
     """Keeps tool errors Turkish and free of values, paths and tracebacks."""
+
+    async def list_tools(self) -> list[Any]:
+        found = []
+        for tool in await super().list_tools():
+            keep_null = tool.name == "kamu_update_profile"
+            result = tool.output_schema
+            update = {
+                "input_schema": _compact(tool.input_schema, keep_null=keep_null),
+                "output_schema": result and _compact(result, keep_null=True, output=True),
+            }
+            found.append(tool.model_copy(update=update))
+        return found
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
         try:
@@ -781,6 +829,8 @@ def create_server(
     ) -> CallToolResult:
         added = [_filter(f) for f in add]
         options = {k: v for k, v in options.items() if v is not None}
+        if options.get("education_indexes") == []:
+            options["education_indexes"] = None
         if name is not None:
             options["name"] = _safe(name.strip())
             if not options["name"]:
@@ -858,7 +908,10 @@ def create_server(
         show_not_eligible: bool | None = None,
         education_indexes: Annotated[
             list[int] | None,
-            Field(max_length=_MAX_ITEMS, description="Which profile diplomas this goal is about."),
+            Field(
+                max_length=_MAX_ITEMS,
+                description="0-based positions of the profile diplomas to apply with; [] = all.",
+            ),
         ] = None,
     ) -> Annotated[CallToolResult, GoalOut]:
         options = {
@@ -1049,14 +1102,13 @@ def create_server(
     @server.tool(
         name="kamu_search_jobs",
         description="Search open jobs with the saved profile and active goals. filters apply "
-        "to this search only and replace a goal's filters of the same field and effect (send "
-        "the full list, e.g. all provinces; empty values drop that field). Set "
-        "ignore_saved_goals=true for a one-off question unrelated to the goals. Fields and "
-        "values are those of kamu_save_goal. section lists the jobs counted apart. "
-        "needs_review names shown jobs whose conditions you should still read. For more results, "
-        "call kamu_mark_seen on those shown, then only_new=true; offset is only for browsing with "
-        "no review saved in between. When the result says some positions do not state a field and "
-        "the user wants them too, send that filter again with include_unknown=true.",
+        "to this search only and replace a goal's filters of the same field and effect (send the "
+        "full list, e.g. all provinces; empty values drop that field). ignore_saved_goals=true "
+        "for a one-off question. Fields and values are those of kamu_save_goal. section lists "
+        "the jobs counted apart. To continue, kamu_mark_seen what you showed, then "
+        "only_new=true; offset is only for browsing with no review saved in between. If some "
+        "positions do not state a field and the user wants them too, send that filter again with "
+        "include_unknown=true.",
         **_hints("İlan ara", read=True),
     )
     async def kamu_search_jobs(
@@ -1229,10 +1281,10 @@ def create_server(
 
     @server.tool(
         name="kamu_get_job",
-        description="Positions, sources and numbered condition sentences of 1-5 position ids "
-        "from kamu_search_jobs. answer_ids lists the sentences each position still needs in "
-        "kamu_save_review. Long text comes in pages: repeat with offset=next_offset until none, "
-        "then save. include_all_text also shows sentences that need no answer.",
+        description="Numbered condition sentences of 1-5 position ids from kamu_search_jobs. "
+        "answer_ids lists those each position still needs in kamu_save_review. Long text comes "
+        "in pages: repeat with offset=next_offset until none, then save. include_all_text also "
+        "shows sentences that need no answer. goal_id judges with that goal's diplomas.",
         **_hints("İlanı getir", read=True, open_world=True),
     )
     async def kamu_get_job(
@@ -1310,12 +1362,10 @@ def create_server(
 
     @server.tool(
         name="kamu_save_review",
-        description="Save your verdict on every sentence in the position's answer_ids, all in "
-        "one call (after reading all pages). Group them: clause_ids takes ids and ranges such "
-        "as c3-c17. verdict: met, not_met, unknown, not_a_condition; reason (Turkish) is "
-        "required for not_met and unknown. Use unknown when the profile does not say, and "
-        "not_a_condition for sentences that only concern other positions. "
-        "Returns the validated final status.",
+        description="Save your verdict on every sentence in the position's answer_ids in one "
+        "call. clause_ids takes ids and ranges such as c3-c17. reason (Turkish) is required for "
+        "not_met and unknown. unknown: the profile does not say; not_a_condition: only concerns "
+        "other positions. Pass the goal_id that kamu_get_job showed. Returns the final status.",
         **_hints("Değerlendirmeyi kaydet", read=False),
     )
     async def kamu_save_review(

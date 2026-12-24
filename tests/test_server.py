@@ -884,3 +884,31 @@ async def test_a_random_id_is_never_mistaken_for_a_national_id(ctx, monkeypatch)
             add_filters=[{"field": "text", "values": ["temizlik"]}],
         )
     assert len(ctx.store.list_goals()) == 1
+
+
+async def test_the_tool_list_stays_short_and_explains_the_new_steps(ctx):
+    async with Client(ctx.server) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        instructions = client.instructions
+    dumped = [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in tools.values()]
+    size = len(json.dumps(dumped, ensure_ascii=False, separators=(",", ":")))
+    assert len(instructions) < 2500
+    assert size < 17_500
+    assert "goal_id" in instructions
+    assert "goal_id" in tools["kamu_get_job"].description
+    assert "goal_id" in tools["kamu_save_review"].description
+    profile = json.dumps(tools["kamu_update_profile"].input_schema)
+    assert '"null"' in profile  # null clears a profile field, so it must stay allowed
+    assert '"title":' not in profile
+
+
+async def test_a_goal_can_go_back_to_every_diploma(ctx):
+    async with Client(ctx.server) as client:
+        goal = await call(client, "kamu_save_goal", name="Lise", education_indexes=[0])
+        await call(
+            client,
+            "kamu_save_goal",
+            goal_id=goal.structured_content["goal_id"],
+            education_indexes=[],
+        )
+    assert ctx.store.list_goals()[0].education_indexes is None
