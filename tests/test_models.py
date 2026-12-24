@@ -127,3 +127,34 @@ def test_source_types() -> None:
     assert ref.key == "k"
     error = SourceError("blocked", "403")
     assert (error.kind, str(error)) == ("blocked", "403")
+
+
+VALID_ID = "10000000146"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [VALID_ID, "100 000 001 46", "1 0 0 0 0 0 0 0 1 4 6", f"TC:{VALID_ID}.", f"sira 12 {VALID_ID}"],
+)
+@pytest.mark.parametrize("field", ["facts", "certificates"])
+def test_profile_rejects_a_national_id_in_values(field: str, value: str) -> None:
+    data = {"facts": {"not": value}} if field == "facts" else {"certificates": [value]}
+    with pytest.raises(ValidationError) as error:
+        Profile.model_validate(data)
+    assert "T.C. kimlik numarası ve şifre kaydedilmez." in str(error.value)
+    assert value not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "05321234567",  # phone: starts with 0
+        "+90 532 123 45 67",
+        "10000000147",  # wrong last check digit
+        "10000000156",  # wrong tenth digit
+        "100000001460",  # twelve digits
+        "100  00000146",  # double space
+    ],
+)
+def test_other_numbers_stay_allowed(value: str) -> None:
+    assert Profile(facts={"telefon": value}).facts == {"telefon": value}

@@ -8,6 +8,7 @@ Identifiers, so that all sources agree:
   so parent and position clauses never collide.
 """
 
+import re
 from datetime import date
 from enum import StrEnum
 from typing import Literal
@@ -270,6 +271,32 @@ _FORBIDDEN_FACT_KEYS = (
 )
 
 
+_REFUSAL = "T.C. kimlik numarası ve şifre kaydedilmez."
+# Digits with at most one space between neighbours.
+_DIGIT_RUN = re.compile(r"\d(?:[ \xa0]?\d)*")
+
+
+def _is_national_id(number: str) -> bool:
+    if len(number) != 11:
+        return False
+    digits = [int(ch) for ch in number]
+    tenth = (sum(digits[0:9:2]) * 7 - sum(digits[1:8:2])) % 10
+    return digits[0] != 0 and digits[9] == tenth and digits[10] == sum(digits[:10]) % 10
+
+
+def refuse_national_id(value: str) -> None:
+    """Raise ValueError if the text holds a Turkish national ID; never echoes it."""
+    for run in _DIGIT_RUN.findall(value):
+        groups = run.split()
+        # The ID may sit next to another number: try every span of whole groups.
+        for start in range(len(groups)):
+            joined = ""
+            for group in groups[start:]:
+                joined += group
+                if _is_national_id(joined):
+                    raise ValueError(_REFUSAL)
+
+
 class Profile(_UserModel):
     educations: list[Education] = Field(default_factory=list)
     kpss: list[Kpss] = Field(default_factory=list)
@@ -294,15 +321,24 @@ class Profile(_UserModel):
     def _upper_licences(cls, value: list[str]) -> list[str]:
         return [item.strip().upper() for item in value]
 
+    @field_validator("certificates")
+    @classmethod
+    def _no_id_in_certificates(cls, value: list[str]) -> list[str]:
+        for item in value:
+            refuse_national_id(item)
+        return value
+
     @field_validator("facts")
     @classmethod
     def _no_secrets(cls, value: dict[str, str]) -> dict[str, str]:
         from .text import fold  # text imports this module
 
-        for key in value:
+        for key, answer in value.items():
+            refuse_national_id(key)
+            refuse_national_id(answer)
             squashed = "".join(ch for ch in fold(key) if ch.isalnum())
             if any(word in squashed for word in _FORBIDDEN_FACT_KEYS):
-                raise ValueError("T.C. kimlik numarası ve şifre kaydedilmez.")
+                raise ValueError(_REFUSAL)
         return value
 
 

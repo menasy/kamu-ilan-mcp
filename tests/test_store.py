@@ -2,10 +2,14 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from kamu_ilan_mcp.models import (
     ISTANBUL,
@@ -69,6 +73,8 @@ def test_two_connections_do_not_lose_different_goals(path: Path) -> None:
 
 _WRITER = """
 import sys
+import threading
+import time
 from kamu_ilan_mcp.models import Goal
 from kamu_ilan_mcp.store import Store
 store = Store(__import__("pathlib").Path(sys.argv[1]))
@@ -296,3 +302,97 @@ def test_source_health_keeps_last_success(store: Store) -> None:
     [health] = store.source_health()
     assert (health.name, health.ok, health.error, health.unread) == (KK, False, "changed", 4)
     assert (health.last_success, health.last_attempt) == (NOW, later)
+
+
+def _run_together(first: Callable[[], object], second: Callable[[], object]) -> None:
+    threads = [threading.Thread(target=call) for call in (first, second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+
+def test_concurrent_profile_updates_both_survive(path: Path) -> None:
+    first, second = Store(path), Store(path)
+    barrier = threading.Barrier(2)
+
+    def updater(store: Store, **changes: object) -> Callable[[], object]:
+        def change(profile: Profile) -> Profile:
+            time.sleep(0.2)  # hold the read long enough for the other writer to arrive
+            return profile.model_copy(update=changes)
+
+        def run() -> object:
+            barrier.wait()
+            return store.update_profile(change)
+
+        return run
+
+    _run_together(
+        updater(first, residence_province="Ankara"), updater(second, birth_date=date(1995, 1, 1))
+    )
+    saved = first.get_profile()
+    assert (saved.residence_province, saved.birth_date) == ("Ankara", date(1995, 1, 1))
+
+
+def test_concurrent_goal_updates_both_survive(path: Path) -> None:
+    first, second = Store(path), Store(path)
+    first.save_goal(Goal(id="a", name="Eski"))
+    barrier = threading.Barrier(2)
+
+    def updater(store: Store, **changes: object) -> Callable[[], object]:
+        def change(goal: Goal) -> Goal:
+            time.sleep(0.2)
+            return goal.model_copy(update=changes)
+
+        def run() -> object:
+            barrier.wait()
+            return store.update_goal("a", change)
+
+        return run
+
+    _run_together(updater(first, name="Yeni"), updater(second, limit=3))
+    [goal] = first.list_goals()
+    assert (goal.name, goal.limit) == ("Yeni", 3)
+
+
+def test_update_profile_returns_old_and_new(store: Store) -> None:
+    store.save_profile(Profile(certificates=["a"]))
+
+    def change(profile: Profile) -> Profile:
+        profile.certificates.append("b")  # in-place edits must not alter the old value
+        return profile
+
+    old, new = store.update_profile(change)
+    assert (old.certificates, new.certificates) == (["a"], ["a", "b"])
+    assert store.get_profile() == new
+
+
+def test_update_revalidates_the_result(store: Store) -> None:
+    store.save_profile(Profile(residence_province="Konya"))
+    store.save_goal(Goal(id="a", name="x"))
+    with pytest.raises(ValidationError) as error:
+        store.update_profile(lambda p: p.model_copy(update={"facts": {"n": "10000000146"}}))
+    assert "10000000146" not in str(error.value)
+    with pytest.raises(ValidationError):
+        store.update_goal("a", lambda g: g.model_copy(update={"limit": 0}))
+    assert store.get_profile() == Profile(residence_province="Konya")
+    assert store.list_goals() == [Goal(id="a", name="x")]
+    old, new = store.update_profile(lambda p: p.model_copy(update={"driving_licences": ["b"]}))
+    assert (old.driving_licences, new.driving_licences) == ([], ["B"])
+
+
+def test_update_goal_needs_an_existing_goal_and_keeps_its_id(store: Store) -> None:
+    with pytest.raises(KeyError):
+        store.update_goal("yok", lambda g: g)
+    store.save_goal(Goal(id="a", name="x"))
+    with pytest.raises(ValueError, match="id"):
+        store.update_goal("a", lambda g: g.model_copy(update={"id": "b"}))
+    assert [g.id for g in store.list_goals()] == ["a"]
+
+
+def test_tracking_note_with_a_national_id_is_refused(store: Store) -> None:
+    store.upsert_jobs(KK, [job("1")], False, NOW)
+    with pytest.raises(ValueError, match="kaydedilmez") as error:
+        store.set_tracking(f"{KK.value}:1", TrackState.saved, "no: 100 000 001 46", NOW)
+    assert "100" not in str(error.value)
+    assert store.list_tracking() == []

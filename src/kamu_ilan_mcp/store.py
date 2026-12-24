@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +26,7 @@ from .models import (
     SourceName,
     TrackedJob,
     TrackState,
+    refuse_national_id,
 )
 
 SCHEMA_VERSION = 1
@@ -241,19 +242,52 @@ class Store:
         return Profile.model_validate_json(str(rows[0][0])) if rows else Profile()
 
     def save_profile(self, p: Profile) -> None:
-        with self._write() as db:
-            db.execute("INSERT OR REPLACE INTO profile VALUES (1, ?)", (p.model_dump_json(),))
+        with self._write():
+            self._put_profile(p)
+
+    def _put_profile(self, p: Profile) -> None:
+        self._db.execute("INSERT OR REPLACE INTO profile VALUES (1, ?)", (p.model_dump_json(),))
+
+    def update_profile(self, change: Callable[[Profile], Profile]) -> tuple[Profile, Profile]:
+        """Read, change and save in one transaction; returns (old, new).
+
+        ``change`` must not call the store.
+        """
+        with self._write():
+            old = self.get_profile()
+            changed = change(old.model_copy(deep=True))
+            # model_copy(update=...) skips validation; warnings would print the values.
+            new = Profile.model_validate(changed.model_dump(warnings=False))
+            self._put_profile(new)
+        return old, new
 
     def list_goals(self) -> list[Goal]:
         rows = self._rows("SELECT data FROM goals ORDER BY rowid")
         return [Goal.model_validate_json(str(data)) for (data,) in rows]
 
     def save_goal(self, g: Goal) -> None:
+        with self._write():
+            self._put_goal(g)
+
+    def _put_goal(self, g: Goal) -> None:
+        self._db.execute(
+            "INSERT INTO goals VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data=excluded.data",
+            (g.id, g.model_dump_json()),
+        )
+
+    def update_goal(self, id: str, change: Callable[[Goal], Goal]) -> tuple[Goal, Goal]:
+        """Like update_profile for one goal; KeyError when there is no such goal."""
         with self._write() as db:
-            db.execute(
-                "INSERT INTO goals VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data=excluded.data",
-                (g.id, g.model_dump_json()),
-            )
+            row = db.execute("SELECT data FROM goals WHERE id=?", (id,)).fetchone()
+            if row is None:
+                raise KeyError(id)
+            old = Goal.model_validate_json(row[0])
+            changed = change(old.model_copy(deep=True))
+            new = Goal.model_validate(changed.model_dump(warnings=False))
+            if new.id != id:
+                raise ValueError("A goal's id cannot change.")
+            self._put_goal(new)
+        return old, new
 
     def delete_goal(self, id: str) -> bool:
         with self._write() as db:
@@ -263,6 +297,7 @@ class Store:
 
     def set_tracking(self, job_id: str, state: TrackState, note: str, now: datetime) -> TrackedJob:
         """Save the state with the job's current deadline and cancellation."""
+        refuse_national_id(note)
         job = self.get_job(job_id)
         if job is None:
             raise KeyError(job_id)
