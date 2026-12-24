@@ -1770,7 +1770,14 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     except Exception as error:
-        log.error("Sunucu başlatılamadı (%s)", type(error).__name__)
+        # Our own refusals are written for the user; other messages may quote stored data.
+        reason = str(error) if type(error) is RuntimeError else type(error).__name__
+        log.error(
+            "Sunucu başlatılamadı (%s). Veri dosyası: %s. Dosya bozulduysa başka bir yere "
+            "taşıyın; yenisi boş kurulur (profil, hedefler ve takip listesi yeniden girilir).",
+            reason,
+            default_db_path(),
+        )
         sys.exit(1)
 
 

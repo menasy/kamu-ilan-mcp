@@ -1,9 +1,11 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import uuid
+from contextlib import closing
 from datetime import date, datetime, time, timedelta
 
 import pytest
@@ -1133,3 +1135,26 @@ async def test_a_goal_keeps_its_diploma_when_the_list_changes(ctx, educations, k
     assert goal.education_indexes == kept
     # Only a diploma that left the list is worth telling the user about.
     assert ("“Lise işleri”" in text_of(result)) == (kept is None)
+
+
+@pytest.mark.parametrize("newer", [False, True])
+def test_a_database_that_cannot_open_is_named_in_the_error(tmp_path, newer):
+    path = tmp_path / "kamu.sqlite3"
+    if newer:
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA user_version=999")
+    else:
+        path.write_text("not a database " * 100)
+    done = subprocess.run(
+        [sys.executable, "-m", "kamu_ilan_mcp.server"],
+        input="",
+        env=os.environ | {"KAMU_ILAN_DATA_DIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert done.returncode == 1
+    assert done.stdout == ""
+    assert str(path) in done.stderr
+    assert ("daha yeni bir programla" in done.stderr) == newer
