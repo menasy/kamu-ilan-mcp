@@ -1016,3 +1016,15 @@ def test_an_unreviewed_announcement_is_judged_without_sorting_its_sentences(monk
     position = job.positions[0]
     checks = check(extract(job, position), PROFILE, NOW)
     assert final_status(job, position, PROFILE, checks, None).status == Status.maybe
+
+
+def test_a_table_row_with_an_open_code_is_not_sorted_either(monkeypatch):
+    job, position, checks = judged(["3173"])
+    expected = final_status(job, position, PROGRAMMER, checks, None)
+    assert "Şart cümleleri henüz değerlendirilmedi." in expected.reasons
+
+    def sorted_anyway(*_args):
+        raise AssertionError("clauses_to_review called")
+
+    monkeypatch.setattr("kamu_ilan_mcp.eligibility.clauses_to_review", sorted_anyway)
+    assert final_status(job, position, PROGRAMMER, checks, None) == expected

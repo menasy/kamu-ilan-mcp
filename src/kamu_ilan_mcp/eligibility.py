@@ -672,15 +672,23 @@ def final_status(
         open_reasons.append("Resmî ilan metni okunamadı; resmî ilandan kontrol edin.")
     placement = job.source == SourceName.osym
     # Sorting the sentences is slow, and a search judges every row: only when it can matter.
-    unread = []
-    if current or placement:
+    # An open table row has its open sentence unread; that needs no sorting.
+    open_row = (
+        placement
+        and not current
+        and any(c.verdict == Verdict.unknown and c.condition.clause_id in texts for c in checks)
+    )
+    unread: list[Clause] = []
+    if open_row:
+        open_reasons.append("Şart cümleleri henüz değerlendirilmedi.")
+    elif current or placement:
         needed = clauses_to_review(job, position, checks).review
         unread = [c for c in needed if c.id not in answers]
-    if not current:
+    if not current and not open_row:
         # A table row the server has judged in full has no sentence left to read.
         if unread or not placement:
             open_reasons.append("Şart cümleleri henüz değerlendirilmedi.")
-    elif unread:
+    elif current and unread:
         open_reasons.append("Bazı şart cümleleri henüz değerlendirilmedi.")
     if placement and not open_reasons:
         open_reasons = [_GUIDE_UNREAD]
