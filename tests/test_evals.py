@@ -1,4 +1,4 @@
-"""The accuracy script's metrics and the label files. No announcement samples needed."""
+"""The accuracy script's metrics, the label files and the server bridge. No samples needed."""
 
 import importlib.util
 import sys
@@ -8,13 +8,21 @@ from typing import Any
 import pytest
 
 from kamu_ilan_mcp.models import Clause, SourceName, Status, Verdict
+from kamu_ilan_mcp.store import Store
 
-_PATH = Path(__file__).resolve().parents[1] / "evals" / "run_accuracy.py"
-_SPEC = importlib.util.spec_from_file_location("run_accuracy", _PATH)
-assert _SPEC and _SPEC.loader
-accuracy = importlib.util.module_from_spec(_SPEC)
-sys.modules["run_accuracy"] = accuracy
-_SPEC.loader.exec_module(accuracy)
+_EVALS = Path(__file__).resolve().parents[1] / "evals"
+
+
+def load(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, _EVALS / f"{name}.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+accuracy = load("run_accuracy")
 
 
 def record(expected: Status, got: Status, readable: bool = True) -> Any:
@@ -103,3 +111,19 @@ def test_missing_samples_are_reported_clearly(
     monkeypatch.setattr(accuracy, "SAMPLES", tmp_path)
     assert accuracy.main() == 2
     assert "örnek ilanlar yok" in capsys.readouterr().out
+
+
+def test_bridge_prints_what_the_real_server_answers(tmp_path: Path) -> None:
+    bridge = load("mcp_bridge")
+    Store(tmp_path / bridge.DATABASE).close()
+    listing, _ = bridge.talk(tmp_path)
+    assert "# Server instructions" in listing
+    assert "## kamu_search_jobs" in listing
+    answer, structured = bridge.talk(tmp_path, "kamu_get_profile")
+    assert answer.startswith("Profil")
+    assert structured > 0
+
+
+def test_bridge_refuses_a_folder_without_a_database(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        load("mcp_bridge").talk(tmp_path)

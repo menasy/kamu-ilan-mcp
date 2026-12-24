@@ -1,0 +1,53 @@
+<evaluation>
+  <!-- Frozen data: plans/samples, clock 2026-12-24 12:00. Answers checked against the source files, not the server. -->
+  <qa_pair>
+    <!-- search by province and occupation; Kamu İK index: the one Bolu cleaning ad, closes 2026-12-24 17:30 -->
+    <question>Bugün 24.12.2026. Bolu'da temizlik işi arıyorum; başvurusu bugün bitecek bir ilan var mı, varsa hangi ilçenin SYDV'si (sosyal yardımlaşma vakfı) veriyor? Yalnız ilçe adını yaz.</question>
+    <answer>Yeniçağ</answer>
+  </qa_pair>
+  <qa_pair>
+    <!-- KPSS-free search; Kamu İK index: Mezitli SYDV, KPSS şartsız, lise, gecici_isci, 3 -->
+    <question>Lise mezunuyum, KPSS'ye hiç girmedim. Mersin'de başvurabileceğim, akademik olmayan ve geçici işçi alan ilan kaç kişi alacak? Yalnız sayı yaz.</question>
+    <answer>3</answer>
+  </qa_pair>
+  <qa_pair>
+    <!-- exclusion filter; Kamu İK index: the other two Kırklareli ads are university academic ones -->
+    <question>Kırklareli'nde akademik kadrolar hariç hangi kurum ilan veriyor? Yalnız kurum adını yaz.</question>
+    <answer>Kırklareli SYDV</answer>
+  </qa_pair>
+  <qa_pair>
+    <!-- deadline; SBB title: 25 Ocak - 27 Ocak -->
+    <question>Adıyaman Belediyesi mimar alacakmış. Başvurular en son hangi gün? GG.AA.YYYY biçiminde yaz.</question>
+    <answer>27.01.2027</answer>
+  </qa_pair>
+  <qa_pair>
+    <!-- detail reading; SBB official text: KPSSP3 puan türünden 60 ve daha yukarı -->
+    <question>Adalet Bakanlığı'nın sözleşmeli mühendis alımında sözlü sınava başvurmak için KPSS P3 puanım en az kaç olmalı? Yalnız sayı yaz.</question>
+    <answer>60</answer>
+  </qa_pair>
+  <qa_pair>
+    <!-- institution and count; SBB title: 30 SÖZLEŞMELİ PERSONEL -->
+    <question>Devlet Arşivleri Başkanlığı toplam kaç sözleşmeli personel alacak? Yalnız sayı yaz.</question>
+    <answer>30</answer>
+  </qa_pair>
+  <qa_pair>
+    <!-- detail reading; SBB official text: erkeklerde en az 1.67 metre -->
+    <question>Bursa Büyükşehir Belediyesi zabıta memuru alımında erkek adayların boyu en az kaç metre olmalı? Metre olarak iki ondalıkla yaz.</question>
+    <answer>1,67</answer>
+  </qa_pair>
+  <qa_pair>
+    <!-- duplicate sources; Kariyer Kapısı RSS has the official announcement, Kamu İK is not official -->
+    <question>Hudut ve Sahiller Sağlık Genel Müdürlüğü'nün sağlık memuru alımı birden fazla yerde görünüyor. Resmî duyuru hangi sitede yayımlanmış? Sitenin adını yaz.</question>
+    <answer>Kariyer Kapısı</answer>
+  </qa_pair>
+  <qa_pair>
+    <!-- unreadable announcement: the samples hold no text for this SBB ad -->
+    <question>ODTÜ 30 araştırma görevlisi alacakmış. İlanın şartlarını bu araçla okuyabiliyor musun? Yalnız Evet ya da Hayır yaz.</question>
+    <answer>Hayır</answer>
+  </qa_pair>
+  <qa_pair>
+    <!-- meaning of the status words -->
+    <question>Bu araç bir kadroya 'Uygun olabilir' derse, şartları sağladığım kesinleşmiş olur mu? Yalnız Evet ya da Hayır yaz.</question>
+    <answer>Hayır</answer>
+  </qa_pair>
+</evaluation>
