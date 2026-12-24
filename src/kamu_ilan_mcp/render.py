@@ -455,6 +455,12 @@ def _conflict_notes(item: SearchItem, now: datetime) -> list[str]:
     notes = []
     primary = item.job.primary
     for conflict in item.job.conflicts:
+        if conflict.field == "close_time" and conflict.other:
+            hour = datetime.fromisoformat(conflict.other).astimezone(ISTANBUL)
+            notes.append(
+                f"{SOURCE_LABELS[conflict.source]} son başvuru saatini {hour:%H:%M} gösteriyor; "
+                "resmî ilandan kontrol edin"
+            )
         if conflict.field != "closes_at" or not conflict.other or not conflict.kept:
             continue
         other = datetime.fromisoformat(conflict.other)

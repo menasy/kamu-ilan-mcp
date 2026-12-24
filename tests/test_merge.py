@@ -310,6 +310,15 @@ def test_an_unstated_time_is_not_a_conflict() -> None:
     assert merge_jobs([kk, sbb])[0].conflicts == []
 
 
+def test_an_hour_only_another_source_states_is_recorded() -> None:
+    sbb = job(SBB, "a", UNI, "2 MÜHENDİS ALACAK", count=2)
+    kik = job(KIK, "b", UNI, "Mühendis", count=2, closes=at(31, 17, 0), time_known=True)
+    [merged] = merge_jobs([sbb, kik])
+    [conflict] = merged.conflicts
+    assert (conflict.field, conflict.other) == ("close_time", at(31, 17, 0).isoformat())
+    assert merged.primary.close_time_known is False  # the official record is left as it was
+
+
 def test_merged_id_stays_when_a_higher_source_arrives() -> None:
     kik = job(KIK, "b", UNI, "Mühendis", count=2)
     kk = job(KK, "a", UNI, "2 MÜHENDİS ALIMI", count=2)

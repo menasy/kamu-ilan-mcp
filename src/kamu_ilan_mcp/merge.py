@@ -588,6 +588,16 @@ def _conflicts(primary: Job, others: list[_Facts], count: int | None) -> list[Co
                         source=job.source,
                     )
                 )
+        # An hour only the other source states: the listing runs to midnight, say so.
+        if primary.closes_at and job.closes_at and job.close_time_known:
+            closes = job.closes_at.astimezone(ISTANBUL)
+            unstated = not primary.close_time_known and (closes.hour, closes.minute) < (23, 59)
+            if unstated and primary.closes_at.astimezone(ISTANBUL).date() == closes.date():
+                found.append(
+                    Conflict(
+                        field="close_time", kept=None, other=closes.isoformat(), source=job.source
+                    )
+                )
         if count is not None and other.count is not None and count != other.count:
             found.append(
                 Conflict(field="count", kept=str(count), other=str(other.count), source=job.source)

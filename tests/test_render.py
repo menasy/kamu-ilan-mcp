@@ -10,6 +10,7 @@ from kamu_ilan_mcp.models import (
     Condition,
     ConditionKind,
     ConditionValue,
+    Conflict,
     Duration,
     EducationLevel,
     Eligibility,
@@ -106,6 +107,20 @@ def test_item_shows_status_reason_deadline_and_official_source():
     assert "SAMSUN ÜNİVERSİTESİ — Büro personeli" in text
     assert "Samsun · 2 kişi" in text
     assert "kariyer_kapisi:a#1" in text
+
+
+def test_an_earlier_hour_from_another_source_is_pointed_out():
+    result = _result(None)
+    item = result.groups[0].items[0]
+    conflict = Conflict(
+        field="close_time",
+        kept=None,
+        other=datetime(2027, 1, 7, 17, 0, tzinfo=ISTANBUL).isoformat(),
+        source=SourceName.kamu_ik,
+    )
+    item.job.conflicts.append(conflict)
+    text = render_search(search_output(result, NOW))
+    assert "Kamu İK son başvuru saatini 17:00 gösteriyor" in text
 
 
 def test_without_profile_the_conditions_are_shown():
