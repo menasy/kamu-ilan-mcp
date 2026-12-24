@@ -347,7 +347,7 @@ def _condition_piece(condition: Condition) -> str | None:
     if kind == ConditionKind.gender:
         return "yalnız " + "/".join(value_label(x) for x in value.options)
     if kind == ConditionKind.licence:
-        return "ehliyet " + "/".join(value.options)
+        return "ehliyet " + ("gerekli" if "*" in value.options else "/".join(value.options))
     if kind in (
         ConditionKind.department,
         ConditionKind.residence,

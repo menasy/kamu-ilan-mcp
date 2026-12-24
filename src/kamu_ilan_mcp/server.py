@@ -641,7 +641,8 @@ def _details(position: Position) -> str | None:
     if d.gender:
         parts.append(value_label(d.gender))
     if d.licences:
-        parts.append(f"ehliyet {'/'.join(short(x, 8) for x in d.licences)}")
+        classes = "gerekli" if "*" in d.licences else "/".join(short(x, 8) for x in d.licences)
+        parts.append(f"ehliyet {classes}")
     if d.experience_required or d.experience_years:
         years = f" {d.experience_years:g} yıl" if d.experience_years else " şartı"
         parts.append(f"deneyim{years}")

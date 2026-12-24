@@ -299,3 +299,8 @@ def test_a_source_warning_is_written_once_in_a_search_answer():
     assert text.count(warning) == 1 and f"{warning} (1, 2)" in text
     assert text.count("Aynı satır.") == 1
     assert out.groups[0].items[0].reasons == [warning]
+
+
+def test_any_driving_licence_is_written_in_words():
+    condition = Condition(kind=ConditionKind.licence, value=ConditionValue(options=["*"]))
+    assert conditions_summary([condition]) == "Şartlar: ehliyet gerekli"
