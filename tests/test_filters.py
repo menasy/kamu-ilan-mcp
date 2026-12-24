@@ -2,7 +2,13 @@ from datetime import date, datetime
 
 import pytest
 
-from kamu_ilan_mcp.filters import FIELDS, apply_filters, filter_options, match_filter
+from kamu_ilan_mcp.filters import (
+    FIELDS,
+    apply_filters,
+    filter_notes,
+    filter_options,
+    match_filter,
+)
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     AlesRequirement,
@@ -106,6 +112,8 @@ def bare():
         published=None,
         closes_at=None,
         status=None,
+        source=SourceName.kariyer_kapisi,
+        text_status="missing",
     )
 
 
@@ -275,8 +283,7 @@ def test_wide_title_needs_the_word_in_its_description():
 
 def test_filters_read_the_announcement_text_when_the_source_states_nothing():
     c = candidate(details=PositionDetails(), source=SourceName.kariyer_kapisi)
-    c.position.clauses = []
-    c.job.clauses = []
+    c.job.text_status = "missing"
     text = "B sınıfı sürücü belgesine sahip olmak."
     from_text = candidate(details=PositionDetails(), source=SourceName.kariyer_kapisi)
     from kamu_ilan_mcp.text import split_clauses
@@ -331,3 +338,207 @@ def test_sbb_positions_are_read_from_the_announcement_text():
     c.job.clauses = split_clauses(c.job.text)
     assert match_filter(flt("occupation", "temizlik"), c.job, c.position) == "match"
     assert match_filter(flt("department", "arşiv uzmanlığı"), c.job, c.position) == "match"
+
+
+# --- Stated / not mentioned / unclear ----------------------------------------
+
+# field -> (operator, the "no requirement" or open answer, a specific requirement, topic word)
+SILENT = {
+    "kpss_required": ("is", "hayır", "evet", "KPSS puanı"),
+    "experience": ("is", "hayır", "evet", "Mesleki deneyim"),
+    "language": ("is", "yok", "evet", "Yabancı dil"),
+    "ales": ("is", "gerekmez", "evet", "ALES belgesi"),
+    "military": ("is", "hayır", "evet", "Askerlik durumu"),
+    "licence": ("in", "yok", "B", "Sürücü belgesi"),
+    "residence": ("in", "yok", "Ankara", "İkamet durumu"),
+    "quota_type": ("in", "yok", "engelli", "Engelli adaylar"),
+}
+
+
+def silent_row(title="Personel", **kwargs):
+    """A Kamu İK row that states none of the conditions."""
+    return candidate(title=title, details=PositionDetails(), text="", **kwargs)
+
+
+def official(text="Başvurular şahsen yapılır.", title="Personel", position_text="", **kwargs):
+    c = candidate(
+        title=title,
+        details=PositionDetails(),
+        text=position_text,
+        source=SourceName.kariyer_kapisi,
+        **kwargs,
+    )
+    c.job.text = text
+    return c
+
+
+def outcome(c, field, value, op="in", **kwargs):
+    return match_filter(flt(field, value, op=op, **kwargs), c.job, c.position)
+
+
+@pytest.mark.parametrize("field", sorted(SILENT))
+@pytest.mark.parametrize("make", [silent_row, official])
+def test_not_mentioned_means_no_requirement(field, make):
+    op, none, wanted, _ = SILENT[field]
+    assert outcome(make(), field, none, op) == "match"
+    assert outcome(make(), field, wanted, op) == "no_match"
+
+
+@pytest.mark.parametrize("field", sorted(SILENT))
+def test_an_unread_topic_word_keeps_the_field_unclear(field):
+    op, none, wanted, word = SILENT[field]
+    for c in (official(f"{word} ayrıca değerlendirilir."), official(position_text=word)):
+        assert outcome(c, field, none, op) == "unknown"
+        assert outcome(c, field, wanted, op) == "unknown"
+
+
+@pytest.mark.parametrize("status", ["missing", "unreadable"])
+def test_a_text_that_was_not_read_is_unclear(status):
+    c = official(text_status=status)
+    assert outcome(c, "kpss_required", "hayır", "is") == "unknown"
+
+
+def test_a_short_notice_pointing_elsewhere_is_unclear():
+    c = official("Şartlar için www.kurum.gov.tr adresindeki kılavuza bakınız.")
+    assert outcome(c, "gender", "kadın") == "unknown"
+
+
+def test_kamu_ik_belirsiz_is_unclear_and_belirtilmemis_is_not_mentioned():
+    for stated, expected in (("belirsiz", "unknown"), ("belirtilmemis", "match")):
+        c = candidate(details=PositionDetails(kpss_requirement=stated), text="")
+        assert outcome(c, "kpss_required", "hayır", "is") == expected
+
+
+def test_gender_means_open_to_that_gender():
+    for wanted in ("kadın", "Bayan", "female"):
+        assert outcome(silent_row(), "gender", wanted) == "match"
+    men = candidate(details=PositionDetails(gender="male"), text="")
+    assert outcome(men, "gender", "kadın") == "no_match"
+    assert outcome(men, "gender", "erkek") == "match"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Koruma ve Güvenlik Görevlisi (Erkek)",
+        "KORUMA VE GÜVENLİK GÖREVLİSİ (ERKEK- SİLAHLI)",
+        "Koruma ve Güvenlik Görevlisi (Silahlı) - Erkek",
+    ],
+)
+def test_a_gender_marked_title_is_stated(title):
+    assert outcome(silent_row(title), "gender", "kadın") == "no_match"
+    assert outcome(silent_row(title), "gender", "erkek") == "match"
+
+
+def test_a_gender_word_that_is_part_of_the_job_name_is_unclear():
+    c = silent_row("Kadın Konukevi Görevlisi")
+    assert outcome(c, "gender", "erkek") == "unknown"
+
+
+def test_military_duty_of_male_applicants_does_not_close_a_post_to_women():
+    c = official("Erkek adaylar için askerlikle ilişiği bulunmamak.")
+    assert outcome(c, "gender", "kadın") == "match"
+
+
+def test_excluding_men_only_posts_keeps_posts_without_a_gender():
+    f = flt("gender", "erkek", effect="exclude")
+    assert _kept(silent_row(), f)
+    assert not _kept(candidate(details=PositionDetails(gender="male"), text=""), f)
+
+
+def test_age_without_a_stated_limit_is_open():
+    assert outcome(silent_row(), "age", "30", "is") == "match"
+    assert outcome(official(), "age", "30", "is") == "match"
+    assert outcome(official("18 yaşını doldurmuş adaylar."), "age", "30", "is") == "unknown"
+    lower = candidate(details=PositionDetails(age_min=18), text="")
+    assert outcome(lower, "age", "30", "is") == "match"
+    assert outcome(lower, "age", "17", "is") == "no_match"
+
+
+@pytest.mark.parametrize("field", ["experience", "language", "ales"])
+def test_not_mentioned_numbers_count_as_no_requirement(field):
+    assert outcome(silent_row(), field, "3", "lte") == "match"
+    assert outcome(silent_row(), field, "3", "gte") == "no_match"
+
+
+def test_notes_say_which_match_rests_on_silence():
+    f = flt("kpss_required", "hayır", op="is")
+    row, read = silent_row(), official()
+    assert filter_notes(f, read.job, read.position) == ["İlanda KPSS şartı yazmıyor."]
+    assert filter_notes(f, row.job, row.position) == [
+        "Kamu İK kaydında KPSS şartı yazmıyor; resmî ilandan kontrol edin."
+    ]
+    stated = candidate(details=PositionDetails(kpss_requirement="gerekmez"), text="")
+    assert filter_notes(f, stated.job, stated.position) == []
+    assert filter_notes(flt("province", "Ankara"), row.job, row.position) == []
+
+
+# --- Occupations -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Siber Güvenlik Uzmanı",
+        "SİBER GÜVENLİK UZMANI (1 KİŞİ)",
+        "Bilgi Güvenliği Uzmanı (Sızma Testi)",
+        "A Sınıfı İş Güvenlik Uzmanı",
+        "İş Sağlığı ve Güvenliği Uzmanı",
+        "Gıda Güvenliği Personeli",
+        "Ağ ve Güvenlik Uzmanı",
+    ],
+)
+def test_guard_search_skips_other_kinds_of_security(title):
+    c = silent_row(title)
+    for wanted in ("güvenlik", "güvenlik görevlisi"):
+        assert outcome(c, "occupation", wanted) != "match"
+
+
+def test_an_asked_for_security_phrase_still_matches():
+    c = silent_row("Siber Güvenlik Uzmanı")
+    assert outcome(c, "occupation", "siber güvenlik") == "match"
+    assert outcome(silent_row("Güvenlik Görevlisi"), "occupation", "güvenlik") == "match"
+
+
+@pytest.mark.parametrize(
+    ("wanted", "body"),
+    [
+        ("güvenlik", "Güvenlik soruşturması ve arşiv araştırması yapılacaktır."),
+        ("güvenlik", "Sosyal güvenlik kurumundan emekli olmamak."),
+        ("memur", "657 sayılı Devlet Memurları Kanununa göre çalıştırılacaktır."),
+        ("sürücü", "B sınıfı sürücü belgesine sahip olmak."),
+    ],
+)
+def test_boilerplate_does_not_name_an_occupation(wanted, body):
+    c = candidate(title="Destek Personeli", details=PositionDetails(), text=body)
+    assert outcome(c, "occupation", wanted) != "match"
+
+
+def test_driver_has_two_names():
+    assert outcome(silent_row("Sürücü"), "occupation", "şoför") == "match"
+    assert outcome(silent_row("Şoför (B Sınıfı)"), "occupation", "sürücü") == "match"
+
+
+# --- Rows attached to an official job ----------------------------------------
+
+
+def attached():
+    c = official("Temizlik görevlisi alınacaktır. KPSS şartı aranır.", title="Aşçı")
+    c.job.source = SourceName.sbb
+    c.position.id = "kamu_ik:abc#1"
+    c.job.title = "5 Sözleşmeli Personel Alacak"
+    return c
+
+
+def test_an_attached_row_is_filtered_by_its_own_data():
+    c = attached()
+    assert outcome(c, "occupation", "temizlik") == "no_match"
+    assert outcome(c, "occupation", "aşçı") == "match"
+    assert outcome(c, "kpss_required", "hayır", "is") == "match"
+
+
+def test_work_outside_an_occupation_does_not_name_it():
+    text = "Şoförlük dışındaki her türlü taşıma ve temizlik hizmetleri yapılacaktır."
+    c = candidate(title="Destek Personeli", details=PositionDetails(), text=text)
+    assert outcome(c, "occupation", "şoför") != "match"
+    assert outcome(c, "occupation", "temizlik") == "match"

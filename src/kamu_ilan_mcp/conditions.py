@@ -27,9 +27,12 @@ from .models import (
     Verdict,
 )
 from .places import parse_places, provinces
-from .text import fold
+from .text import fold as _fold_uncached
 
 K = ConditionKind
+
+# Siblings share their parent clauses, so the same strings are read again and again.
+fold = lru_cache(maxsize=65536)(_fold_uncached)
 
 Builder = Callable[[re.Match[str]], "list[Condition] | None"]
 
@@ -569,14 +572,16 @@ def _marker_style(text: str) -> str:
     return "number" if _NUMBERED.match(text) else "none"
 
 
-def _read(clauses: list[Clause], strict: bool) -> list[_Read]:
+@lru_cache(maxsize=4096)
+def _read_cached(pairs: tuple[tuple[str, str], ...], strict: bool) -> tuple[_Read, ...]:
     """Read each clause in its place: under preferences and alternatives nothing counts."""
     found: list[_Read] = []
     general = False
     preference = False
     lead: str | None = None  # marker style of a lead-in whose items are conditional
     open_end = False
-    for clause in clauses:
+    for clause_id, text in pairs:
+        clause = Clause(id=clause_id, text=text)
         folded = fold(clause.text)
         style = _marker_style(clause.text)
         heading = is_heading(clause.text, folded)
@@ -605,7 +610,7 @@ def _read(clauses: list[Clause], strict: bool) -> list[_Read]:
         if lead is None and folded.endswith((":", ";")) and introduces:
             lead = style
         open_end = bool(_ENDS_OPEN.search(folded))
-    return found
+    return tuple(found)
 
 
 _MENTIONS: dict[ConditionKind, re.Pattern[str]] = {
@@ -628,7 +633,7 @@ _MENTIONS: dict[ConditionKind, re.Pattern[str]] = {
 }
 
 
-def _mentioned_elsewhere(kind: ConditionKind, reads: list[_Read], shared: bool) -> bool:
+def _mentioned_elsewhere(kind: ConditionKind, reads: tuple[_Read, ...], shared: bool) -> bool:
     """Is there unread wording that might limit or cancel a condition of this kind?
 
     An exception anywhere counts. Any other mention counts against a condition
@@ -663,7 +668,7 @@ def _bounds(condition: Condition) -> list[tuple[str, str]]:
     return [(condition.kind.value, value.model_dump_json())]
 
 
-def _exam_year(reads: list[_Read]) -> int | None:
+def _exam_year(reads: tuple[_Read, ...]) -> int | None:
     pattern = re.compile(
         r"\b(\d{4}) yilinda yapil(?:acak|an) (?:[a-z]+ ){0,4}?(?:giris|sozlu|yazili|yarisma) sinav"
     )
@@ -671,11 +676,9 @@ def _exam_year(reads: list[_Read]) -> int | None:
     return years.pop() if len(years) == 1 else None
 
 
-def _from_text(job: Job, position: Position) -> list[Condition]:
-    whole = job.source == SourceName.sbb
-    reads = _read(job.clauses, whole or len(job.positions) > 1) + _read(position.clauses, whole)
+def _from_text(reads: tuple[_Read, ...], closes_at: datetime | None) -> list[Condition]:
     year = _exam_year(reads)
-    deadline = None if job.closes_at is None else job.closes_at.astimezone(ISTANBUL).date()
+    deadline = None if closes_at is None else closes_at.astimezone(ISTANBUL).date()
     found: list[Condition] = []
     for read in reads:
         for condition in read.analysis.conditions:
@@ -756,16 +759,49 @@ def _from_structured(details: PositionDetails, deadline: date | None) -> list[Co
     return found
 
 
+@dataclass(frozen=True)
+class _Source:
+    """Everything the conditions of a position depend on, so that it can be a cache key."""
+
+    shared: tuple[tuple[str, str], ...]
+    shared_strict: bool
+    own: tuple[tuple[str, str], ...]
+    own_strict: bool
+    closes_at: datetime | None
+    structured: str | None  # PositionDetails as JSON, when the source's fields count
+
+
+@lru_cache(maxsize=4096)
+def _conditions(source: _Source) -> tuple[Condition, ...]:
+    reads = _read_cached(source.shared, source.shared_strict)
+    reads += _read_cached(source.own, source.own_strict)
+    found = _from_text(reads, source.closes_at)
+    if source.structured is not None:
+        details = PositionDetails.model_validate_json(source.structured)
+        closes = source.closes_at
+        deadline = None if closes is None else closes.astimezone(ISTANBUL).date()
+        written = {c.kind for c in found}
+        found += [c for c in _from_structured(details, deadline) if c.kind not in written]
+    return tuple(found)
+
+
 def extract(job: Job, position: Position) -> list[Condition]:
     """Conditions that may decide eligibility; anything doubtful is left out."""
-    found = _from_text(job, position)
-    if job.source == SourceName.kamu_ik:
-        deadline = None if job.closes_at is None else job.closes_at.astimezone(ISTANBUL).date()
-        written = {c.kind for c in found}
-        found += [
-            c for c in _from_structured(position.structured, deadline) if c.kind not in written
-        ]
-    return found
+    # A row without the job's own id was attached from Kamu İK.
+    row = job.source == SourceName.kamu_ik or not position.id.startswith(f"{job.id}#")
+    whole = job.source == SourceName.sbb
+    return list(
+        _conditions(
+            _Source(
+                shared=tuple((c.id, c.text) for c in job.clauses),
+                shared_strict=whole or len(job.positions) > 1,
+                own=tuple((c.id, c.text) for c in position.clauses),
+                own_strict=whole and not row,
+                closes_at=job.closes_at,
+                structured=position.structured.model_dump_json() if row else None,
+            )
+        )
+    )
 
 
 # --- Checking ----------------------------------------------------------------

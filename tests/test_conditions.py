@@ -509,3 +509,22 @@ def test_a_later_part_that_qualifies_the_first_cancels_it(text):
 def test_bare_military_wording_never_rejects_someone_not_yet_called_up():
     profile = Profile(gender="male", military_status="not_completed")
     assert overall("Askerlikle ilişiği bulunmamak.", profile) == Verdict.unknown
+
+
+def test_a_kamu_ik_row_attached_to_an_official_job_keeps_its_structured_data():
+    parent = "Büro için:\na) En az lisans mezunu olmak."
+    details = PositionDetails(gender="female")
+    job, position = make("", job_text=parent, source=SourceName.sbb, structured=details)
+    position.id = "kamu_ik:abc#1"
+    (result,) = check(extract(job, position), Profile(gender="male"), NOW)
+    assert result.condition.source == "structured"
+    assert "Kamu İK" in result.reason
+
+
+def test_cached_extraction_follows_the_content():
+    first, position = make("Kadın olmak.")
+    second, other = make("Erkek olmak.")
+    assert [c.value.options for c in extract(first, position)] == [["female"]]
+    assert [c.value.options for c in extract(second, other)] == [["male"]]
+    extract(first, position).clear()
+    assert extract(first, position)

@@ -6,6 +6,11 @@ counted in ``FilterResult.unknown_counts``.
 
 ``FilterResult.removed_by_filter`` holds, per filter id, the number of positions
 that only this filter removes, i.e. what dropping it would bring back.
+
+A condition is stated, not mentioned, or unclear. "Not mentioned" means there is
+no such requirement, and is only claimed for a Kamu İK row (the source read the
+announcement) or a fully read official text without a word on the topic.
+Unclear is "unknown". This is for filtering only: eligibility never relies on it.
 """
 
 import re
@@ -14,7 +19,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from difflib import SequenceMatcher
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import Literal
 
 from .conditions import extract
@@ -37,6 +42,70 @@ from .text import fold
 
 Match = Literal["match", "no_match", "unknown"]
 
+# Words that show a text says something about a topic, even if it was not understood.
+_TOPICS = {
+    name: re.compile(pattern)
+    for name, pattern in {
+        "kpss": r"kpss|personeli? secme sinav",
+        "experience": r"tecrube|deneyim|calismis|calistigin|calistiklarin|mesleki hizmet"
+        r"|hizmet (?:belgesi|dokumu|suresi|cetveli)|yil.{0,40}(?:calis|gorev yap)",
+        "language": r"\byds\b|yokdil|yabanci dil|ingilizce|almanca|fransizca|arapca|rusca"
+        r"|toefl|dil (?:bilgisi|puan|belgesi|sinav)",
+        "ales": r"\bales\b|lisansustu egitim(?:i)? giris",
+        "military": r"asker",
+        "licence": r"ehliyet|surucu",
+        "residence": r"ikamet|oturmak|oturan|oturuyor|yerlesik",
+        "gender": r"\b(?:erkek|kadin|bayan|bay)(?:lar)?\b|cinsiyet",
+        "age": r"\byas(?:i|in|ini|inda|indan|ina|lari[a-z]*|tan)?\b|dogumlu|\bdogan|dogmus"
+        r"|dogum tarih",
+        "quota_type": r"engelli|eski hukumlu",
+    }.items()
+}
+# A short notice that sends the reader elsewhere does not list its conditions.
+_REFERS_ELSEWHERE = re.compile(r"kilavuz|internet (?:sitesi|adresi)|www\.|https?:")
+_SHORT_TEXT = 1500
+
+# Military duty of male applicants does not say who may apply.
+_MALE_WORDS = re.compile(r"\berkek(?: aday[a-z]*)?")
+_GENDER_LIMIT = re.compile(r"erkek olmak|\b(?:sadece|yalniz|yalnizca|kadin|bayan)\b|cinsiyet")
+
+_GENDER_NAMES = {
+    "kadin": "female",
+    "bayan": "female",
+    "female": "female",
+    "erkek": "male",
+    "bay": "male",
+    "male": "male",
+}
+_GENDER_WORD = r"(?:erkek|kadin|bayan|bay)"
+_QUALIFIER = r"(?:silahli|silahsiz|aday(?:lar)?|[^a-z()])"
+# "(Erkek)", "(ERKEK- SİLAHLI)", "... - Kadın": the title says who the post is for.
+_GENDER_IN_TITLE = re.compile(
+    rf"\((?:{_QUALIFIER})*{_GENDER_WORD}(?:{_QUALIFIER}|{_GENDER_WORD})*\)"
+    rf"|[-–]\s*{_GENDER_WORD}\s*$"
+)
+
+_folded = lru_cache(maxsize=65536)(fold)
+
+
+@lru_cache(maxsize=4096)
+def _topics(text: str) -> frozenset[str]:
+    """The topics the text has any word about."""
+    units = []
+    for unit in re.split(r"[.;](?=\s)|\n\s*\n", _folded(text)):
+        unit = " ".join(unit.split())
+        if "asker" in unit and not _GENDER_LIMIT.search(unit):
+            unit = _MALE_WORDS.sub("", unit)
+        units.append(unit)
+    joined = " . ".join(units)
+    return frozenset(name for name, pattern in _TOPICS.items() if pattern.search(joined))
+
+
+def _title_genders(title: str) -> list[str]:
+    found = _GENDER_IN_TITLE.finditer(fold(title))
+    words = [w for m in found for w in re.findall(rf"\b{_GENDER_WORD}\b", m[0])]
+    return sorted({_GENDER_NAMES[w] for w in words})
+
 
 @dataclass
 class _View:
@@ -44,6 +113,39 @@ class _View:
     position: Position
     sources: list[SourceName] = field(default_factory=list)
     status: Status | None = None
+    assumed: str | None = None  # the topic a result took as "not mentioned"
+
+    @property
+    def is_row(self) -> bool:
+        """A Kamu İK row, on its own job or attached to an official one."""
+        own = self.position.id.startswith(f"{self.job.id}#")
+        return self.job.source == SourceName.kamu_ik or not own
+
+    @property
+    def is_whole_announcement(self) -> bool:
+        """SBB's own single "position" stands for the whole announcement."""
+        return self.job.source == SourceName.sbb and not self.is_row
+
+    def silent(self, topic: str) -> bool:
+        """Is it safe to say the listing asks for nothing about this topic?"""
+        job, position = self.job, self.position
+        if self.is_row:
+            unclear = topic == "kpss" and position.structured.kpss_requirement == "belirsiz"
+            found = unclear or topic in _topics(position.title)
+        elif job.text_status != "ok":
+            return False
+        else:
+            body = (job.text, position.text)
+            short = len(job.text) + len(position.text) < _SHORT_TEXT
+            if short and any(_REFERS_ELSEWHERE.search(_folded(text)) for text in body):
+                return False
+            # One text at a time: siblings share the parent text and its cached result.
+            texts = (job.title, position.title, *body)
+            found = any(topic in _topics(text) for text in texts)
+        if found:
+            return False
+        self.assumed = topic
+        return True
 
     @cached_property
     def conditions(self) -> list[Condition]:
@@ -52,8 +154,7 @@ class _View:
     @property
     def body(self) -> str:
         """The position's own wording; an SBB announcement is the position's wording."""
-        whole = self.job.source == SourceName.sbb
-        return self.position.text or (self.job.text if whole else "")
+        return self.position.text or (self.job.text if self.is_whole_announcement else "")
 
     def of(self, kind: ConditionKind) -> list[Condition]:
         return [c for c in self.conditions if c.kind == kind]
@@ -109,6 +210,20 @@ def _yes_no(required: bool | None, f: Filter) -> Match:
     if required is None or not wanted & (_YES | _NO):
         return "unknown"
     return _decide(True, bool(wanted & (_YES if required else _NO)))
+
+
+def _wanted(f: Filter) -> set[str]:
+    return {fold(v) for v in f.values}
+
+
+def _named(view: _View, f: Filter, topic: str, have: list[str], hit: bool) -> Match:
+    """A requirement the user names ("B", "Ankara"), "yok" for none or "evet" for any."""
+    wanted = _wanted(f)
+    if have:
+        return _decide(True, hit or bool(wanted & _YES))
+    if view.silent(topic):
+        return _decide(True, bool(wanted & _NO))
+    return "unknown"
 
 
 # --- Fields ------------------------------------------------------------------
@@ -179,21 +294,57 @@ def _stem(word: str) -> str:
     return rf"\b{pattern}" + (r"\b" if len(word) < 4 else "")
 
 
+# Phrases in which an occupation's word means something else.
+_OTHER_SENSES = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"\b(?:siber|bilgi(?: sistemleri)?|veri|ag|sistem|network|bilisim|yazilim|uygulama|bulut"
+        r"|donanim|altyapi|gida|urun|yol|trafik|ucus|seyrusefer|sosyal|nukleer|cevre)"
+        r"(?: ve [a-z]+)? guvenli[gk][a-z]*",
+        r"\b(?:siber|ag|sistem|network) ve guvenlik",
+        r"\bis (?:sagligi ve )?guvenli[gk][a-z]*",
+        r"\bguvenlik (?:duvari|sorusturma[a-z]*|ve arsiv)",
+        r"\bdevlet memur[a-z]*|\bmemurlar[a-z]* kanun[a-z]*|\bmemuriyet[a-z]*",
+        r"\bsurucu (?:belgesi|belgeli)[a-z]*",
+        r"\b[a-z]+ disindaki",  # "şoförlük dışındaki her türlü hizmet"
+    )
+)
+_SYNONYMS = (("sofor", "surucu"),)
+
+
+def _without_other_senses(haystack: str, wanted: str) -> str:
+    """Drop those phrases, unless the user asked for one of them."""
+    for pattern in _OTHER_SENSES:
+        if not pattern.search(wanted):
+            haystack = pattern.sub(" ", haystack)
+    return haystack
+
+
+def _occupation_stem(word: str) -> str:
+    for names in _SYNONYMS:
+        if word in names:
+            return "(?:" + "|".join(_stem(name) for name in names) + ")"
+    return _stem(word)
+
+
 def _occupation(view: _View, f: Filter) -> Match:
     title = fold(view.position.title)
-    text = fold(view.body)
+    text = _folded(view.body)
     words = re.findall(r"[a-z]+", title)
-    whole = view.job.source == SourceName.sbb  # one "position" for the whole announcement
+    whole = view.is_whole_announcement
     wide = whole or all(w in _WIDE_TITLE_WORDS for w in words)
     mentioned = False
     for value in f.values:
         wanted = re.findall(r"[a-z]+", fold(value))
-        stems = [_stem(w) for w in wanted if w not in _ROLE_WORDS] or [_stem(w) for w in wanted]
+        named = [w for w in wanted if w not in _ROLE_WORDS] or wanted
+        stems = [_occupation_stem(w) for w in named]
         if not stems:
             continue
-        if all(re.search(s, title) for s in stems):
+        phrase = " ".join(wanted)
+        if all(re.search(s, _without_other_senses(title, phrase)) for s in stems):
             return "match"
-        mentioned = mentioned or all(re.search(s, text) for s in stems)
+        body = _without_other_senses(text, phrase) if wide else ""
+        mentioned = mentioned or all(re.search(s, body) for s in stems)
     if wide and mentioned:
         return "match"
     if whole:
@@ -261,7 +412,10 @@ def _kpss_min(view: _View, f: Filter) -> Match:
 
 
 def _kpss_required(view: _View, f: Filter) -> Match:
-    return _yes_no(_kpss_requirement(view), f)
+    required = _kpss_requirement(view)
+    if required is None and view.silent("kpss"):
+        required = False
+    return _yes_no(required, f)
 
 
 def _count(view: _View, f: Filter) -> Match:
@@ -285,7 +439,8 @@ def _residence(view: _View, f: Filter) -> Match:
     stated = view.position.structured.residence
     have = [fold(stated)] if stated else []
     have += [fold(x) for x in view.options(ConditionKind.residence)]
-    return _decide(bool(have), any(fold(v) in h for v in f.values for h in have))
+    hit = any(fold(v) in h for v in f.values for h in have)
+    return _named(view, f, "residence", have, hit)
 
 
 def _age_limits(view: _View) -> tuple[float | None, float | None]:
@@ -301,13 +456,16 @@ def _age_limits(view: _View) -> tuple[float | None, float | None]:
 def _age(view: _View, f: Filter) -> Match:
     """ "is 30": open to a 30 year old. "gte"/"lte": compares the upper age limit."""
     minimum, maximum = _age_limits(view)
+    unlimited = maximum is None and view.silent("age")
     if f.op in ("gte", "lte"):
-        return _compare(maximum, f, _number)
+        return _compare(float("inf") if unlimited else maximum, f, _number)
     ages = [v for v in map(_number, f.values) if v is not None]
     results = []
     for age in ages:
         if (minimum is not None and age < minimum) or (maximum is not None and age > maximum):
             results.append("no_match")
+        elif unlimited:
+            return "match"
         elif maximum is None or age == maximum:
             results.append("unknown")
         else:
@@ -316,15 +474,26 @@ def _age(view: _View, f: Filter) -> Match:
 
 
 def _gender(view: _View, f: Filter) -> Match:
+    """ "kadın" means open to women: only a post for men alone fails it."""
     stated = view.position.structured.gender
-    return _one_of([stated] if stated else view.options(ConditionKind.gender), f.values)
+    have: list[str] = [stated] if stated else view.options(ConditionKind.gender)
+    have = have or _title_genders(view.position.title)
+    wanted = {_GENDER_NAMES[v] for v in _wanted(f) if v in _GENDER_NAMES}
+    if not wanted:
+        return "unknown"
+    if have:
+        return _decide(True, bool(wanted & set(have)))
+    if not view.silent("gender"):
+        return "unknown"
+    # Excluding "men only" posts must not drop the ones open to everyone.
+    return "no_match" if f.effect == "exclude" else "match"
 
 
 def _licence(view: _View, f: Filter) -> Match:
     have = view.position.structured.licences or view.options(ConditionKind.licence)
-    if "*" in have:
-        return "match"
-    return _one_of(have, f.values)
+    wanted = {v.strip().upper() for v in f.values}
+    hit = bool(wanted & {x.upper() for x in have}) or ("*" in have and not _wanted(f) & _NO)
+    return _named(view, f, "licence", have, hit)
 
 
 def _experience(view: _View, f: Filter) -> Match:
@@ -333,19 +502,25 @@ def _experience(view: _View, f: Filter) -> Match:
     if years is None:
         found = [c.value.minimum for c in view.of(ConditionKind.experience)]
         years = next((y for y in found if y is not None), None)
-    if years is None and details.experience_required is False:
-        years = 0
     required = True if years else details.experience_required
-    if {fold(v) for v in f.values} & (_YES | _NO):
+    stated = required is not None or bool(view.of(ConditionKind.experience))
+    if years is None and (required is False or (not stated and view.silent("experience"))):
+        years, required = 0, False
+    if _wanted(f) & (_YES | _NO):
         return _yes_no(False if years == 0 else required, f)
     return _compare(years, f, _number)
 
 
 def _language(view: _View, f: Filter) -> Match:
     score = view.position.structured.language_min
+    found = view.of(ConditionKind.language)
     if score is None:
-        found = [c.value.minimum for c in view.of(ConditionKind.language)]
-        score = next((s for s in found if s is not None), None)
+        score = next((c.value.minimum for c in found if c.value.minimum is not None), None)
+    required = True if found or score is not None else None
+    if required is None and view.silent("language"):
+        score, required = 0, False
+    if _wanted(f) & (_YES | _NO):
+        return _yes_no(required, f)
     return _compare(score, f, _number)
 
 
@@ -353,15 +528,18 @@ def _ales(view: _View, f: Filter) -> Match:
     stated = view.position.structured.ales
     found = view.of(ConditionKind.ales)
     required = stated.required if stated else (True if found else None)
-    if {fold(v) for v in f.values} & (_YES | _NO):
-        return _yes_no(required, f)
     score = stated.min_score if stated else next((c.value.minimum for c in found), None)
+    if required is None and view.silent("ales"):
+        score, required = 0, False
+    if _wanted(f) & (_YES | _NO):
+        return _yes_no(required, f)
     return _compare(score, f, _number)
 
 
 def _military(view: _View, f: Filter) -> Match:
     stated = view.position.structured.military or view.of(ConditionKind.military)
-    return _yes_no(True if stated else None, f)
+    required = True if stated else (False if view.silent("military") else None)
+    return _yes_no(required, f)
 
 
 def _durations(view: _View) -> list[str]:
@@ -379,7 +557,9 @@ def _duration(view: _View, f: Filter) -> Match:
 
 def _quota_type(view: _View, f: Filter) -> Match:
     stated = view.position.structured.quota_type
-    return _one_of([stated] if stated else view.options(ConditionKind.quota_type), f.values)
+    have: list[str] = [stated] if stated else view.options(ConditionKind.quota_type)
+    hit = bool({fold(x) for x in have} & _wanted(f))
+    return _named(view, f, "quota_type", have, hit)
 
 
 _STATUS_NAMES = {
@@ -447,6 +627,33 @@ def _evaluate(f: Filter, view: _View) -> Match:
 def match_filter(f: Filter, job: Job, position: Position) -> Match:
     """ "status" is always unknown here; apply_filters reads it from the candidate."""
     return _evaluate(f, _View(job, position))
+
+
+_TOPIC_NAMES = {
+    "kpss": "KPSS şartı",
+    "experience": "deneyim şartı",
+    "language": "yabancı dil şartı",
+    "ales": "ALES şartı",
+    "military": "askerlik şartı",
+    "licence": "ehliyet şartı",
+    "residence": "ikamet şartı",
+    "gender": "cinsiyet şartı",
+    "age": "yaş sınırı",
+    "quota_type": "engelli veya eski hükümlü kontenjanı",
+}
+
+
+def filter_notes(f: Filter, job: Job, position: Position) -> list[str]:
+    """What a match took for granted because the listing does not mention it."""
+    view = _View(job, position)
+    if _evaluate(f, view) != "match" or view.assumed is None:
+        return []
+    name = _TOPIC_NAMES[view.assumed]
+    if view.assumed == "age" and _age_limits(view)[0] is not None:
+        name = "üst yaş sınırı"
+    if view.is_row:
+        return [f"Kamu İK kaydında {name} yazmıyor; resmî ilandan kontrol edin."]
+    return [f"İlanda {name} yazmıyor."]
 
 
 def apply_filters(goal: Goal, candidates: list[Candidate]) -> FilterResult:
