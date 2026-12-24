@@ -254,3 +254,148 @@ def test_position_specific_parent_wording_is_not_reused(store):
     save(store, job, answers(*[(ident, "met") for ident in needed]))
     with pytest.raises(ValueError, match="c1"):
         save(store, job, answers(("p2c1", "met"), ("p2c2", "met")), position=1)
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "Herhangi bir fakültenin şu alanlarından mezun sayılmak.",
+        "2026 KPSS sonucunda tabloda gösterilen asgari puanı almış olmak.",
+        "35 yaşından gün almamış bulunmak.",
+        "Cinsiyeti tabloda gösterildiği gibi olmak.",
+        "Askerlik hizmetini tabloda gösterildiği şekilde yapmış olmak.",
+    ],
+)
+def test_an_ai_answer_cannot_settle_what_the_server_could_not_read(store, clause):
+    profile = Profile(
+        educations=[Education(level=EducationLevel.lisans)],
+        birth_date=date(1995, 1, 1),
+        gender="male",
+        military_status="completed",
+    )
+    job = make(f"1- {clause}")
+    ids = [c.id for c in job.clauses + job.positions[0].clauses]
+    result = save(store, job, answers(*[(i, "met") for i in ids]), profile=profile)
+    assert result.eligibility.status == Status.maybe
+    assert any(clause in reason for reason in result.eligibility.reasons)
+    refused = save(store, job, answers(*[(i, "not_met") for i in ids]), profile=profile)
+    assert refused.eligibility.status == Status.not_eligible
+
+
+# --- Review load -------------------------------------------------------------
+
+
+def review_ids(job, position=0):
+    target = job.positions[position]
+    needed = clauses_to_review(job, target, check(extract(job, target), PROFILE, NOW))
+    return [c.id for c in needed.review]
+
+
+def test_a_sentence_the_position_repeats_is_reviewed_once():
+    job = make("Seyahate engeli bulunmamak.", parent="Seyahate engeli bulunmamak.")
+    assert review_ids(job) == ["p1c1"]
+
+
+BLOCKS = """1) Avukat pozisyonu için:
+a) Hukuk fakültesinden mezun olmak.
+b) Avukatlık ruhsatnamesine sahip olmak.
+2) Aşçı pozisyonu için:
+a) Aşçılık bölümünden mezun olmak.
+b) En az iki yıl aşçılık yapmış olmak.
+3) Tüm adaylar gece çalışabilecek durumda olmak zorundadır."""
+OWN = "a) Aşçılık bölümünden mezun olmak.\nb) En az iki yıl aşçılık yapmış olmak."
+
+
+def test_the_blocks_of_other_positions_are_not_reviewed():
+    assert review_ids(make(OWN, parent=BLOCKS)) == ["c4", "c7", "p1c1", "p1c2"]
+
+
+def test_blocks_stay_when_the_own_block_is_not_identified():
+    job = make("Aşçı olarak çalışacaktır.", parent=BLOCKS)
+    assert review_ids(job) == ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "p1c1"]
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Başarı listesi yazılı sınav sonuçlarına göre hazırlanacaktır.",
+        "Adaylar yerleştirme sonuçlarını kurumun internet sitesinden görüntüleyebilecektir.",
+        "Sınav sonuçlarına ilişkin itirazlar beş iş günü içinde komisyonca incelenir.",
+        "Her pozisyon için ilan edilen kontenjan sayısı kadar asil ve yedek aday belirlenecektir.",
+        "Başvurular 28/12/2026 - 11/01/2027 tarihleri arasında dijital ortamda alınacaktır.",
+        "Sınava katılmayan adaylar sınav hakkını kaybetmiş sayılacaktır.",
+        "Sözlü sınav puanı komisyon üyelerince verilen puanların aritmetik ortalaması alınarak "
+        "belirlenecektir.",
+        "Posta ile yapılan başvurular kabul edilmeyecektir.",
+    ],
+)
+def test_a_sentence_that_requires_nothing_is_not_reviewed(sentence):
+    job = make(parent=f"1- {sentence}")
+    assert "c1" not in review_ids(job)
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Başvurular şahsen yapılacak olup adayların Ankara'da ikamet etmesi gerekir.",
+        "Sınav sonuçlarına göre 35 yaşından gün almamış adaylar yedek belirlenecektir.",
+        "Sınava katılacak adayların lisans mezunu olmaları zorunludur.",
+        "Başvurular internetten alınacaktır; yalnız erkek adaylar başvurabilir.",
+        "Atanacaklar vardiyalı çalışacaktır.",
+        "Yazılı sınava en az 70 KPSS puanı olanlar çağrılacaktır.",
+        "Sonuçlar ilan edilecektir. Güvenlik kartı ibraz edemeyenlerin başvurusu alınmaz.",
+    ],
+)
+def test_a_doubtful_sentence_stays_in_the_review(sentence):
+    job = make(parent=f"1- {sentence}")
+    assert "c1" in review_ids(job)
+
+
+GROUPS = """1- Java Uzmanı pozisyonunda istihdam edilebilmek için;
+a) Java bilmek.
+b) Aşağıdaki alanlardan birinde çalışmış olmak:
+1. Bankacılık alanı.
+2- Ağ Uzmanı pozisyonunda istihdam edilebilmek için;
+a) Ağ yönetimi bilmek.
+3) Tüm adaylar gece çalışabilecek durumda olmak zorundadır."""
+
+
+def test_blocks_headed_by_the_post_to_be_filled_are_recognised():
+    job = make("a) Ağ yönetimi bilmek.", parent=GROUPS)
+    assert review_ids(job) == ["c5", "c7", "p1c1"]
+
+
+def test_an_own_block_that_is_worded_a_little_differently_stays():
+    parent = (
+        "1) Teknisyen pozisyonu için:\na) Elektrik bölümünden mezun olmak.\n"
+        "2) Aşçı pozisyonu için:\na) Aşçılık bölümünden mezun olmak.\n"
+        "b) Aşçılık belgesine sahip olmak.\nc) Gece çalışabilmek."
+    )
+    own = (
+        "a) Aşçılık bölümünden mezun olmak.\nb) Aşçılık belgesine sahip olmak.\n"
+        "c) Vardiyalı çalışabilmek."
+    )
+    other = "3) Şoför pozisyonu için:\na) Ağır vasıta ehliyetine sahip olmak."
+    job = make(own, parent=f"{parent}\n{other}")
+    # Identified by no block repeated whole: nothing but the repeats is left out.
+    assert review_ids(job) == ["c1", "c2", "c3", "c6", "c7", "c8", "p1c1", "p1c2", "p1c3"]
+
+
+def test_the_block_under_the_own_heading_is_never_dropped():
+    parent = (
+        "1- Java Uzmanı pozisyonunda istihdam edilebilmek için;\na) Java bilmek.\n"
+        "b) Spring bilmek.\n"
+        "2- DevOps Uzmanı pozisyonunda istihdam edilebilmek için;\na) Linux bilmek."
+    )
+    own = (
+        "1- Java Uzmanı pozisyonunda istihdam edilebilmek için;\na) İleri Java bilmek.\n"
+        "b) İleri Spring bilmek.\n"
+        "2- DevOps Uzmanı pozisyonunda istihdam edilebilmek için;\na) Linux bilmek."
+    )
+    assert review_ids(make(own, parent=parent))[:2] == ["c2", "c3"]
+
+
+def test_a_sentence_that_opens_a_list_stays_in_the_review():
+    text = "1- Başarı listesi, yapılacak yazılı ve sözlü aşamalardan sonra hazırlanacaktır; aday;"
+    job = make(parent=text)
+    assert "c1" in review_ids(job)

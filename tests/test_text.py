@@ -2,7 +2,14 @@ from datetime import date
 
 import pytest
 
-from kamu_ilan_mcp.text import fold, parse_day_range, split_clauses, strip_bbcode, text_version
+from kamu_ilan_mcp.text import (
+    _version,
+    fold,
+    parse_day_range,
+    split_clauses,
+    strip_bbcode,
+    text_version,
+)
 
 
 def test_fold_turkish() -> None:
@@ -128,3 +135,17 @@ def test_text_version_ignores_case_and_spacing_but_not_words() -> None:
     assert a != text_version(split_clauses("1- Lisans mezunu olmak."))
     assert len(a) == 12
     assert int(a, 16) >= 0
+
+
+def test_folding_and_text_versions_are_cached_with_a_bound():
+    clauses = split_clauses("1- En az lise mezunu olmak.\n2- Seyahate engeli bulunmamak.")
+    first = text_version(clauses)
+    for cached in (fold, _version):
+        assert cached.cache_info().maxsize
+    before = _version.cache_info().hits
+    assert text_version(clauses) == first
+    assert _version.cache_info().hits == before + 1
+
+
+def test_every_combining_mark_is_dropped():
+    assert fold("a\u20d7b\u0301 “Şart”") == "ab “sart”"

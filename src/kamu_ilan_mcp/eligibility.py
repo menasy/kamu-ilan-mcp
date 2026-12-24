@@ -6,7 +6,16 @@ import re
 from collections import Counter
 from datetime import datetime
 
-from .conditions import UNIVERSAL_KINDS, analyse, check, extract, is_heading
+from .conditions import (
+    UNCLEAR,
+    UNIVERSAL_KINDS,
+    analyse,
+    bare_sentence,
+    check,
+    extract,
+    is_heading,
+    sentences_of,
+)
 from .models import (
     Check,
     Clause,
@@ -46,6 +55,33 @@ _CONDITION_HINT = re.compile(
 )
 _PURE_TITLE = re.compile(r"(?:sartlar|sartlari|kosullar|kosullari|nitelikler)[\W]*$")
 
+# Announcements that list the positions one by one head each block like this.
+_BLOCK_HEADING = re.compile(
+    r"(?:pozisyonu|pozisyonlari|kadrosu|pozisyonunda istihdam edilebilmek) icin[\s:;]*$"
+)
+_LETTER_ITEM = re.compile(r"\s*(?:[-•]\s*)?[a-zçğıöşü]\s*[).]")
+_NUMBER_ITEM = re.compile(r"\s*\d{1,2}\.\s")  # sub-items of a lettered item
+
+# Sentences about what the institution will do. Each pattern names the act.
+_PROCEDURE = re.compile(
+    r"basari (?:listesi|siralamasi).*(?:hazirlanacak|olusturulacak|ilan edilecek)"
+    r"|(?:sonuc|liste)[a-z]*\b.*(?:ilan edilecek|duyurulacak|goruntuleyebilecek|yayimlanacak)"
+    r"|itiraz[a-z]*\b.*(?:incelen|degerlendiril|sonuclandiril)"
+    r"|(?:asil|yedek)\b.*(?:belirlenecek|ilan edilecek)"
+    r"|basvurular\b.*tarihleri arasinda.*alinacak"
+    r"|sinava katilmayan.*(?:kaybetmis|sayilacak)"
+    r"|aritmetik ortalamasi.*(?:belirlenecek|alinarak)"
+    r"|(?:posta|kargo|elden)[a-z ]*yapilan basvurular.*(?:kabul edilmeyecek|alinmayacak)"
+)
+# Any of these may speak of the applicant, so the sentence is left for review.
+_ASKS = re.compile(
+    r"olmak\b|olmamak|olmali|olmasi|olmalari|olmayan|bulunmamak|bulunmasi|bulunmayan|sahip"
+    r"|mezun|\byas(?:i|ini|indan|ina)?\b|dogum|ikamet|asker|ehliyet|surucu|sertifika|deneyim"
+    r"|tecrube|saglik rapor|\bboy(?:u)?\b|kilo|en az|asgari|sart|kosul|nitelik|basvuramaz"
+    r"|basvuramay|basvurabil|basvurusu|yalniz|sadece|zorunlu|gerek|hukumlu|engelli|cinsiyet"
+    r"|erkek|kadin|kpss.*\b\d\d\b"
+)
+
 # A parent clause with these words may mean something else for each position.
 _PER_POSITION = re.compile(r"pozisyon|kadro|unvan|tercih|tablo|ilgili|ozel sart|bolum|program")
 
@@ -68,8 +104,56 @@ def _covered(clause: Clause, checks: list[Check]) -> bool:
     return len(own) == len(found.conditions) and all(c.verdict != Verdict.unknown for c in own)
 
 
+def _states_nothing(clause: Clause) -> bool:
+    if clause.text.rstrip().endswith((":", ";")):
+        return False  # what follows may be read through it
+    sentences = sentences_of(clause.text)
+    return bool(sentences) and all(_PROCEDURE.search(s) and not _ASKS.search(s) for s in sentences)
+
+
+def _reviewed_elsewhere(job: Job, position: Position) -> set[str]:
+    """Shared clauses that the position's own wording already covers or rules out.
+
+    A sentence the position repeats is read there. When one block of a listing
+    by position is repeated whole, the row is identified, so the other blocks
+    speak of other positions.
+    """
+    mine = {bare_sentence(clause.text) for clause in position.clauses}
+    repeated = {c.id for c in job.clauses if bare_sentence(c.text) in mine}
+    blocks: list[list[str]] = []
+    block: list[str] | None = None
+    listing = False  # the block has an item that opens a numbered list
+    for clause in job.clauses:
+        if _BLOCK_HEADING.search(fold(clause.text)):
+            block, listing = [clause.id], False
+            blocks.append(block)
+        elif block is not None and _LETTER_ITEM.match(clause.text):
+            block.append(clause.id)
+            listing = listing or clause.text.rstrip().endswith(":")
+        elif block is not None and listing and _NUMBER_ITEM.match(clause.text):
+            block.append(clause.id)
+        else:
+            block = None
+    if not any(len(b) > 1 and repeated.issuperset(b[1:]) for b in blocks):
+        return repeated
+    headings = {c.id: _post_named(c.text) for c in job.clauses}
+    own = {_post_named(c.text) for c in position.clauses if _BLOCK_HEADING.search(fold(c.text))}
+    for heading, *items in blocks:
+        # A block the position shares half of may be its own, reworded.
+        if headings[heading] not in own and 2 * len(repeated & set(items)) < len(items):
+            repeated.update([heading, *items])
+    return repeated
+
+
+def _post_named(heading: str) -> str:
+    return re.sub(r"^[0-9ivx]+\s*[-.)]\s*", "", bare_sentence(heading))
+
+
 def clauses_to_review(job: Job, position: Position, checks: list[Check]) -> ReviewClauses:
     result = ReviewClauses()
+    # An open server check needs its clause answered, wherever the sentence is.
+    open_ids = {c.condition.clause_id for c in checks if c.verdict == Verdict.unknown}
+    elsewhere = _reviewed_elsewhere(job, position) - open_ids
     for clauses in (job.clauses, position.clauses):
         in_procedure = False
         for clause in clauses:
@@ -83,6 +167,9 @@ def clauses_to_review(job: Job, position: Position, checks: list[Check]) -> Revi
             elif re.search(r"(?:sartlar|kosullar)", folded) and len(folded) <= 80:
                 in_procedure = False
             if _covered(clause, checks):
+                continue
+            if clause.id in elsewhere or (clause.id not in open_ids and _states_nothing(clause)):
+                result.procedural.append(clause)
                 continue
             hidden = _CONDITION_HINT.search(folded) or analyse(clause.text).conditions
             if in_procedure and not hidden:
@@ -274,7 +361,10 @@ def final_status(
             and answer.verdict != Verdict.unknown
         )
         if c.verdict == Verdict.unknown and not settled:
-            open_reasons.append(c.reason)
+            quote = c.condition.value.options == [UNCLEAR]
+            open_reasons.append(
+                _quoted(job, position, c.condition.clause_id, c.reason) if quote else c.reason
+            )
     open_reasons += [
         _quoted(job, position, a.clause_id, a.reason)
         for a in answers.values()

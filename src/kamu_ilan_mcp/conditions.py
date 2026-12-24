@@ -27,18 +27,20 @@ from .models import (
     Verdict,
 )
 from .places import parse_places, provinces
-from .text import fold as _fold_uncached
+from .text import fold
 
 K = ConditionKind
 
-# Siblings share their parent clauses, so the same strings are read again and again.
-fold = lru_cache(maxsize=65536)(_fold_uncached)
 
 Builder = Callable[[re.Match[str]], "list[Condition] | None"]
 
 UNIVERSAL_KINDS = frozenset(
     {K.citizenship, K.public_rights, K.conviction, K.pension, K.contract_termination}
 )
+
+
+# A requirement of this kind is worded, but the server could not read it.
+UNCLEAR = "unclear"
 
 
 @dataclass(frozen=True)
@@ -77,7 +79,7 @@ def _strip_marker(text: str) -> str:
 
 
 @lru_cache(maxsize=8192)
-def _sentences(text: str) -> tuple[str, ...]:
+def sentences_of(text: str) -> tuple[str, ...]:
     """Folded sentences without their list marker and closing punctuation."""
     found = []
     for raw in _SENTENCE_BREAK.split(_strip_marker(text)):
@@ -161,7 +163,7 @@ _BORN = re.compile(
 
 _KPSS_TYPE = r"(?:kpss ?)?\(?(?:kpss ?)?p ?\d{1,3}\)?"
 _KPSS_TYPES = rf"{_KPSS_TYPE}(?:(?:, ?| veya | ya da ){_KPSS_TYPE})*"
-_KPSS_NAME = r"(?:kpss|kamu personeli? secme sinav[a-z]*(?: \(kpss\))?)"
+_KPSS_NAME = r"(?:kpss|kamu personeli? secme sinav[a-z]*(?:['’][a-z]+)?(?: \(kpss\))?)"
 _KPSS_PREFIX = re.compile(
     r"^(?:olcme, secme ve yerlestirme merkezi(?: baskanligi)?(?: \(osym\))? (?:tarafindan )?"
     r"|osym (?:tarafindan )?)"
@@ -214,6 +216,13 @@ _MILITARY_BARE = re.compile(
 _MILITARY_LIST = re.compile(
     rf"{_MALE_PREFIX}(?:askerlik (?:gorevini|hizmetini)|askerligini|muvazzaf askerlik hizmetini) "
     r"(?P<list>[a-z ,]+?) olmak"
+)
+# The civil service wording: done, deferred or not yet of age are all accepted.
+_MILITARY_STATUTE = re.compile(
+    rf"{_MALE_PREFIX}askerlik durumu (?:itibari(?:yla|yle))?[;,]? ?askerlikle ilgisi bulunmamak"
+    r" veya askerlik cagina gelmemis bulunmak(?:,)? ya da askerlik cagina gelmis ise "
+    r"muvazzaf askerlik hizmetini yapmis (?:yahut|veya) ertelenmis "
+    r"(?:veya|yahut) yedek sinifa gecirilmis olmak"
 )
 _MILITARY_WORDS = {
     "yapmis": "completed",
@@ -369,6 +378,10 @@ def _military(m: re.Match[str]) -> list[Condition] | None:
     return None if options is None else [_condition(K.military, options=options)]
 
 
+def _military_statute(_: re.Match[str]) -> list[Condition]:
+    return [_condition(K.military, options=["completed", "exempt", UNCLEAR_POSTPONEMENT])]
+
+
 def _licence(m: re.Match[str]) -> list[Condition]:
     classes = re.findall(rf"\b{_LICENCE_CLASS}\b", m["list"])
     return [_condition(K.licence, options=[c.upper() for c in classes])]
@@ -416,6 +429,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], Builder], ...] = (
     (_GENDER, _gender),
     (_MILITARY_BARE, _military),
     (_MILITARY_LIST, _military),
+    (_MILITARY_STATUTE, _military_statute),
     (_LICENCE, _licence),
     (_LICENCE_SHORT, _licence),
     (_RESIDENCE, _residence),
@@ -513,7 +527,7 @@ def analyse(text: str) -> Analysis:
     conditions: list[Condition] = []
     complete = True
     exception = False
-    for sentence in _sentences(text):
+    for sentence in sentences_of(text):
         found = _analyse_sentence(sentence)
         conditions.extend(found.conditions)
         if not found.complete:
@@ -564,6 +578,8 @@ class _Read:
     analysis: Analysis
     general: bool
     strict: bool
+    preferred: bool  # a preference, which requires nothing
+    special: bool  # under a heading for some positions only
 
 
 def _marker_style(text: str) -> str:
@@ -577,6 +593,7 @@ def _read_cached(pairs: tuple[tuple[str, str], ...], strict: bool) -> tuple[_Rea
     """Read each clause in its place: under preferences and alternatives nothing counts."""
     found: list[_Read] = []
     general = False
+    special = False
     preference = False
     lead: str | None = None  # marker style of a lead-in whose items are conditional
     open_end = False
@@ -594,18 +611,20 @@ def _read_cached(pairs: tuple[tuple[str, str], ...], strict: bool) -> tuple[_Rea
                 preference = False
         if heading or len(folded) < 100:
             if _SPECIAL.search(folded):
-                general = False
+                general, special = False, True
             elif _GENERAL.search(folded):
-                general = True
+                general, special = True, False
             elif heading and style != "sub":
                 general = False
         elif _SPECIAL.search(folded):
-            general = False
+            general, special = False, True
         analysis = analyse(clause.text)
         ignored = preference or lead is not None or open_end or "tercih" in folded
         if ignored:
             analysis = Analysis([], False)
-        found.append(_Read(clause, analysis, general, strict))
+        found.append(
+            _Read(clause, analysis, general, strict, preference or "tercih seb" in folded, special)
+        )
         introduces = _ONE_OF.search(folded) or _CONDITIONAL_LEAD.search(folded)
         if lead is None and folded.endswith((":", ";")) and introduces:
             lead = style
@@ -643,7 +662,7 @@ def _mentioned_elsewhere(kind: ConditionKind, reads: tuple[_Read, ...], shared: 
     for read in reads:
         if read.analysis.complete:
             continue
-        for sentence in _sentences(read.clause.text):
+        for sentence in sentences_of(read.clause.text):
             if not pattern.search(sentence):
                 continue
             if _analyse_sentence(sentence).complete and not (read.strict and not read.general):
@@ -651,6 +670,199 @@ def _mentioned_elsewhere(kind: ConditionKind, reads: tuple[_Read, ...], shared: 
             if (shared and read.strict) or _EXCEPTION.search(sentence):
                 return True
     return False
+
+
+# Kinds an AI answer may never settle: wording of one that was not read stays unknown.
+_DECIDED_BY_SERVER = (K.education, K.kpss, K.age, K.gender, K.military)
+# Kinds that may be read from whole-announcement text when every row shares them.
+_SHARED_BY_ROWS = frozenset({K.education, K.kpss, K.age, K.military})
+
+_NOT_A_DEGREE = re.compile(
+    r"mezuniyet (?:belge|tarih|bilgi|durum)[a-z]*|mezun belgesi"
+    r"|(?:yabanci|yurt ?disi(?:ndaki)?) [a-z ]{0,40}?mezunlar[a-z]*"
+)
+_LEVEL_WORD = re.compile(
+    r"\b(?:on lisans|onlisans|(?<!yuksek )lisans(?!ustu)|lise|ortaogretim|ilkokul|ilkogretim"
+    r"|ortaokul)\b"
+)
+_LEVEL_WORDS = {
+    "on lisans": EducationLevel.onlisans,
+    "onlisans": EducationLevel.onlisans,
+    "lisans": EducationLevel.lisans,
+    "lise": EducationLevel.lise,
+    "ortaogretim": EducationLevel.lise,
+    "ilkokul": EducationLevel.ilkokul,
+    "ilkogretim": EducationLevel.ortaokul,
+    "ortaokul": EducationLevel.ortaokul,
+}
+_KPSS_WORD = re.compile(r"kpss|kamu personeli? secme")
+_KPSS_DEMAND = re.compile(
+    r"\bp ?\d{1,3}\b|kpssp ?\d|\b(?:en az|asgari|taban)\b"
+    r"|puan[a-z]* (?:almis|almak|alan|olmak|sahip)|sinav[a-z]* (?:girmis|katilmis) ol"
+    r"|ve (?:daha yukari|uzeri) puan"
+)
+_AGE_DEMAND = re.compile(
+    r"yas(?:ini|ina)? (?:doldur|bitir|tamamla|gun al)|dogmus ol|sonra(?:ki tarihlerde)? dog"
+    r"|\bdogumlu|\byas (?:sart|sinir)|\d\d yasindan|yasindan (?:gun|buyuk|kucuk)"
+)
+_GENDER_WORD = re.compile(r"\b(?:erkek|kadin|bayan)\b|\bcinsiyet[a-z]*")
+_BOTH_GENDERS = re.compile(
+    r"\b(?:kadin|bayan) (?:ve|veya|/) ?erkek\b|\berkek (?:ve|veya|/) ?(?:kadin|bayan)\b"
+    r"|kadin/erkek|erkek/kadin"
+)
+_BODY_MEASURE = re.compile(r"\b(?:boy|boyu|boyunda|kilo|kilosu)\b")
+_MILITARY_DEMAND = re.compile(r"olmak|olmamak|bulunmama|olmamasi|yapmis|muaf|tecil")
+
+
+def _demands(kind: ConditionKind, sentence: str) -> bool:
+    """Does the sentence word a requirement of this kind? Too wide only means "unknown"."""
+    folded = fold(sentence)
+    if kind == K.education:
+        rest = _NOT_A_DEGREE.sub(" ", folded)
+        if "belge" in rest and not re.search(r"mezun(?:u)? (?:ol(?:mak|masi|anlar)\b)", rest):
+            return False  # a list of documents to hand in
+        return bool(
+            re.search(
+                r"\bmezun|\bbitirmis ol|diploma(?:si(?:na)?)? sahi[pb]"
+                r"|(?:ogrenim|egitim)(?:ini)? (?:tamamlamis|bitirmis) ol",
+                rest,
+            )
+        )
+    if kind == K.kpss:
+        if re.search(r"hak (?:kazandirmaz|saglamaz)|hak teskil etmez", folded):
+            return False
+        return bool(_KPSS_WORD.search(folded) and _KPSS_DEMAND.search(folded))
+    if kind == K.age:
+        return bool(_AGE_DEMAND.search(folded))
+    military = "asker" in folded
+    if kind == K.military:
+        return military and bool(_MILITARY_DEMAND.search(folded))
+    # A clause about the military duty of men, or their height, does not restrict who applies.
+    if military or _BODY_MEASURE.search(folded):
+        return False
+    return bool(_GENDER_WORD.search(_BOTH_GENDERS.sub(" ", folded)))
+
+
+def _sentence_kinds(sentence: str) -> set[ConditionKind]:
+    return {
+        c.kind for c in _analyse_sentence(_strip_marker(fold(sentence)).rstrip(" .,;:")).conditions
+    }
+
+
+def _key(value: ConditionValue) -> str:
+    return value.model_dump_json()
+
+
+def _shared_by_every_row(condition: Condition, reads: tuple[_Read, ...]) -> bool:
+    """Is this the only thing the announcement says about its kind, for every position?"""
+    kind, value = condition.kind, condition.value
+    whole = " ".join(fold(read.clause.text) for read in reads)
+    if re.search(
+        r"\bozel (?:sart|kosul|nitelik)|(?:pozisyon|kadro|unvan)[a-z]* icin aranan", whole
+    ):
+        return False
+    for read in reads:
+        if read.preferred:
+            continue
+        for sentence in sentences_of(read.clause.text):
+            if not _demands(kind, sentence):
+                continue
+            found = [c.value for c in read.analysis.conditions if c.kind == kind]
+            if not found or any(_key(v) != _key(value) for v in found):
+                return False
+    if kind == K.education:
+        rest = _NOT_A_DEGREE.sub(" ", whole)
+        named = {_LEVEL_WORDS[m[0]] for m in _LEVEL_WORD.finditer(rest)}
+        return named <= set(value.levels)
+    if kind == K.kpss:
+        types = {
+            f"P{n}" for n in re.findall(r"\bp ?(\d{1,3})\b|kpssp ?(\d{1,3})", whole) for n in n if n
+        }
+        return types <= set(value.options)
+    if kind == K.age:
+        ages = {float(n) for n in re.findall(r"\b(\d\d) (?:\([a-z ]+\) )?yas", whole)}
+        return ages <= {value.minimum, value.maximum}
+    return True
+
+
+_PLACED_BY_KPSS = re.compile(r"(?:dogrudan )kpss puan(?:i)? (?:siralamasina|sirasina) gore")
+_REFERRING = re.compile(r"belirtilen|belirlenen|aranan|istenen|gerekli olan|karsisinda")
+_CONCRETE = {
+    K.education: _LEVEL_WORD,
+    K.kpss: re.compile(r"\bp ?\d|kpssp ?\d|(?:en az|asgari) \d\d"),
+}
+
+
+def _only_refers(kind: ConditionKind, sentence: str) -> bool:
+    """Does it point at a requirement stated elsewhere without naming a value?"""
+    folded = fold(sentence)
+    return (
+        kind in _CONCRETE
+        and "tablo" not in folded
+        and bool(_REFERRING.search(folded))
+        and not _CONCRETE[kind].search(folded)
+    )
+
+
+def bare_sentence(text: str) -> str:
+    return _strip_marker(fold(text)).rstrip(" .,;:")
+
+
+def _other_rows(shared: tuple[_Read, ...], own: tuple[_Read, ...]) -> set[str]:
+    """Shared clauses that need not hold this row open.
+
+    Some positions carry their full wording themselves. A shared clause repeated
+    there is judged there; and when the shared text lists the positions one by
+    one (it repeats this row's special conditions), its special sections speak
+    of the other rows.
+    """
+    mine = {bare_sentence(read.clause.text) for read in own}
+    repeated = {read.clause.id for read in shared if bare_sentence(read.clause.text) in mine}
+    listing = any(
+        read.clause.id in repeated
+        and read.special
+        and any(_demands(kind, read.clause.text) for kind in _DECIDED_BY_SERVER)
+        for read in shared
+    )
+    if listing:
+        repeated |= {read.clause.id for read in shared if read.special}
+    return repeated
+
+
+def _unread(
+    shared: tuple[_Read, ...], own: tuple[_Read, ...], found: list[Condition]
+) -> list[Condition]:
+    """An "unclear" condition for each clause whose requirement was not turned into one."""
+    decided = {(c.kind, c.clause_id) for c in found}
+    known = {c.kind for c in found}
+    skipped = _other_rows(shared, own)
+    unclear = []
+    for read in shared + own:
+        if read.preferred or read.clause.id in skipped:
+            continue
+        sentences = sentences_of(read.clause.text)
+        for kind in _DECIDED_BY_SERVER:
+            demanding = [x for x in sentences if _demands(kind, x)]
+            if kind in known:
+                demanding = [x for x in demanding if not _only_refers(kind, x)]
+            if not demanding:
+                continue
+            here = (kind, read.clause.id) in decided
+            if here and all(kind in _sentence_kinds(x) for x in demanding):
+                continue
+            # A compound or partly read clause yields its condition from a part.
+            if here and len(demanding) == 1 and len(sentences) == 1:
+                continue
+            value = ConditionValue(options=[UNCLEAR])
+            unclear.append(Condition(kind=kind, value=value, clause_id=read.clause.id))
+    # Placement by exam score needs a score, even when no sentence asks for one.
+    if K.kpss not in known and all(c.kind != K.kpss for c in unclear):
+        for read in shared + own:
+            if _PLACED_BY_KPSS.search(fold(read.clause.text)):
+                value = ConditionValue(options=[UNCLEAR])
+                unclear.append(Condition(kind=K.kpss, value=value, clause_id=read.clause.id))
+                break
+    return unclear
 
 
 def _bounds(condition: Condition) -> list[tuple[str, str]]:
@@ -676,14 +888,21 @@ def _exam_year(reads: tuple[_Read, ...]) -> int | None:
     return years.pop() if len(years) == 1 else None
 
 
-def _from_text(reads: tuple[_Read, ...], closes_at: datetime | None) -> list[Condition]:
+def _from_text(
+    reads: tuple[_Read, ...], closes_at: datetime | None, promote: bool
+) -> list[Condition]:
     year = _exam_year(reads)
     deadline = None if closes_at is None else closes_at.astimezone(ISTANBUL).date()
     found: list[Condition] = []
+    promoted: set[tuple[ConditionKind, str]] = set()
     for read in reads:
         for condition in read.analysis.conditions:
             if read.strict and not read.general and condition.kind not in UNIVERSAL_KINDS:
-                continue
+                if not promote or condition.kind not in _SHARED_BY_ROWS:
+                    continue
+                if not _shared_by_every_row(condition, reads):
+                    continue
+                promoted.add((condition.kind, read.clause.id))
             value = condition.value
             if condition.kind == K.age and value.born_on_or_after is None:
                 reference = value.reference_date
@@ -710,7 +929,11 @@ def _from_text(reads: tuple[_Read, ...], closes_at: datetime | None) -> list[Con
         (c.kind, c.clause_id)
         for c in found
         if c.kind not in UNIVERSAL_KINDS
-        and _mentioned_elsewhere(c.kind, reads, c.clause_id in strict_ids)
+        and _mentioned_elsewhere(
+            c.kind,
+            reads,
+            c.clause_id in strict_ids and (c.kind, c.clause_id) not in promoted,
+        )
     }
     if any(c.value.not_mandatory for c in found if c.kind == K.kpss):
         found = [c for c in found if c.kind != K.kpss or c.value.not_mandatory]
@@ -769,20 +992,23 @@ class _Source:
     own_strict: bool
     closes_at: datetime | None
     structured: str | None  # PositionDetails as JSON, when the source's fields count
+    promote: bool  # the shared text is the position's own announcement
 
 
 @lru_cache(maxsize=4096)
 def _conditions(source: _Source) -> tuple[Condition, ...]:
-    reads = _read_cached(source.shared, source.shared_strict)
-    reads += _read_cached(source.own, source.own_strict)
-    found = _from_text(reads, source.closes_at)
+    shared = _read_cached(source.shared, source.shared_strict)
+    own = _read_cached(source.own, source.own_strict)
+    reads = shared + own
+    found = _from_text(reads, source.closes_at, source.promote)
     if source.structured is not None:
         details = PositionDetails.model_validate_json(source.structured)
         closes = source.closes_at
         deadline = None if closes is None else closes.astimezone(ISTANBUL).date()
         written = {c.kind for c in found}
         found += [c for c in _from_structured(details, deadline) if c.kind not in written]
-    return tuple(found)
+    text_found = [c for c in found if c.source == "text"]
+    return tuple(found + _unread(shared, own, text_found))
 
 
 def extract(job: Job, position: Position) -> list[Condition]:
@@ -801,6 +1027,7 @@ def extract(job: Job, position: Position) -> list[Condition]:
                 own_strict=whole and not row,
                 closes_at=job.closes_at,
                 structured=position.structured.model_dump_json() if row else None,
+                promote=whole and not attached,
             )
         )
     )
@@ -830,6 +1057,27 @@ _DEGREE_TYPES = {
 }
 
 
+_UNCLEAR_NAMES = {
+    K.education: "öğrenim",
+    K.kpss: "KPSS",
+    K.age: "yaş",
+    K.gender: "cinsiyet",
+    K.military: "askerlik",
+}
+
+
+def _check_unclear(kind: ConditionKind, profile: Profile) -> Result:
+    if kind == K.military and profile.gender == "female":
+        return _MET, "Askerlik şartı erkek adaylar içindir."
+    name = _UNCLEAR_NAMES[kind]
+    return _UNKNOWN, f"İlanda {name} şartı olabilecek bir ifade var; sunucu bunu çözemedi."
+
+
+def _capital(text: str) -> str:
+    """Capitalise the first letter the Turkish way: "ilkokul" becomes "İlkokul"."""
+    return ("İ" if text.startswith("i") else text[:1].upper()) + text[1:]
+
+
 def _check_education(value: ConditionValue, own: Education, profile: Profile) -> Result:
     wanted = value.levels[0]
     name = _LEVEL_NAMES[wanted]
@@ -842,15 +1090,15 @@ def _check_education(value: ConditionValue, own: Education, profile: Profile) ->
     if have == need:
         if value.mode == "exactly" and higher:
             return _NOT_MET, f"Yalnız {name} mezunları isteniyor; daha üst diplomanız var."
-        return _MET, f"{name.capitalize()} mezuniyeti isteniyor; diplomanız var."
+        return _MET, f"{_capital(name)} mezuniyeti isteniyor; diplomanız var."
     if have > need:
         if value.mode == "exactly":
             return _NOT_MET, f"Yalnız {name} mezunları isteniyor."
         return (
             _UNKNOWN,
-            f"{name.capitalize()} isteniyor; üst diploma sayılıyor mu belli değil.",
+            f"{_capital(name)} isteniyor; üst diploma sayılıyor mu belli değil.",
         )
-    return _NOT_MET, f"{name.capitalize()} mezuniyeti isteniyor."
+    return _NOT_MET, f"{_capital(name)} mezuniyeti isteniyor."
 
 
 def _check_excluded(value: ConditionValue, profile: Profile) -> Result:
@@ -1037,6 +1285,8 @@ def _check_one(
     condition: Condition, profile: Profile, now: datetime, own: Education | None
 ) -> Result:
     value = condition.value
+    if value.options == [UNCLEAR]:
+        return _check_unclear(condition.kind, profile)
     structured = condition.source == "structured"
     match condition.kind:
         case K.education:

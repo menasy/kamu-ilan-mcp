@@ -542,3 +542,44 @@ def test_work_outside_an_occupation_does_not_name_it():
     c = candidate(title="Destek Personeli", details=PositionDetails(), text=text)
     assert outcome(c, "occupation", "şoför") != "match"
     assert outcome(c, "occupation", "temizlik") == "match"
+
+
+# --- Departments from Kamu İK ------------------------------------------------
+
+
+def listed(text, departments=("İşletme",), status="ok"):
+    c = attached()
+    c.position.structured = PositionDetails(departments=list(departments))
+    c.job.text = text
+    c.job.text_status = status
+    return c
+
+
+def test_the_official_text_overrides_a_kamu_ik_department_list():
+    c = listed("Muhasebe ve Vergi Uygulamaları bölümünden mezun olmak.")
+    f = flt("department", "Muhasebe ve Vergi Uygulamaları")
+    assert match_filter(f, c.job, c.position) == "match"
+    assert filter_notes(f, c.job, c.position) == [
+        "Bu bölüm resmî ilanda geçiyor; Kamu İK listesinde yok."
+    ]
+
+
+def test_a_kamu_ik_list_alone_cannot_rule_out_a_department_of_a_readable_job():
+    assert outcome(listed("Şartlar kadro tablosundadır."), "department", "muhasebe") == "unknown"
+    assert outcome(listed("Şartlar.", departments=()), "department", "muhasebe") == "unknown"
+    # Without a list, one row of a long announcement may be the only one it speaks of.
+    assert outcome(listed("Muhasebe.", departments=()), "department", "muhasebe") == "unknown"
+    assert outcome(listed("Şartlar."), "department", "işletme") == "match"
+
+
+@pytest.mark.parametrize(("text", "status"), [("", "ok"), ("Muhasebe.", "missing")])
+def test_without_a_readable_official_text_the_list_decides(text, status):
+    assert outcome(listed(text, status=status), "department", "muhasebe") == "no_match"
+
+
+# --- A job with one position and no wording of its own -----------------------
+
+
+def test_a_single_position_reads_the_job_text():
+    c = official("Bilgisayar Mühendisliği mezunu olmak.")
+    assert outcome(c, "department", "bilgisayar mühendisliği") == "match"

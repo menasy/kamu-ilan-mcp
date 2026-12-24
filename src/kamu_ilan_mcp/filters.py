@@ -22,7 +22,7 @@ from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
 from typing import Literal
 
-from .conditions import extract
+from .conditions import UNCLEAR, extract
 from .models import (
     ISTANBUL,
     Candidate,
@@ -114,6 +114,7 @@ class _View:
     sources: list[SourceName] = field(default_factory=list)
     status: Status | None = None
     assumed: str | None = None  # the topic a result took as "not mentioned"
+    note: str | None = None  # why a match differs from what the listing states
 
     @property
     def is_row(self) -> bool:
@@ -149,12 +150,25 @@ class _View:
 
     @cached_property
     def conditions(self) -> list[Condition]:
-        return extract(self.job, self.position)
+        # An unclear condition states nothing a filter could compare.
+        found = extract(self.job, self.position)
+        return [c for c in found if c.value.options != [UNCLEAR]]
 
     @property
     def body(self) -> str:
-        """The position's own wording; an SBB announcement is the position's wording."""
-        return self.position.text or (self.job.text if self.is_whole_announcement else "")
+        """The position's own wording; a job's only position is worded by the job."""
+        own = self.position.id.startswith(f"{self.job.id}#")
+        single = own and self.job.source != SourceName.kamu_ik and len(self.job.positions) == 1
+        return self.position.text or (self.job.text if single else "")
+
+    @property
+    def official_text(self) -> str:
+        """The readable official wording behind a row from Kamu İK; "" when there is none."""
+        job = self.job
+        if job.source == SourceName.kamu_ik or job.text_status != "ok":
+            return ""
+        own = [p.text for p in job.positions if p.id.startswith(f"{job.id}#")]
+        return " ".join([job.text, *own]).strip()
 
     def of(self, kind: ConditionKind) -> list[Condition]:
         return [c for c in self.conditions if c.kind == kind]
@@ -356,8 +370,17 @@ def _department(view: _View, f: Filter) -> Match:
     stated = [fold(x) for x in view.position.structured.departments]
     stated += view.options(ConditionKind.department)
     wanted = [fold(v) for v in f.values]
+    if any(w in s for w in wanted for s in stated):
+        return "match"
+    if stated and view.is_row and view.official_text:
+        # Kamu İK lists often differ from the announcement, so they rule nothing out.
+        official = fold(view.official_text)
+        if not any(w in official for w in wanted):
+            return "unknown"
+        view.note = "Bu bölüm resmî ilanda geçiyor; Kamu İK listesinde yok."
+        return "match"
     if stated:
-        return _decide(True, any(w in s for w in wanted for s in stated))
+        return "no_match"
     text = fold(view.body)
     return _decide(any(w in text for w in wanted), True)
 
@@ -646,7 +669,11 @@ _TOPIC_NAMES = {
 def filter_notes(f: Filter, job: Job, position: Position) -> list[str]:
     """What a match took for granted because the listing does not mention it."""
     view = _View(job, position)
-    if _evaluate(f, view) != "match" or view.assumed is None:
+    if _evaluate(f, view) != "match":
+        return []
+    if view.note is not None:
+        return [view.note]
+    if view.assumed is None:
         return []
     name = _TOPIC_NAMES[view.assumed]
     if view.assumed == "age" and _age_limits(view)[0] is not None:

@@ -4,18 +4,29 @@ import hashlib
 import re
 import unicodedata
 from datetime import date
+from functools import lru_cache
 
 from .models import Clause
 
 _DOTTED = str.maketrans({"İ": "i", "I": "i", "ı": "i"})
 
 
+class _DropCombining(dict[int, int | None]):
+    """A translation table that learns each character once."""
+
+    def __missing__(self, code: int) -> int | None:
+        value = self[code] = None if unicodedata.combining(chr(code)) else code
+        return value
+
+
+_DROP_COMBINING = _DropCombining()
+
+
+@lru_cache(maxsize=65536)
 def fold(s: str) -> str:
     """Lowercase without diacritics and with single spaces, for matching only."""
     composed = unicodedata.normalize("NFC", s).translate(_DOTTED).casefold()
-    plain = "".join(
-        ch for ch in unicodedata.normalize("NFKD", composed) if not unicodedata.combining(ch)
-    )
+    plain = unicodedata.normalize("NFKD", composed).translate(_DROP_COMBINING)
     return " ".join(plain.split())
 
 
@@ -104,7 +115,13 @@ def split_clauses(s: str, prefix: str = "c") -> list[Clause]:
 
 def text_version(clauses: list[Clause]) -> str:
     """Short fingerprint of clause wording; AI reviews are bound to it."""
-    joined = "\n".join(fold(clause.text) for clause in clauses)
+    return _version(tuple(clause.text for clause in clauses))
+
+
+# Searching versions every position's clauses again on each call.
+@lru_cache(maxsize=16384)
+def _version(texts: tuple[str, ...]) -> str:
+    joined = "\n".join(fold(text) for text in texts)
     return hashlib.sha256(joined.encode()).hexdigest()[:12]
 
 
