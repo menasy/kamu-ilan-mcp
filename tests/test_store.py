@@ -23,7 +23,7 @@ from kamu_ilan_mcp.models import (
     TrackState,
     Verdict,
 )
-from kamu_ilan_mcp.store import Store, default_db_path
+from kamu_ilan_mcp.store import Store, default_db_path, lease_owner
 
 NOW = datetime(2026, 12, 24, 12, 0, tzinfo=ISTANBUL)
 KK = SourceName.kariyer_kapisi
@@ -121,6 +121,41 @@ def test_only_the_owner_releases_the_lease(store: Store) -> None:
     assert not store.sync_running(NOW)
 
 
+_HOLDER = """
+import sys, time
+from datetime import datetime
+from pathlib import Path
+from kamu_ilan_mcp.store import Store, lease_owner
+store = Store(Path(sys.argv[1]))
+assert store.try_sync_lease(lease_owner(), datetime.fromisoformat(sys.argv[2]), 600)
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+def test_a_lease_of_a_killed_process_is_free_at_once(path: Path, store: Store) -> None:
+    command = [sys.executable, "-c", _HOLDER, str(path), NOW.isoformat()]
+    holder = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)  # noqa: S603
+    try:
+        assert holder.stdout is not None and holder.stdout.readline() == "held\n"
+        assert store.sync_running(NOW)
+        assert not store.try_sync_lease(lease_owner(), NOW, 600)
+    finally:
+        holder.kill()
+        holder.wait()
+        if holder.stdout is not None:
+            holder.stdout.close()
+    assert not store.sync_running(NOW)
+    assert store.try_sync_lease(lease_owner(), NOW, 600)
+
+
+def test_jobs_are_counted_by_source_without_the_missing(store: Store) -> None:
+    store.upsert_jobs(KK, [job("1"), job("2")], False, NOW)
+    for _ in range(2):
+        store.mark_missing(KK, ["1"], NOW)
+    assert store.job_counts() == {KK: 1}
+
+
 def test_delete_user_data_keeps_public_jobs(store: Store) -> None:
     store.upsert_jobs(KK, [job("1")], True, NOW)
     store.save_profile(Profile(residence_province="Ankara"))
@@ -167,12 +202,34 @@ def test_existing_loose_permissions_are_tightened(path: Path) -> None:
 def test_schema_is_versioned_and_newer_files_are_refused(path: Path) -> None:
     Store(path).close()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         db.execute("PRAGMA user_version=99")
     db.close()
     with pytest.raises(RuntimeError):
         Store(path)
+
+
+def test_a_version_one_database_is_migrated_with_its_data(path: Path) -> None:
+    Store(path).close()
+    with sqlite3.connect(path) as db:
+        # Back to the first schema.
+        db.execute("ALTER TABLE jobs DROP COLUMN tries")
+        db.execute("ALTER TABLE jobs DROP COLUMN tried_at")
+        db.execute("DROP TABLE shrinks")
+        db.execute("DROP TABLE enabled_sources")
+        db.execute(
+            "INSERT INTO jobs (id, source, source_key, fingerprint, cancelled, fetched_at, data)"
+            " VALUES ('kariyer_kapisi:1', 'kariyer_kapisi', '1', 'fp', 0, ?, ?)",
+            (NOW.isoformat(), job("1").model_dump_json()),
+        )
+        db.execute("PRAGMA user_version=1")
+    db.close()
+    store = Store(path)
+    assert [j.id for j in store.list_jobs()] == ["kariyer_kapisi:1"]
+    store.upsert_jobs(KK, [job("1", text_status="unreadable")], False, NOW)
+    store.close()
+    Store(path).close()
 
 
 def test_default_path_follows_the_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

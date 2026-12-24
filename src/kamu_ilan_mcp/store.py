@@ -5,14 +5,17 @@ data. Nested models are stored as JSON; ids, source, dates and state have column
 """
 
 import os
+import socket
 import sqlite3
 import threading
 import time
 import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 from platformdirs import user_data_path
 
@@ -20,17 +23,26 @@ from .models import (
     Goal,
     Job,
     Position,
+    PositionDetails,
     Profile,
     Review,
     SourceHealth,
     SourceName,
+    TextStatus,
     TrackedJob,
     TrackState,
     refuse_national_id,
 )
+from .notices import keeps_open
+from .text import fold
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MISSES_BEFORE_MISSING = 2
+# A listing that holds less than half of the jobs still open is taken for a
+# broken one until it has lasted this long. Smaller sources are always believed.
+SHRINK_MIN_OPEN = 8
+SHRINK_ACCEPT_AFTER = timedelta(hours=48)
+_REPLACEABLE_FOR = timedelta(days=7)  # after the old announcement closed
 _BUSY_SECONDS = 5.0
 
 _SCHEMA = (
@@ -57,7 +69,76 @@ _SCHEMA = (
         id INTEGER PRIMARY KEY CHECK (id = 1), owner TEXT NOT NULL, expires_at REAL NOT NULL)""",
 )
 
+_SCHEMA_2 = (
+    "ALTER TABLE jobs ADD COLUMN tries INTEGER NOT NULL DEFAULT 0",  # bad reads in a row
+    "ALTER TABLE jobs ADD COLUMN tried_at TEXT",
+    "CREATE TABLE shrinks (source TEXT PRIMARY KEY, since TEXT NOT NULL)",
+    "CREATE TABLE enabled_sources (name TEXT PRIMARY KEY)",
+)
+
 _USER_TABLES = ("profile", "goals", "tracking", "seen", "reviews")
+
+
+@dataclass(frozen=True)
+class ReadState:
+    """What deciding whether to read a stored job again needs."""
+
+    fingerprint: str
+    closes_at: datetime | None
+    fetched_at: datetime
+    text_status: TextStatus
+    tries: int  # bad reads in a row
+    tried_at: datetime | None
+
+
+def _bare(job: Job) -> bool:
+    """No rows, or only the one an adapter makes up when it got none."""
+    rows = job.positions
+    return not rows or (
+        len(rows) == 1
+        and not rows[0].text
+        and not rows[0].places.provinces
+        and not rows[0].places.nationwide
+        and rows[0].structured == PositionDetails()
+    )
+
+
+def _worse(new: Job, old: Job) -> bool:
+    if old.text_status == "ok" and new.text_status != "ok":
+        return True
+    return new.source != SourceName.kamu_ik and _bare(new) and not _bare(old)
+
+
+def _same_announcement(a: Job, b: Job) -> bool:
+    """Institution and title agree, and the publication date or else the first day."""
+    if (fold(a.institution), fold(a.title)) != (fold(b.institution), fold(b.title)):
+        return False
+    if a.published or b.published:
+        return a.published == b.published
+    if a.opens_at is None or b.opens_at is None:
+        return False
+    return a.opens_at.date() == b.opens_at.date()
+
+
+def lease_owner() -> str:
+    """A name for this process's sync lease that shows whether it still lives."""
+    return f"{os.getpid()}@{socket.gethostname()}#{uuid4().hex}"
+
+
+def _dead(owner: str) -> bool:
+    """The owner was a process of this machine that is gone."""
+    pid, _, rest = owner.partition("@")
+    host = rest.rpartition("#")[0]
+    # On Windows a signal 0 would interrupt the process, so the lease just expires there.
+    if os.name != "posix" or not pid.isdecimal() or host != socket.gethostname():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def default_db_path() -> Path:
@@ -118,10 +199,11 @@ class Store:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise RuntimeError("Veritabanı bu sürümden daha yeni bir programla oluşturulmuş.")
-            if version == 0:
-                for statement in _SCHEMA:
-                    db.execute(statement)
-                db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            if version == SCHEMA_VERSION:
+                return
+            for statement in (*(_SCHEMA if version == 0 else ()), *_SCHEMA_2):
+                db.execute(statement)
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -147,21 +229,33 @@ class Store:
     def upsert_jobs(
         self, source: SourceName, jobs: list[Job], complete: bool, now: datetime
     ) -> None:
-        """Save jobs. ``complete`` says they are the source's whole current list."""
+        """Save jobs. ``complete`` says they are the source's whole current list.
+
+        A good copy is never replaced by a worse one; a bad read is counted.
+        """
         wrong = [job.id for job in jobs if job.source != source]
         if wrong:
             raise ValueError(f"Jobs of another source given for {source.value}: {wrong}")
         with self._write() as db:
             for job in jobs:
+                row = db.execute("SELECT data, tries FROM jobs WHERE id=?", (job.id,)).fetchone()
+                tries = 0 if row is None else int(row[1])
+                if row is not None:
+                    old = Job.model_validate_json(row[0])
+                    if _worse(job, old):
+                        self._keep_copy(db, old, job, tries + 1, now)
+                        continue
+                tries = tries + 1 if job.text_status == "unreadable" else 0
                 saved = job.model_copy(update={"fetched_at": now, "missing": False})
                 db.execute(
                     """INSERT INTO jobs (id, source, source_key, fingerprint, published,
-                        closes_at, cancelled, fetched_at, data)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        closes_at, cancelled, fetched_at, data, tries, tried_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (id) DO UPDATE SET fingerprint=excluded.fingerprint,
                         published=excluded.published, closes_at=excluded.closes_at,
                         cancelled=excluded.cancelled, fetched_at=excluded.fetched_at,
-                        data=excluded.data, misses=0""",
+                        data=excluded.data, misses=0, tries=excluded.tries,
+                        tried_at=excluded.tried_at""",
                     (
                         job.id,
                         source.value,
@@ -172,10 +266,83 @@ class Store:
                         job.cancelled,
                         now.isoformat(),
                         saved.model_dump_json(),
+                        tries,
+                        now.isoformat(),
                     ),
                 )
             if complete:
                 self._count_absences(db, source, {job.source_key for job in jobs})
+
+    def _keep_copy(
+        self, db: sqlite3.Connection, old: Job, new: Job, tries: int, now: datetime
+    ) -> None:
+        """Keep the stored text and rows, but not out of date: dates, title, cancellation."""
+        update: dict[str, object] = {
+            "title": new.title,
+            "cancelled": old.cancelled or new.cancelled,
+        }
+        if new.opens_at is not None:
+            update["opens_at"] = new.opens_at
+        if new.closes_at is not None:
+            update["closes_at"] = new.closes_at
+            update["close_time_known"] = new.close_time_known
+        kept = old.model_copy(update=update)
+        db.execute(
+            """UPDATE jobs SET data=?, closes_at=?, cancelled=?, tries=?, tried_at=?, misses=0
+            WHERE id=?""",
+            (
+                kept.model_dump_json(),
+                _iso(kept.closes_at),
+                kept.cancelled,
+                tries,
+                now.isoformat(),
+                kept.id,
+            ),
+        )
+
+    def accept_listing(self, source: SourceName, present: set[str], now: datetime) -> bool:
+        """Whether absences in this listing may count: not after a sudden sharp shrink."""
+        with self._write() as db:
+            rows = db.execute(
+                "SELECT source_key, closes_at FROM jobs "
+                "WHERE source=? AND misses<? AND cancelled=0",
+                (source.value, MISSES_BEFORE_MISSING),
+            ).fetchall()
+            still_open = [
+                key
+                for key, closes in rows
+                if closes is None or datetime.fromisoformat(closes) >= now
+            ]
+            listed = sum(key in present for key in still_open)
+            if len(still_open) < SHRINK_MIN_OPEN or listed * 2 >= len(still_open):
+                db.execute("DELETE FROM shrinks WHERE source=?", (source.value,))
+                return True
+            db.execute(
+                "INSERT OR IGNORE INTO shrinks VALUES (?, ?)", (source.value, now.isoformat())
+            )
+            since = db.execute(
+                "SELECT since FROM shrinks WHERE source=?", (source.value,)
+            ).fetchone()[0]
+            return now - datetime.fromisoformat(since) >= SHRINK_ACCEPT_AFTER
+
+    def read_state(self, source: SourceName) -> dict[str, ReadState]:
+        rows = self._rows(
+            "SELECT source_key, data, tries, tried_at FROM jobs WHERE source=?", source.value
+        )
+        found = {}
+        for key, data, tries, tried_at in rows:
+            job = Job.model_validate_json(str(data))
+            if job.fetched_at is None:  # upsert_jobs always sets it
+                continue
+            found[str(key)] = ReadState(
+                fingerprint=job.fingerprint,
+                closes_at=job.closes_at,
+                fetched_at=job.fetched_at,
+                text_status=job.text_status,
+                tries=int(str(tries)),
+                tried_at=None if tried_at is None else datetime.fromisoformat(str(tried_at)),
+            )
+        return found
 
     def mark_missing(
         self, source: SourceName, present_keys: Iterable[str], now: datetime
@@ -205,6 +372,9 @@ class Store:
         for data, misses in self._rows(sql, *args):
             job = Job.model_validate_json(str(data))
             job.missing = int(str(misses)) >= MISSES_BEFORE_MISSING
+            # Also for rows saved before the rule knew these titles.
+            if job.cancelled and keeps_open(job.title):
+                job.cancelled = False
             jobs.append(job)
         return jobs
 
@@ -225,6 +395,64 @@ class Store:
     def fingerprints(self, source: SourceName) -> dict[str, str]:
         rows = self._rows("SELECT source_key, fingerprint FROM jobs WHERE source=?", source.value)
         return {str(key): str(fingerprint) for key, fingerprint in rows}
+
+    def relink_replaced(
+        self, source: SourceName, new_ids: Iterable[str], listed: set[str], now: datetime
+    ) -> None:
+        """Carry the user's data over when a source gave an announcement a new id.
+
+        That is when exactly one job that left the listing and exactly one newly
+        listed job are the same announcement.
+        """
+        jobs = self._jobs("WHERE source=?", source.value)
+        by_id = {job.id: job for job in jobs}
+        for ident in new_ids:
+            new = by_id.get(ident)
+            if new is None:
+                continue
+            same = [job for job in jobs if _same_announcement(job, new)]
+            old = [
+                job
+                for job in same
+                if job.source_key not in listed
+                and not job.cancelled
+                and (job.closes_at is None or job.closes_at >= now - _REPLACEABLE_FOR)
+            ]
+            if len(old) == 1 and sum(job.source_key in listed for job in same) == 1:
+                self._replace_id(old[0].id, new.id)
+
+    def _replace_id(self, old: str, new: str) -> None:
+        with self._write() as db:
+            root, passed = old, {old}
+            while row := db.execute("SELECT merged_id FROM aliases WHERE id=?", (root,)).fetchone():
+                if row[0] in passed:
+                    break
+                root = str(row[0])
+                passed.add(root)
+            # An old id that was joined to others keeps that merged id.
+            pair = (old, new) if root == old else (new, root)
+            db.execute("INSERT OR IGNORE INTO aliases VALUES (?, ?)", pair)
+            db.execute("UPDATE OR IGNORE tracking SET job_id=? WHERE job_id=?", (new, old))
+            db.execute(
+                "INSERT OR IGNORE INTO seen SELECT ?, seen_at FROM seen WHERE job_id=?", (new, old)
+            )
+            prefix = f"{old}#"
+            reviews = db.execute(
+                "SELECT data FROM reviews WHERE substr(position_id, 1, ?)=?", (len(prefix), prefix)
+            ).fetchall()
+            for (data,) in reviews:
+                review = Review.model_validate_json(data)
+                row_number = review.position_id.removeprefix(prefix)
+                moved = review.model_copy(update={"position_id": f"{new}#{row_number}"})
+                db.execute(
+                    "INSERT OR IGNORE INTO reviews VALUES (?, ?, ?, ?)",
+                    (
+                        moved.position_id,
+                        moved.profile_hash,
+                        moved.text_version,
+                        moved.model_dump_json(),
+                    ),
+                )
 
     def save_alias(self, id: str, merged_id: str) -> None:
         """Remember the merged id of a source id; the first one saved stays."""
@@ -391,7 +619,7 @@ class Store:
         """Take or renew the single sync lease; False while another owner holds it."""
         with self._write() as db:
             row = db.execute("SELECT owner, expires_at FROM lease WHERE id=1").fetchone()
-            if row and row[0] != owner and row[1] > now.timestamp():
+            if row and row[0] != owner and row[1] > now.timestamp() and not _dead(row[0]):
                 return False
             db.execute(
                 "INSERT OR REPLACE INTO lease VALUES (1, ?, ?)", (owner, now.timestamp() + seconds)
@@ -403,7 +631,32 @@ class Store:
             db.execute("DELETE FROM lease WHERE owner=?", (owner,))
 
     def sync_running(self, now: datetime) -> bool:
-        return bool(self._rows("SELECT 1 FROM lease WHERE expires_at > ?", now.timestamp()))
+        rows = self._rows("SELECT owner FROM lease WHERE expires_at > ?", now.timestamp())
+        return any(not _dead(str(owner)) for (owner,) in rows)
+
+    def set_enabled_sources(self, names: Iterable[SourceName]) -> None:
+        """Which sources are switched on; saving joins waits for exactly these."""
+        with self._write() as db:
+            db.execute("DELETE FROM enabled_sources")
+            db.executemany(
+                "INSERT OR IGNORE INTO enabled_sources VALUES (?)",
+                [(name.value,) for name in names],
+            )
+
+    def all_sources_read(self) -> bool:
+        """Every switched-on source has been read successfully at least once."""
+        rows = self._rows(
+            "SELECT s.last_success FROM enabled_sources e LEFT JOIN sources s USING (name)"
+        )
+        return bool(rows) and all(last is not None for (last,) in rows)
+
+    def job_counts(self) -> dict[SourceName, int]:
+        """Listed jobs per source, without reading them."""
+        rows = self._rows(
+            "SELECT source, COUNT(*) FROM jobs WHERE misses<? GROUP BY source",
+            MISSES_BEFORE_MISSING,
+        )
+        return {SourceName(str(name)): int(str(count)) for name, count in rows}
 
     # --- user data ----------------------------------------------------------
 

@@ -8,6 +8,7 @@ from kamu_ilan_mcp.merge import (
     job_view,
     merge_jobs,
     merge_stored,
+    notice_notes,
     resolve_id,
 )
 from kamu_ilan_mcp.models import (
@@ -423,12 +424,51 @@ def test_extension_ignores_a_job_already_closed_when_it_was_published() -> None:
     assert len(merge_jobs([closed, extension()])) == 2
 
 
+@pytest.mark.parametrize("title", ["2 MÜHENDİS ALIMI KISMİ İPTAL İLANI", "Düzeltme ve Kısmi İptal"])
+def test_a_partial_cancellation_leaves_the_job_listed_with_a_note(title: str) -> None:
+    target = job(SBB, "a", UNI, "2 MÜHENDİS ALACAK")
+    notice = job(SBB, "kismi", UNI, title, published=22)
+    [merged] = merge_jobs([target, notice])
+    assert not merged.cancelled and merged.primary == target
+    assert [n.id for n in merged.notices] == [notice.id]
+    [note] = notice_notes(merged)
+    assert title in note and notice.official_url in note
+
+
+def test_a_partial_cancellation_that_fits_no_job_is_listed_itself() -> None:
+    one = job(SBB, "a", UNI, "2 MÜHENDİS ALACAK")
+    two = job(SBB, "b", UNI, "3 MUHASEBECİ ALACAK")
+    notice = job(SBB, "kismi", UNI, "KISMİ İPTAL İLANI", published=22)
+    merged = merge_jobs([one, two, notice])
+    own = by_id(merged, notice.id)
+    assert own.notices == [] and not own.cancelled
+    assert by_id(merged, one.id).related_notices == [notice.id]
+    assert by_id(merged, two.id).related_notices == [notice.id]
+
+
+def test_a_new_opening_of_cancelled_posts_is_an_ordinary_job() -> None:
+    title = "İptal Edilen Kadrolar İçin Yeniden 2 Mühendis Alım İlanı"
+    again = job(SBB, "a", UNI, title, cancelled=True)  # the adapter's title rule says so
+    [merged] = merge_jobs([again])
+    assert merged.notices == [] and not merged.cancelled and not merged.primary.cancelled
+
+
+def test_cancelling_the_new_opening_still_cancels() -> None:
+    title = "İptal Edilen Kadrolar İçin Yeniden Alım İlanının İptali"
+    [merged] = merge_jobs([job(SBB, "a", UNI, title, cancelled=True)])
+    assert [n.id for n in merged.notices] == [merged.id]
+
+
 # --- the store ---------------------------------------------------------------
 
 
 @pytest.fixture
 def store(tmp_path: Path) -> Store:
-    return Store(tmp_path / "kamu.sqlite3")
+    store = Store(tmp_path / "kamu.sqlite3")
+    store.set_enabled_sources([KK, SBB, KIK])
+    for name in (KK, SBB, KIK):
+        store.record_source(name, True, None, NOW, 0)
+    return store
 
 
 def save(store: Store, *jobs: Job) -> None:
@@ -478,6 +518,72 @@ def test_merge_stored_can_leave_the_store_untouched(store: Store) -> None:
     [merged] = merge_stored(store, save=False)
     assert merged.id == kik.id
     assert store.resolve_alias(kk.id) == kk.id
+
+
+def gone(store: Store, source: SourceName, *present: str) -> None:
+    for _ in range(2):
+        store.mark_missing(source, present, NOW)
+
+
+def test_a_cancellation_outlives_its_notice(store: Store) -> None:
+    target = job(KK, "a", UNI, "2 MÜHENDİS ALIMI", count=2)
+    save(store, target, cancel())
+    assert merge_stored(store)[0].cancelled
+    gone(store, SBB)
+    [merged] = merge_stored(store)
+    assert merged.cancelled and merged.id == target.id
+
+
+def test_a_tracked_job_replaced_by_a_cancellation_is_cancelled(store: Store) -> None:
+    target = job(SBB, "a", UNI, "2 MÜHENDİS ALACAK")
+    save(store, target)
+    store.set_tracking(target.id, TrackState.applied, "", NOW)
+    save(store, cancel())
+    gone(store, SBB, "iptal")
+    [merged] = merge_stored(store)
+    assert merged.id == target.id and merged.cancelled
+
+
+def test_a_tracked_job_retitled_as_cancelled_is_cancelled(store: Store) -> None:
+    save(store, job(SBB, "a", UNI, "2 MÜHENDİS ALACAK"))
+    store.set_tracking("sbb:a", TrackState.saved, "", NOW)
+    save(store, job(SBB, "a", UNI, "2 MÜHENDİS ALACAK İPTAL İLANI", cancelled=True))
+    [merged] = merge_stored(store)
+    assert merged.cancelled
+
+
+def test_missing_jobs_are_not_listed(store: Store) -> None:
+    save(store, job(SBB, "a", UNI, "2 MÜHENDİS ALACAK"), job(SBB, "b", UNI, "1 MEMUR ALACAK"))
+    store.set_tracking("sbb:a", TrackState.saved, "", NOW)
+    gone(store, SBB)
+    assert merge_stored(store) == []
+
+
+@pytest.mark.parametrize("enabled", [[KK, SBB, KIK], []])
+def test_no_join_is_saved_until_every_enabled_source_has_been_read(
+    tmp_path: Path, enabled: list[SourceName]
+) -> None:
+    store = Store(tmp_path / "kamu.sqlite3")
+    store.set_enabled_sources(enabled)
+    store.record_source(KK, True, None, NOW, 0)
+    store.record_source(SBB, False, "yok", NOW, 0)
+    kk = job(KK, "a", UNI, "2 MÜHENDİS ALIMI", count=2)
+    save(store, kk, job(KIK, "b", UNI, "Mühendis", count=2))
+    [merged] = merge_stored(store)
+    assert len(merged.sources) == 2
+    assert store.resolve_alias("kamu_ik:b") == "kamu_ik:b"
+    assert store.resolve_alias(kk.id) == kk.id
+
+
+def test_a_switched_off_source_is_not_waited_for(tmp_path: Path) -> None:
+    store = Store(tmp_path / "kamu.sqlite3")
+    store.set_enabled_sources([KK, SBB])
+    store.record_source(KK, True, None, NOW, 0)
+    store.record_source(SBB, True, None, NOW, 0)
+    kk = job(KK, "a", UNI, "2 MÜHENDİS ALIMI", count=2)
+    save(store, job(SBB, "b", UNI, "2 MÜHENDİS ALACAK"), kk)
+    [merged] = merge_stored(store)
+    assert store.resolve_alias(kk.id) == merged.id != kk.id
 
 
 # --- one announcement split into several Kamu İK records ----------------------

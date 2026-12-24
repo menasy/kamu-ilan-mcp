@@ -8,7 +8,6 @@ import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
-from uuid import uuid4
 
 from .merge import merge_stored
 from .models import (
@@ -21,17 +20,25 @@ from .models import (
     SyncReport,
 )
 from .sources.base import JobRef, Source, SourceError
-from .store import Store
+from .store import ReadState, Store, lease_owner
 
 STALE_AFTER = timedelta(minutes=60)
 MAX_DETAIL_ATTEMPTS = 3
+REFETCH_AFTER = timedelta(hours=24)  # an open job's details may change unannounced
+REFRESH_PER_CYCLE = 20  # such rereads per source and cycle, soonest closing first
+_CLOSING_DAY_WINDOW = timedelta(days=7)
+_UNREADABLE_DELAY = timedelta(hours=1)  # doubles with every bad read in a row
 _RETRY_BAD_AFTER = timedelta(hours=24)
 _MAX_TRANSPORT_FAILURES = 3  # in a row: the site is not answering
 _CHECK_SECONDS = 300.0
-_LEASE_SECONDS = 180.0
-_RENEW_SECONDS = 30.0
+_LEASE_SECONDS = 90.0
+_RENEW_SECONDS = 20.0
 _CRASHED = "Kaynak okunurken beklenmeyen bir hata oldu."
 _EMPTY_LIST = "Kaynak boş liste döndürdü; sayfa yapısı değişmiş olabilir. Eski ilanlar korundu."
+_SHRUNK = (
+    "Kaynak beklenenden çok kısa bir liste döndürdü; sayfa yapısı değişmiş olabilir. "
+    "Eski ilanlar korundu."
+)
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +48,53 @@ _Attempt = tuple[SourceName, str, str]
 def _closed(ref: JobRef, today: date) -> bool:
     closes = getattr(ref, "closes", None)  # adapters that list the last day
     return isinstance(closes, date) and closes < today
+
+
+def _waiting(state: ReadState, now: datetime) -> bool:
+    """Read badly not long ago."""
+    if not state.tries or state.tried_at is None:
+        return False
+    delay = min(_UNREADABLE_DELAY * 2 ** min(state.tries - 1, 10), _RETRY_BAD_AFTER)
+    return now - state.tried_at < delay
+
+
+def _plan(
+    refs: list[JobRef], known: dict[str, ReadState], now: datetime
+) -> tuple[list[JobRef], set[str], int]:
+    """What to read now in order, the unread keys among it, and those still waiting."""
+    today = now.astimezone(ISTANBUL).date()
+    new: list[JobRef] = []
+    closing: list[JobRef] = []  # last checked before the day they close
+    old: list[tuple[date, JobRef]] = []
+    waiting = 0
+    for ref in refs:
+        if _closed(ref, today):
+            continue
+        state = known.get(ref.key)
+        if state is None:
+            new.append(ref)
+            continue
+        unread = (
+            state.fingerprint != ref.fingerprint
+            or state.text_status == "unreadable"
+            or state.tries > 0
+        )
+        if _waiting(state, now):
+            waiting += unread
+            continue
+        if unread:
+            new.append(ref)
+            continue
+        closes = None if state.closes_at is None else state.closes_at.astimezone(ISTANBUL).date()
+        checked = state.fetched_at.astimezone(ISTANBUL).date()
+        if closes and checked < closes <= today and today - closes <= _CLOSING_DAY_WINDOW:
+            closing.append(ref)
+        elif (closes is None or closes >= today) and now - state.fetched_at >= REFETCH_AFTER:
+            old.append((closes or date.max, ref))
+    new.sort(key=lambda ref: ref.published or date.min, reverse=True)
+    old.sort(key=lambda entry: entry[0])
+    again = [ref for _, ref in old[:REFRESH_PER_CYCLE]]
+    return [*closing, *new, *again], {ref.key for ref in new}, waiting
 
 
 class SyncService:
@@ -54,7 +108,8 @@ class SyncService:
         self._store = store
         self._sources = {source.name: source for source in sources}
         self._clock = clock
-        self._owner = uuid4().hex
+        self._owner = lease_owner()
+        store.set_enabled_sources(self._sources)
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._lease_lost = False
@@ -124,7 +179,7 @@ class SyncService:
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(self._sync_source(source)) for source in due]
             if due and not self._lease_lost:
-                await asyncio.to_thread(self._save_joins)
+                await asyncio.to_thread(merge_stored, self._store)
         finally:
             heartbeat.cancel()
         return SyncReport(results=[task.result() for task in tasks])
@@ -136,33 +191,28 @@ class SyncService:
                 self._lease_lost = True
                 return
 
-    def _save_joins(self) -> None:
-        # A join is permanent, so wait until every source has been read once:
-        # until then a rival candidate may simply not have arrived yet.
-        read = {h.name for h in self._store.source_health() if h.last_success}
-        if set(self._sources) <= read:
-            merge_stored(self._store)
-
     async def _sync_source(self, source: Source) -> SourceSyncResult:
         name = source.name
         result = SourceSyncResult(name=name, ok=True)
         unread = 0
         self._unread[name] = 0
+        present: set[str] = set()
+        arrived: list[str] = []  # ids of announcements stored for the first time
         try:
             refs = list({ref.key: ref for ref in await source.list_refs()}.values())
-            known = await asyncio.to_thread(self._store.fingerprints, name)
+            known = await asyncio.to_thread(self._store.read_state, name)
             if not refs and known:
                 raise SourceError("changed", _EMPTY_LIST)
             result.listed = len(refs)
-            result.missing = len(
-                await asyncio.to_thread(
-                    self._store.mark_missing, name, [ref.key for ref in refs], self._clock()
+            present.update(ref.key for ref in refs)
+            if await asyncio.to_thread(self._store.accept_listing, name, present, self._clock()):
+                result.missing = len(
+                    await asyncio.to_thread(self._store.mark_missing, name, present, self._clock())
                 )
-            )
-            today = self._clock().astimezone(ISTANBUL).date()
-            todo = [r for r in refs if known.get(r.key) != r.fingerprint and not _closed(r, today)]
-            todo.sort(key=lambda ref: ref.published or date.min, reverse=True)
-            unread = len(todo)
+            else:
+                result.ok, result.error = False, _SHRUNK
+            todo, unread_keys, waiting = _plan(refs, known, self._clock())
+            unread = len(unread_keys) + waiting
             self._unread[name] = unread
             # Timeouts in a row: blamed on the items only if the site then answers.
             unanswered: list[_Attempt] = []
@@ -196,16 +246,30 @@ class SyncService:
                     )
                     self._failures.pop(attempt, None)
                     result.fetched += 1
-                    unread -= 1
-                    self._unread[name] = unread
+                    if ref.key not in known:
+                        arrived.append(job.id)
+                    if ref.key in unread_keys:
+                        unread -= 1
+                        self._unread[name] = unread
                 unanswered.clear()
             self._count_failures(unanswered)
+            if result.ok and result.failed:
+                if result.fetched:
+                    result.error = f"{result.failed} ilan okunamadı; sonra yeniden denenecek."
+                else:
+                    result.ok = False
+                    result.error = f"İlan ayrıntıları okunamadı ({result.failed} deneme başarısız)."
         except SourceError as error:
             result.ok, result.error = False, error.message
             log.warning("%s okunamadı (%s)", name.value, error.kind)
         except Exception as error:
             result.ok, result.error = False, _CRASHED
             log.error("%s okunamadı (%s)", name.value, type(error).__name__)
+        finally:
+            # Also when stopped half way: they are not new again next time.
+            # Only SBB puts the dates in its ids.
+            if name == SourceName.sbb and arrived:
+                self._store.relink_replaced(name, arrived, present, self._clock())
         await asyncio.to_thread(
             self._store.record_source, name, result.ok, result.error, self._clock(), unread
         )
@@ -257,9 +321,7 @@ class SyncService:
 
     def status(self, now: datetime) -> list[SourceStatus]:
         health = {h.name: h for h in self._store.source_health()}
-        totals: dict[SourceName, int] = {}
-        for job in self._store.list_jobs():
-            totals[job.source] = totals.get(job.source, 0) + 1
+        totals = self._store.job_counts()
         elsewhere = not self._lock.locked() and self._store.sync_running(now)
         found = []
         for name in SourceName:

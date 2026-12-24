@@ -6,10 +6,21 @@ from pathlib import Path
 
 import pytest
 
-from kamu_ilan_mcp.models import ISTANBUL, Job, SourceName, SourceStatus, job_id
+from kamu_ilan_mcp.merge import find_position, merge_stored, resolve_id
+from kamu_ilan_mcp.models import (
+    ISTANBUL,
+    Job,
+    Position,
+    Review,
+    SourceName,
+    SourceStatus,
+    TrackState,
+    job_id,
+    position_id,
+)
 from kamu_ilan_mcp.sources.base import JobRef, SourceError
 from kamu_ilan_mcp.store import Store
-from kamu_ilan_mcp.sync import MAX_DETAIL_ATTEMPTS, SyncService
+from kamu_ilan_mcp.sync import MAX_DETAIL_ATTEMPTS, REFRESH_PER_CYCLE, SyncService
 
 pytestmark = pytest.mark.anyio
 
@@ -49,6 +60,9 @@ class FakeSource:
         self.list_error: Exception | None = None
         self.errors: dict[str, Exception] = {}
         self.title: dict[str, str] = {}
+        self.closes = datetime(2026, 12, 31, 23, 59, tzinfo=ISTANBUL)
+        self.opens: dict[str, int] = {}
+        self.published: dict[str, date | None] = {}
         self.lists = 0
         self.fetched: list[str] = []
         self.gate: asyncio.Event | None = None
@@ -75,7 +89,9 @@ class FakeSource:
             source_key=ref.key,
             institution="SAMSUN ÜNİVERSİTESİ",
             title=self.title.get(ref.key, ref.title),
-            closes_at=datetime(2026, 12, 31, 23, 59, tzinfo=ISTANBUL),
+            closes_at=self.closes,
+            opens_at=datetime(2026, 12, self.opens.get(ref.key, 20), tzinfo=ISTANBUL),
+            published=self.published.get(ref.key, ref.published),
             official_url=ref.url,
             fingerprint=ref.fingerprint,
         )
@@ -324,6 +340,323 @@ async def test_a_job_gone_from_two_listings_is_marked_missing_not_deleted(
     assert gone is not None and gone.missing
 
 
+# --- a listing that shrank ---------------------------------------------------
+
+
+def many(count: int) -> list[JobRef]:
+    return [ref(str(n)) for n in range(count)]
+
+
+async def test_a_truncated_listing_hides_nothing(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    source = FakeSource(SBB, *many(10))
+    service = make(source)
+    await service.refresh()
+    source.refs = many(1)
+    for _ in range(3):
+        clock.pass_minutes(61)
+        report = await service.refresh()
+        assert not report.results[0].ok and report.results[0].missing == 0
+    assert len(store.list_jobs()) == 10
+    error = status_of(service, SBB, clock.now).error
+    assert error is not None and "kısa" in error
+
+
+async def test_a_shrink_that_lasts_two_days_is_accepted(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    source = FakeSource(SBB, *many(10))
+    await make(source).refresh()
+    source.refs = many(1)
+    clock.pass_minutes(61)
+    await make(source).refresh()
+    clock.pass_minutes(48 * 60)
+    service = make(source)  # the wait survives a restart
+    for _ in range(2):
+        report = await service.refresh()
+        assert report.results[0].ok
+        clock.pass_minutes(61)
+    assert len(store.list_jobs()) == 1
+
+
+async def test_a_shrink_that_recovers_starts_the_wait_again(
+    make: Callable[..., SyncService], clock: Clock
+) -> None:
+    source = FakeSource(SBB, *many(10))
+    service = make(source)
+    for refs in (many(10), many(1), many(10)):
+        source.refs = refs
+        await service.refresh()
+        clock.pass_minutes(30 * 60)
+    source.refs = many(1)
+    assert not (await service.refresh()).results[0].ok
+
+
+@pytest.mark.parametrize(("size", "left"), [(10, 6), (7, 1)])
+async def test_an_ordinary_or_small_drop_is_believed(
+    make: Callable[..., SyncService], clock: Clock, size: int, left: int
+) -> None:
+    source = FakeSource(SBB, *many(size))
+    service = make(source)
+    await service.refresh()
+    source.refs = many(left)
+    clock.pass_minutes(61)
+    assert (await service.refresh()).results[0].ok
+
+
+async def test_closed_jobs_do_not_count_as_a_shrink(
+    make: Callable[..., SyncService], clock: Clock
+) -> None:
+    source = FakeSource(SBB, *many(20))
+    service = make(source)
+    await service.refresh()
+    source.refs = many(1)
+    clock.pass_minutes(8 * 24 * 60)  # all of them closed on the 31st
+    assert (await service.refresh()).results[0].ok
+
+
+# --- bad reads ---------------------------------------------------------------
+
+
+class Reading(FakeSource):
+    """Answers every detail with the text status currently set."""
+
+    status: str = "ok"
+    text: str = "ilan metni"
+
+    async def fetch(self, ref: JobRef) -> Job:
+        job = await super().fetch(ref)
+        return job.model_copy(
+            update={"text_status": self.status, "text": self.text if self.status == "ok" else ""}
+        )
+
+
+async def test_an_unreadable_announcement_is_retried_with_growing_delay(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    source = Reading(SBB, ref("a"))
+    source.status = "unreadable"
+    read_after = []
+    for hour in range(8):
+        before = len(source.fetched)
+        await make(source).refresh(force=True)  # the count survives restarts
+        if len(source.fetched) > before:
+            read_after.append(hour)
+        clock.pass_minutes(60)
+    assert read_after == [0, 1, 3, 7]
+    source.status = "ok"
+    clock.pass_minutes(24 * 60)
+    await make(source).refresh()
+    stored = store.get_job("sbb:a")
+    assert stored is not None and stored.text_status == "ok"
+
+
+@pytest.mark.parametrize("status", ["unreadable", "missing"])
+async def test_a_worse_reply_never_replaces_a_good_copy(
+    make: Callable[..., SyncService], store: Store, clock: Clock, status: str
+) -> None:
+    source = Reading(KK, ref("a"))
+    service = make(source)
+    await service.refresh()
+    source.status = status
+    source.refs = [ref("a", fingerprint="2")]
+    clock.pass_minutes(61)
+    await service.refresh()
+    clock.pass_minutes(61)
+    one = await service.refresh_one("kariyer_kapisi:a")
+    assert one is not None
+    assert (one.text_status, one.text, one.fetched_at) == ("ok", "ilan metni", NOW)
+
+
+async def test_a_worse_reply_still_brings_a_new_deadline(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    source = Reading(KK, ref("a"))
+    service = make(source)
+    await service.refresh()
+    source.status = "missing"
+    source.closes = datetime(2027, 1, 9, 23, 59, tzinfo=ISTANBUL)
+    source.refs = [ref("a", fingerprint="2")]
+    clock.pass_minutes(61)
+    await service.refresh()
+    stored = store.get_job("kariyer_kapisi:a")
+    assert stored is not None
+    assert (stored.text, stored.closes_at) == ("ilan metni", source.closes)
+
+
+async def test_every_detail_failing_is_not_ok(make: Callable[..., SyncService]) -> None:
+    source = FakeSource(SBB, ref("a"), ref("b"))
+    source.errors = {k: SourceError("changed", "bozuk") for k in "ab"}
+    service = make(source)
+    report = await service.refresh()
+    assert not report.results[0].ok
+    status = status_of(service, SBB)
+    assert status.last_success is None
+    assert status.error is not None and "2" in status.error and "okunamadı" in status.error
+
+
+async def test_some_details_failing_is_ok_and_counted(make: Callable[..., SyncService]) -> None:
+    source = FakeSource(SBB, ref("a"), ref("b"))
+    source.errors = {"a": SourceError("changed", "bozuk")}
+    service = make(source)
+    assert (await service.refresh()).results[0].ok
+    status = status_of(service, SBB)
+    assert status.error is not None and status.error.startswith("1 ilan okunamadı")
+
+
+# --- details that change unannounced -----------------------------------------
+
+
+async def test_an_open_job_is_read_again_after_a_day(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    source = FakeSource(KK, ref("a"))
+    service = make(source)
+    await service.refresh()
+    clock.pass_minutes(23 * 60)
+    await service.refresh()
+    assert source.fetched == ["a"]
+    source.closes = datetime(2027, 1, 9, 23, 59, tzinfo=ISTANBUL)
+    clock.pass_minutes(61)
+    await service.refresh()
+    stored = store.get_job("kariyer_kapisi:a")
+    assert stored is not None and stored.closes_at == source.closes
+    assert status_of(service, KK, clock.now).unread == 0
+
+
+async def test_a_job_is_checked_again_on_the_day_it_closes(
+    make: Callable[..., SyncService], clock: Clock
+) -> None:
+    source = FakeSource(KK, ref("a"))
+    source.closes = datetime(2026, 12, 25, 17, 0, tzinfo=ISTANBUL)
+    clock.now = datetime(2026, 12, 24, 23, 0, tzinfo=ISTANBUL)
+    service = make(source)
+    await service.refresh()
+    clock.pass_minutes(120)  # read two hours ago, but yesterday
+    await service.refresh()
+    clock.pass_minutes(61)
+    await service.refresh()
+    assert source.fetched == ["a", "a"]
+
+
+async def test_rereads_are_spread_and_start_with_the_soonest_closing(
+    make: Callable[..., SyncService], clock: Clock
+) -> None:
+    source = FakeSource(KK, *many(REFRESH_PER_CYCLE + 5))
+    service = make(source)
+    await service.refresh()
+    source.fetched.clear()
+    clock.pass_minutes(25 * 60)
+    await service.refresh()
+    assert len(source.fetched) == REFRESH_PER_CYCLE
+    clock.pass_minutes(61)
+    await service.refresh()
+    assert sorted(source.fetched) == sorted(r.key for r in many(REFRESH_PER_CYCLE + 5))
+
+
+# --- an SBB announcement whose dates, and so whose id, changed ----------------
+
+
+async def replaced(
+    make: Callable[..., SyncService], store: Store, clock: Clock, source: FakeSource
+) -> SyncService:
+    """Read "a", follow it, then list only the new keys of ``source.refs``."""
+    after, source.refs = source.refs, [ref("a")]
+    source.title |= {"a": "2 MÜHENDİS ALACAK"}
+    service = make(source)
+    await service.refresh()
+    store.set_tracking("sbb:a", TrackState.applied, "not", clock.now)
+    store.mark_seen(["sbb:a"], clock.now)
+    store.save_review(Review(position_id="sbb:a#1", profile_hash="p", text_version="t", answers=[]))
+    source.refs = after
+    source.closes = datetime(2027, 1, 9, 23, 59, tzinfo=ISTANBUL)
+    clock.pass_minutes(61)
+    await service.refresh()
+    return service
+
+
+async def test_an_extended_announcement_keeps_what_the_user_did(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    source = FakeSource(SBB, ref("b"))
+    source.title = {"b": "2 MÜHENDİS ALACAK"}
+    await replaced(make, store, clock, source)
+    [tracked] = store.list_tracking()
+    assert (tracked.job_id, tracked.state, tracked.note) == ("sbb:b", TrackState.applied, "not")
+    assert tracked.deadline == datetime(2026, 12, 31, 23, 59, tzinfo=ISTANBUL)
+    assert "sbb:b" in store.seen_ids()
+    assert store.get_review("sbb:b#1", "p", "t") is not None
+    assert resolve_id(store, "sbb:a") == "sbb:b"
+    clock.pass_minutes(61)
+    await make(source).refresh()  # the old one is now missing
+    [merged] = merge_stored(store)
+    assert (merged.id, merged.conflicts) == ("sbb:b", [])
+
+
+@pytest.mark.parametrize(
+    ("published", "opens", "same"),
+    [(20, 24, True), (21, 20, False), (None, 20, True), (None, 24, False)],
+)
+async def test_the_publication_date_or_else_the_first_day_must_agree(
+    make: Callable[..., SyncService],
+    store: Store,
+    clock: Clock,
+    published: int | None,
+    opens: int,
+    same: bool,
+) -> None:
+    source = FakeSource(SBB, ref("b"))
+    source.title = {"b": "2 MÜHENDİS ALACAK"}
+    day = None if published is None else date(2026, 12, published)
+    source.published = {"a": None if published is None else date(2026, 12, 20), "b": day}
+    source.opens = {"b": opens}
+    await replaced(make, store, clock, source)
+    assert store.list_tracking()[0].job_id == ("sbb:b" if same else "sbb:a")
+
+
+@pytest.mark.parametrize("case", ["two_new", "old_still_listed", "other_title"])
+async def test_an_uncertain_replacement_is_left_alone(
+    make: Callable[..., SyncService], store: Store, clock: Clock, case: str
+) -> None:
+    refs = {"two_new": ["b", "c"], "old_still_listed": ["a", "b"], "other_title": ["b"]}[case]
+    source = FakeSource(SBB, *(ref(k) for k in refs))
+    title = "3 MEMUR ALACAK" if case == "other_title" else "2 MÜHENDİS ALACAK"
+    source.title = {"b": title, "c": title}
+    await replaced(make, store, clock, source)
+    assert store.list_tracking()[0].job_id == "sbb:a"
+    assert store.resolve_alias("sbb:a") == "sbb:a"
+
+
+async def test_a_replacement_stays_in_the_announcement_it_was_joined_to(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    store.save_alias("sbb:a", "kariyer_kapisi:k")
+    source = FakeSource(SBB, ref("b"))
+    source.title = {"b": "2 MÜHENDİS ALACAK"}
+    await replaced(make, store, clock, source)
+    assert resolve_id(store, "sbb:b") == "kariyer_kapisi:k"
+
+
+class Rows(FakeSource):
+    async def fetch(self, ref: JobRef) -> Job:
+        job = await super().fetch(ref)
+        row = Position(id=position_id(job.id, 1), title="Mühendis")
+        return job.model_copy(update={"positions": [row]})
+
+
+async def test_an_old_position_id_finds_the_replacement_row(
+    make: Callable[..., SyncService], store: Store, clock: Clock
+) -> None:
+    source = Rows(SBB, ref("b"))
+    source.title = {"b": "2 MÜHENDİS ALACAK"}
+    await replaced(make, store, clock, source)
+    clock.pass_minutes(61)
+    await make(source).refresh()
+    found = find_position(store, "sbb:a#1")
+    assert found is not None and found[1].id == "sbb:b#1"
+
+
 # --- freshness and several processes -----------------------------------------
 
 
@@ -416,6 +749,15 @@ async def test_joins_are_saved_only_once_every_source_has_been_read(
     clock.pass_minutes(61)
     await service.refresh()
     assert store.resolve_alias("kariyer_kapisi:b") == "sbb:a"
+
+
+async def test_status_does_not_read_every_job(
+    make: Callable[..., SyncService], store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = make(FakeSource(SBB, ref("a")))
+    await service.refresh()
+    monkeypatch.setattr(store, "list_jobs", None)
+    assert status_of(service, SBB).total == 1
 
 
 # --- one job on demand -------------------------------------------------------

@@ -34,6 +34,7 @@ from .models import (
     PositionDetails,
     SourceName,
 )
+from .notices import NoticeKind, keeps_open, notice_kind
 from .places import parse_places, provinces
 from .store import Store
 from .text import fold
@@ -150,7 +151,8 @@ _GENERIC = {
         "kisi kisilik kurum kurumu madde memur merkez merkezi mudurlugu personel rektorlugu "
         "sayili sinav sinavi sozlesmeli surekli gecici sure temini universitesi uzere "
         "yapilacak yardimci yarisma yerlestirme yili destek hizmet hizmetleri "
-        "iptal uzatim uzatma edildi edilmistir duzeltme mahkeme karari istinaden tasra teskilati "
+        "iptal kismi uzatim uzatma edildi edilmistir duzeltme mahkeme karari istinaden "
+        "tasra teskilati "
         # Academic titles are compared as faculty or staff, not as occupations.
         "ogretim ogr uyesi uyeligi docent profesor doktor akademik arastirma ars gor"
     ).split()
@@ -284,13 +286,17 @@ class _Group:
         return {m.job.source for m in self.members}
 
 
-def _notice_kind(job: Job) -> str | None:
-    title = fold(job.title)
-    if "iptal" in title:
-        return "cancel"
-    if "sure uzat" in title:
-        return "extension"
-    return None
+def _notice_kind(job: Job) -> NoticeKind | None:
+    return notice_kind(job.title)
+
+
+def notice_notes(merged: MergedJob) -> list[str]:
+    """What to tell about partial cancellations and corrections of a listed job."""
+    return [
+        f"Kısmi iptal veya düzeltme duyurusu var: “{n.title[:120]}” {n.official_url}"
+        for n in merged.notices
+        if _notice_kind(n) == "partial"
+    ]
 
 
 def resolve_chain(ident: str, aliases: Mapping[str, str]) -> str:
@@ -461,7 +467,7 @@ def _join_parts(groups: list[_Group]) -> list[_Group]:
     return [g for g in groups if id(g) not in taken]
 
 
-def _may_refer_to(notice: _Facts, group: _Group, kind: str) -> bool:
+def _may_refer_to(notice: _Facts, group: _Group, kind: NoticeKind) -> bool:
     for member in group.members:
         job = member.job
         if not _same_employer(notice, member):
@@ -478,6 +484,9 @@ def _may_refer_to(notice: _Facts, group: _Group, kind: str) -> bool:
         # A cancellation repeats the application window of what it cancels.
         elif notice.closes_on and member.closes_on and notice.closes_on != member.closes_on:
             return False
+    if kind == "partial":
+        # It names a share of the posts, so its count says nothing.
+        return not any(_other_occupations(notice, member) for member in group.members)
     if any(_contradicts(notice, member) for member in group.members):
         return False
     if kind == "extension":
@@ -584,7 +593,7 @@ def _conflicts(primary: Job, others: list[_Facts], count: int | None) -> list[Co
 
 
 def _build(group: _Group, ident: str) -> MergedJob:
-    ordered = sorted(group.members, key=lambda m: _PRIORITY[m.job.source])
+    ordered = sorted(group.members, key=lambda m: (m.job.missing, _PRIORITY[m.job.source]))
     primary = ordered[0].job
     conflicts = _conflicts(primary, ordered[1:], ordered[0].count)
     cancelled = any(m.job.cancelled for m in ordered)
@@ -629,6 +638,12 @@ def merge_jobs(
     ids turn out to be one announcement.
     """
     aliases = aliases or {}
+    jobs = [
+        job.model_copy(update={"cancelled": False})
+        if job.cancelled and keeps_open(job.title)
+        else job
+        for job in jobs
+    ]
     order = {job.id: n for n, job in enumerate(jobs)}
     known: dict[str, _Group] = {}
     groups: list[_Group] = []
@@ -649,22 +664,31 @@ def merge_jobs(
 
     groups = _join_parts(_join(groups))
     loose: list[Job] = []
+    own: list[Job] = []  # partial cancellations listed as jobs of their own
     for notice in notices:
-        kind = _notice_kind(notice.job) or ""
+        kind = _notice_kind(notice.job) or "cancel"
         found = [g for g in groups if _may_refer_to(notice, g, kind)]
         if len(found) == 1:
             found[0].notices.append(notice.job)
+        elif kind == "partial":
+            own.append(notice.job)
         else:
             loose.append(notice.job)
+    groups += [_Group([job.id], [_facts(job)]) for job in own]
 
     merged = [_build(g, _merged_id(g, order, preferred)) for g in groups]
     _mark_possible_duplicates(merged, groups)
-    for job in loose:
+    for job in [*loose, *own]:
         notice = _facts(job)
         for item, group in zip(merged, groups, strict=True):
-            if any(_may_concern(notice, member) for member in group.members):
+            if job.id != item.id and any(_may_concern(notice, member) for member in group.members):
                 item.related_notices.append(job.id)
-    merged.extend(MergedJob(id=job.id, primary=job, sources=[job], notices=[job]) for job in loose)
+    for job in loose:
+        # A followed announcement that became its own cancellation must say so.
+        cancelled = _notice_kind(job) == "cancel" and job.id in preferred
+        merged.append(
+            MergedJob(id=job.id, primary=job, sources=[job], notices=[job], cancelled=cancelled)
+        )
     return merged
 
 
@@ -683,21 +707,35 @@ def resolve_id(store: Store, ident: str) -> str:
 def merge_stored(store: Store, *, save: bool = True) -> list[MergedJob]:
     """Merge every stored job and remember which ids were joined.
 
-    Pass ``save=False`` while a sync is running: a job that looks like the only
-    candidate may get a rival a moment later, and a saved join is permanent.
+    A saved join is permanent, so none is saved until every switched-on source
+    has been read once. Pass ``save=False`` also while a sync is running: a job
+    that looks like the only candidate may get a rival a moment later.
     """
-    jobs = store.list_jobs()
+    stored = store.list_jobs(include_missing=True)
     aliases: dict[str, str] = {}
-    waiting = [job.id for job in jobs]
+    waiting = [job.id for job in stored]
     while waiting:
         ident = waiting.pop()
         target = store.resolve_alias(ident)
         if target != ident and ident not in aliases:
             aliases[ident] = target
             waiting.append(target)
-    tracked = {resolve_chain(t.job_id, aliases) for t in store.list_tracking()}
+    followed = {t.job_id for t in store.list_tracking()}
+    tracked = followed | {resolve_chain(ident, aliases) for ident in followed}
+    # A known cancellation is permanent: notices and followed jobs that left their
+    # listing still take part. Nothing else that is missing does.
+    listed = {(job.source, resolve_chain(job.id, aliases)) for job in stored if not job.missing}
+
+    def takes_part(job: Job) -> bool:
+        if not job.missing or _notice_kind(job):
+            return True
+        root = resolve_chain(job.id, aliases)
+        # A record replaced by a newer one of the same source has nothing to add.
+        return (job.id in tracked or root in tracked) and (job.source, root) not in listed
+
+    jobs = [job for job in stored if takes_part(job)]
     merged = merge_jobs(jobs, aliases, preferred=tracked)
-    if save:
+    if save and store.all_sources_read():
         for item in merged:
             for job in item.sources:
                 # Only ids that are not yet joined to anything get a row, so the
@@ -705,7 +743,16 @@ def merge_stored(store: Store, *, save: bool = True) -> list[MergedJob]:
                 root = resolve_chain(job.id, aliases)
                 if root != item.id:
                     store.save_alias(root, item.id)
-    return merged
+    return _listed(merged)
+
+
+def _listed(merged: list[MergedJob]) -> list[MergedJob]:
+    """Without the jobs that only take part to keep a cancellation known."""
+    kept = [m for m in merged if m.cancelled or m.notices or not all(j.missing for j in m.sources)]
+    ids = {m.id for m in kept}
+    for item in kept:
+        item.possible_duplicates = [i for i in item.possible_duplicates if i in ids]
+    return kept
 
 
 # --- rows to show ------------------------------------------------------------
@@ -817,7 +864,7 @@ def find_position(
     for row in view.positions:
         if row.id == position_id:
             return view, row
-    if raw.source == SourceName.kamu_ik and view.job.source != SourceName.kamu_ik:
+    if raw.missing or (raw.source == SourceName.kamu_ik and view.job.source != SourceName.kamu_ik):
         found = _same_rows(view.positions, own)
         if len(found) == 1:
             return view, found[0]
