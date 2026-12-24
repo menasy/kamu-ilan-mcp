@@ -738,6 +738,7 @@ class CodeFit(BaseModel):
     failed: list[str] = Field(default_factory=list)
     alternatives: list[str] = Field(default_factory=list)  # another education code is met
     info: list[str] = Field(default_factory=list)  # says something, asks nothing
+    unlisted: list[str] = Field(default_factory=list)  # open: the department is not listed
     reasons: dict[str, str] = Field(default_factory=dict)  # why a code is open
     meanings: dict[str, str] = Field(default_factory=dict)
     known: bool = True  # False: there is no profile to compare with

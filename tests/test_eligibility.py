@@ -1159,7 +1159,7 @@ def test_a_score_added_later_clears_the_statement():
     # The default is not stored or hashed, so older reviews stay valid.
     assert "kpss_none" not in Profile().model_dump()
     assert Profile.model_validate_json(NO_SCORE.model_dump_json()).kpss_none is True
-    assert any("KPSS puanım yok" in line for line in describe_profile(NO_SCORE))
+    assert "KPSS: puanı yok" in describe_profile(NO_SCORE)
 
 
 @pytest.mark.parametrize(

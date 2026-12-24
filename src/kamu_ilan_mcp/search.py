@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from .conditions import check, education_code, extract
 from .eligibility import (
+    GUIDE_NOTES,
     clauses_to_review,
     diploma_choice,
     final_status,
@@ -187,7 +188,9 @@ def still_unknown(
             for c in checks
         ]
     found = final_status(job, position, profile, checks, review, education_indexes)
-    return found.reasons if found.status == Status.maybe else []
+    if found.status != Status.maybe:
+        return []
+    return [r for r in found.reasons if r not in GUIDE_NOTES]
 
 
 def capped(owner: OpenJob | None, found: Eligibility | None) -> Eligibility | None:
@@ -372,6 +375,38 @@ def _preference(judged: _Judged, goal: Goal) -> tuple[int, bool, bool, bool, boo
     other = judged.other_score is not None
     limited = goal.education_indexes is not None
     return (status, judged.unlisted, other, not judged.full, limited)
+
+
+_TABLE_LEVELS = {  # level: (its name, the KPSS taken at it, how "anyone" reads)
+    EducationLevel.lise: ("ortaöğretim", "P94", "ortaöğretim alanından"),
+    EducationLevel.onlisans: ("ön lisans", "P93", "ön lisans programından"),
+    EducationLevel.lisans: ("lisans", "P3", "lisans programından"),
+}
+_ANYONE = "Bu kadro herhangi bir programdan mezunlara açık."  # as the filter words it
+_CODE_PREFIXES = {"2": EducationLevel.lise, "3": EducationLevel.onlisans}
+
+
+def _table_level(position: Position) -> EducationLevel | None:
+    """The level of the ÖSYM table a row stands in."""
+    if not position.osym_code:
+        return None
+    if level := position.structured.education:
+        return level if level in _TABLE_LEVELS else None
+    found = {_CODE_PREFIXES.get(c[:1]) for c in position.codes} - {None}
+    return found.pop() if len(found) == 1 else None
+
+
+def table_note(position: Position, profile: Profile) -> str | None:
+    """A table below the person's diploma is for those who sat the KPSS at its level."""
+    level = _table_level(position)
+    if level is None:
+        return None
+    name, score, _ = _TABLE_LEVELS[level]
+    order = list(EducationLevel)
+    higher = any(order.index(e.level) > order.index(level) for e in profile.educations)
+    if not higher or any(k.type == score for k in profile.kpss):
+        return None
+    return f"Bu kadro {name} tablosunda: KPSS'ye {name} düzeyinde giren adaylar içindir."
 
 
 def _other_score(job: Job, conditions: list[Condition], profile: Profile) -> str | None:
@@ -684,6 +719,12 @@ def _notes(
                         for note in found
                         if position == lead or not note.startswith(_ONE_ROW)
                     ]
+    row = entry.best[lead][0].candidate.position
+    if level := _table_level(row):
+        anyone = f"Bu kadro herhangi bir {_TABLE_LEVELS[level][2]} mezunlara açık."
+        notes = [anyone if note == _ANYONE else note for note in notes]
+    if below := table_note(row, profile):
+        notes.append(below)
     return list(dict.fromkeys(notes))
 
 

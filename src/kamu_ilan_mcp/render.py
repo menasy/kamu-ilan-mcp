@@ -139,7 +139,7 @@ SORT_LABELS = {"best": "en uygun önce", "deadline": "son güne göre", "newest"
 PROFILE_LABELS = {
     "educations": "Öğrenim",
     "kpss": "KPSS",
-    "kpss_none": "KPSS puanım yok",
+    "kpss_none": "KPSS",
     "birth_date": "Doğum tarihi",
     "residence_province": "İkamet ili",
     "residence_district": "İkamet ilçesi",
@@ -314,6 +314,18 @@ def _field_name(f: Filter) -> str:
     return lower(FIELD_LABELS[f.field])
 
 
+def brought_lines(added: Filter, goals: Sequence[Goal], only: SearchResult) -> list[str]:
+    """What the added values match by themselves, per saved list; none is said too."""
+    totals = {group.goal_id: group.total for group in only.groups}
+    lines = []
+    for goal in goals:
+        total = totals.get(goal.id, 0)
+        said = f"ile {total} ilan" if total else "ile ilan gelmedi"
+        name = short(goal.name, 80)
+        lines.append(f"Eklenen {_values(added)} {said} (“{name}” listesi).")
+    return lines
+
+
 def temporary_note(
     goals: Sequence[Goal], temporary: Sequence[Filter], add: bool = False
 ) -> str | None:
@@ -426,6 +438,9 @@ def describe_profile(profile: Profile, book: CodeBook | None = None) -> list[str
     lines = []
     for name, value in data.items():
         if value in (None, [], {}):
+            continue
+        if name == "kpss_none":
+            lines.append("KPSS: puanı yok")
             continue
         if name in ("codes", "codes_not_met"):  # never shortened: each code counts
             lines.append(f"{PROFILE_LABELS[name]}: {', '.join(code_list(value, book))}")
@@ -778,9 +793,14 @@ def _footer(result: SearchResult, now: datetime, job_rows: bool) -> list[str]:
             "(istenirse gösterilir)."
         )
     if result.full_code_rows or (result.code_rows > 1 and result.missing_profile_fields):
+        others = (
+            "; diğerlerinde açık veya uymayan kod var"
+            if result.full_code_rows < result.code_rows
+            else ""
+        )
         lines.append(
             f"Nitelik kodlu {result.code_rows} kadrodan {result.full_code_rows} tanesinde "
-            "bütün kodlar profiline uyuyor; diğerlerinde açık veya uymayan kod var."
+            f"bütün kodlar profiline uyuyor{others}."
         )
     if result.unlisted_rows:
         lines.append(

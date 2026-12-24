@@ -1882,3 +1882,147 @@ def test_an_information_code_is_not_shown_as_a_condition_met():
     fit = fit_of([check_], ["7300"], True)
     assert fit.info == ["7300"] and not fit.met and fit.full
     assert fit_line(fit).startswith("Bilgi: ")
+
+
+async def test_a_lower_level_table_names_the_level_and_who_it_is_for(ctx):
+    job = add_rows(ctx, "A", [("Destek", "Ankara", ["2001"])])
+    ident = job.positions[0].id
+    note = "KPSS'ye ortaöğretim düzeyinde giren adaylar içindir"
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        found = await call(
+            client, "kamu_search_jobs", filters=[filt("department", "Harita Mühendisliği")]
+        )
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+    text = text_of(found)
+    assert "herhangi bir ortaöğretim alanından mezunlara açık" in text, text
+    assert "herhangi bir programdan" not in text
+    assert note in text, text
+    assert note in text_of(shown), text_of(shown)
+    assert items(found)[0]["status"] == "Uygun olabilir"
+
+
+async def test_a_department_in_no_list_is_told_apart_from_an_unproven_code(ctx):
+    ctx.store.save_code_book(BOOK)
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        out = await call(
+            client,
+            "kamu_explain_codes",
+            codes=[],
+            positions=[{"title": "Memur", "codes": ["4611", "7257"]}],
+        )
+    result = out.structured_content["rows"][0]["result"]
+    assert "Bölümünüz listede yok: 4611" in result
+    assert "Açık kalan: 7257" in result
+
+
+async def test_a_tracked_position_keeps_its_row(ctx):
+    job = add_rows(ctx, "A", [("Memur", "Ankara", ["4001"]), ("Şoför", "İzmir", ["6506"])])
+    second = job.positions[1].id
+    row = "Kadro: Şoför · İzmir · ÖSYM kodu 302010002"
+    async with Client(ctx.server) as client:
+        saved = await call(client, "kamu_track_job", job_id=second, state="saved", note="bak")
+        listed = text_of(await call(client, "kamu_list_tracked"))
+        await call(client, "kamu_track_job", job_id=job.id, state="applied")
+        later = text_of(await call(client, "kamu_list_tracked"))
+    assert row in text_of(saved)
+    assert row in listed and "not: bak" in listed
+    assert row in later and "Başvuruldu" in later
+
+
+@pytest.mark.parametrize("province,word", [("İzmir", "1 ilan"), ("Bursa", "ilan gelmedi")])
+async def test_an_added_value_says_what_it_brought(ctx, province, word):
+    add_rows(ctx, "A", [("Memur", "Ankara", ["4001"])])
+    add_rows(ctx, "B", [("Memur", "İzmir", ["4001"])])
+    async with Client(ctx.server) as client:
+        await call(
+            client, "kamu_save_goal", name="Ankara", add_filters=[filt("province", "Ankara")]
+        )
+        result = await call(
+            client,
+            "kamu_search_jobs",
+            filters=[filt("province", province)],
+            add_to_saved=True,
+        )
+    line = next(x for x in result.structured_content["footer"] if x.startswith("Eklenen"))
+    assert province in line and word in line
+
+
+async def test_no_others_are_mentioned_when_every_row_fits(ctx):
+    add_rows(ctx, "A", [("Memur", "Ankara", ["4001"]), ("Şef", "Ankara", ["4001"])])
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        result = await call(client, "kamu_search_jobs")
+    text = text_of(result)
+    assert "2 tanesinde bütün kodlar profiline uyuyor." in text
+    assert "diğerlerinde" not in text
+
+
+async def test_an_open_sentence_is_named_once_after_a_review(ctx):
+    job = add_rows(ctx, "A", [("Memur", "Ankara", ["4001", "7257"])])
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes=ME)
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        version = shown.structured_content["jobs"][0]["positions"][0]["text_version"]
+        saved = await call(
+            client,
+            "kamu_save_review",
+            position_id=ident,
+            text_version=version,
+            answers=[{"verdict": "unknown", "clause_ids": ["k7257"], "reason": "Belge sorulmalı."}],
+        )
+        again = await call(client, "kamu_get_job", position_ids=[ident])
+    for out in (text_of(saved), text_of(again)):
+        lines = [x for x in out.splitlines() if "7257 şartını" in x or "Belge sorulmalı" in x]
+        assert len(lines) == 1 and "Belge sorulmalı" in lines[0], out
+
+
+async def test_having_no_kpss_score_is_remembered_and_shown(ctx):
+    async with Client(ctx.server) as client:
+        none = await call(client, "kamu_update_profile", changes={"kpss": []})
+        shown = await call(client, "kamu_get_profile")
+        assert ctx.store.get_profile().kpss_none
+        scored = await call(
+            client,
+            "kamu_update_profile",
+            changes={"kpss": [{"year": 2026, "type": "P93", "score": 70}]},
+        )
+    assert "KPSS: puanı yok" in text_of(shown) and "puanı yok" in text_of(none)
+    assert "puanım yok" not in text_of(none) + text_of(shown) + text_of(scored)
+    assert not ctx.store.get_profile().kpss_none
+
+
+async def test_the_next_page_of_a_job_keeps_the_same_ids(ctx):
+    long = "\n".join(f"{n}. Aranan {n}. nitelik " + "çok uzun metin " * 40 for n in range(1, 60))
+    job = ctx.add("a", long)
+    async with Client(ctx.server) as client:
+        shown = await call(client, "kamu_get_job", position_ids=[job.positions[0].id])
+    assert "aynı position_ids" in text_of(shown)
+
+
+async def test_a_rejected_row_lists_no_guide_note_among_the_unknowns(ctx):
+    job = add_rows(ctx, "A", [("Memur", "Ankara", ["4001", "6506"])])
+    score = {"year": 2026, "type": "P3", "score": 70}
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(
+            client,
+            "kamu_update_profile",
+            changes=ME | {"general_conditions_confirmed": True, "kpss": [score]},
+        )
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        version = shown.structured_content["jobs"][0]["positions"][0]["text_version"]
+        saved = await call(
+            client,
+            "kamu_save_review",
+            position_id=ident,
+            text_version=version,
+            answers=[{"verdict": "not_met", "clause_ids": ["k4001"], "reason": "Mezun değil."}],
+        )
+        by_review = text_of(saved)
+        await call(client, "kamu_update_profile", changes={"codes_not_met": ["4001"]})
+        by_server = text_of(await call(client, "kamu_get_job", position_ids=[ident]))
+    for out in (by_review, by_server):
+        assert "Uygun değil" in out and "kodlar profil" not in out.lower(), out

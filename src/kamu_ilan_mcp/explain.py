@@ -27,6 +27,7 @@ _PREFIX = re.compile(r"^Nitelik kodu \d{4}: ")
 _FILLER = frozenset({"kod", "kodu", "kodlar", "kodları", "nitelik", "ve", "veya", "ile", "no"})
 _SHOWN = 6  # codes named in one line; the rest are counted
 _ONE_IS_ENOUGH = "Öğrenim kodlarından biri yeterli"  # how the check words it
+_NOT_LISTED = "bu kodun bölüm listesinde yok."
 
 
 def read_codes(values: Iterable[str], digits: int = 4) -> tuple[list[str], list[str]]:
@@ -82,6 +83,8 @@ def fit_of(checks: Sequence[Check], codes: Sequence[str], known: bool) -> CodeFi
     for code in fit.codes:
         verdict = verdicts.get(code, Verdict.unknown)
         reason = reasons.get(code, "")
+        if verdict == Verdict.unknown and _NOT_LISTED in reason:
+            fit.unlisted.append(code)
         if verdict == Verdict.met and reason.startswith("Bilgi:"):
             fit.info.append(code)
         elif verdict == Verdict.met and reason.startswith(_ONE_IS_ENOUGH):

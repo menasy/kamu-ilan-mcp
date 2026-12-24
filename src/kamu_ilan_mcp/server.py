@@ -24,7 +24,7 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .conditions import education_code
-from .eligibility import expand_groups, save_review, text_version_of
+from .eligibility import expand_groups, load_review, save_review, text_version_of
 from .explain import codes_fit, education_line, listed, meaning_of, position_fit, read_codes
 from .filters import FIELDS, filter_options
 from .http import PoliteClient
@@ -50,6 +50,7 @@ from .models import (
     MilitaryStatus,
     Position,
     Profile,
+    Review,
     ReviewGroup,
     SetOp,
     SettledClause,
@@ -69,6 +70,7 @@ from .render import (
     STATUS_LABELS,
     TRACK_LABELS,
     SearchOut,
+    brought_lines,
     compress_ids,
     conflict_notes,
     day_text,
@@ -102,6 +104,7 @@ from .search import (
     review_state,
     search,
     still_unknown,
+    table_note,
     tracked_changes,
 )
 from .sources.base import Source
@@ -639,12 +642,16 @@ def _apply_patch(profile: Profile, patch: ProfilePatch, today: date) -> Profile:
             data[name] = empty[name]
         else:
             data[name] = patch.model_dump(include={name})[name]
+        if name == "kpss":  # an empty list says there is no score; null only forgets
+            data["kpss_none"] = value == []
     return Profile.model_validate(data)
 
 
 def _change_line(name: str, before: Any, after: Any) -> str:
     """Old and new value; for code lists what was added and removed, every code."""
     label = PROFILE_LABELS[name]
+    if name == "kpss_none":
+        return "KPSS: puanı yok" if after else "KPSS: “puanı yok” bilgisi kaldırıldı"
     if name in ("codes", "codes_not_met"):
         parts = [
             f"{word} {', '.join(found)}"
@@ -657,6 +664,43 @@ def _change_line(name: str, before: Any, after: Any) -> str:
         return f"{label}: {'; '.join(parts) or 'sıra değişti'} (toplam {len(after)})"
     old = short(describe_profile_value(name, before), 300)
     return f"{label}: {old} → {short(describe_profile_value(name, after), 300)}"
+
+
+def _added(
+    goals: Sequence[Goal], temporary: Sequence[Filter]
+) -> list[tuple[Filter, set[str], Filter]]:
+    """For each filter that widens a saved list: the lists, and the new values alone."""
+    found = []
+    for given in temporary:
+        if given.effect != "must" or not given.values:
+            continue
+        widened: set[str] = set()
+        known: set[str] = set()
+        for goal in goals:
+            for f in goal.filters if goal.active else []:
+                same = f.active and f.effect == "must" and f.field == given.field
+                if same and set(given.values) - set(f.values):
+                    widened.add(goal.id)
+                    known |= set(f.values)
+        if (values := [v for v in given.values if v not in known]) and widened:
+            found.append((given, widened, given.model_copy(update={"values": values})))
+    return found
+
+
+_ROW = "Kadro: "
+
+
+def _row_line(position: Position) -> str:
+    where = ", ".join(sorted(position.places.provinces))
+    code = f"ÖSYM kodu {position.osym_code}" if position.osym_code else ""
+    facts = [short(_safe(position.title), 80), where, code]
+    return _ROW + " · ".join(x for x in facts if x)
+
+
+def _split_note(note: str) -> tuple[str, str]:
+    """The row line a tracked note starts with, and the person's own note."""
+    first, _, rest = note.partition("\n")
+    return (first, rest) if first.startswith(_ROW) else ("", note)
 
 
 def _states_an_age(facts: Mapping[str, str] | None) -> bool:
@@ -785,8 +829,10 @@ def _explain_row(
         parts = []
         if fit.failed:
             parts.append(f"Uygun değil: uymayan kod {listed(fit.failed, meanings)}")
-        if fit.open:
-            parts.append(f"Açık kalan: {listed(fit.open, meanings)}")
+        if fit.unlisted:
+            parts.append(f"Bölümünüz listede yok: {listed(fit.unlisted, meanings)}")
+        if unproven := [c for c in fit.open if c not in fit.unlisted]:
+            parts.append(f"Açık kalan: {listed(unproven, meanings)}")
         result = "; ".join(parts)
     if bad:
         result += f"; okunamayan: {', '.join(f'“{x}”' for x in bad)}"
@@ -920,6 +966,26 @@ def reason_lines(
     ]
 
 
+def _tidied(reasons: Sequence[str], review: Review | None, note: str | None) -> list[str]:
+    """One line for a point both the server and the assistant left open, and on the
+    score line who the row's table is for."""
+    said = {short(a.reason, 400) for a in review.answers} if review else set()
+    lines: list[str] = []
+    at: dict[str, int] = {}  # quoted sentence: the server's line about it
+    for reason in reasons:
+        text, mark, quote = reason.partition(" İlandaki cümle:")
+        if mark and short(text, 400) in said and quote in at:
+            first, _, _ = lines[at[quote]].partition(" İlandaki cümle:")
+            lines[at[quote]] = f"{first.rstrip('.')}: {text}{mark}{quote}"
+            continue
+        if note and text.startswith(("Bu tabloya KPSS", "Bu kadro KPSS")):
+            reason = f"{text} {note}{mark}{quote}"
+        if mark:
+            at.setdefault(quote, len(lines))
+        lines.append(reason)
+    return lines
+
+
 _NOT_EVALUATED = "cümleler henüz değerlendirilmedi"
 
 
@@ -996,7 +1062,8 @@ def _render_jobs(out: JobsOut) -> str:
         blocks.append("\n".join(lines))
     if out.next_offset is not None:
         blocks.append(
-            f"Devamı var: kamu_get_job'u offset={out.next_offset} ile çağırın. Bütün sayfaları "
+            f"Devamı var: kamu_get_job'u aynı position_ids ile, offset={out.next_offset} vererek "
+            "çağırın. Bütün sayfaları "
             "okuduktan sonra her kadro için kamu_save_review'i bir kez çağırın."
         )
     return "\n\n".join(blocks)
@@ -1117,9 +1184,9 @@ def create_server(
             raise ToolError(_invalid(error)) from None
         before, after = old.model_dump(mode="json"), new.model_dump(mode="json")
         lines = [
-            _change_line(name, before[name], after[name])
-            for name in after
-            if before[name] != after[name]
+            _change_line(name, before.get(name), after.get(name))
+            for name in dict.fromkeys([*after, *before])  # a false kpss_none is left out
+            if before.get(name) != after.get(name)
         ]
         notes = []
         if changes.codes or changes.codes_not_met:
@@ -1444,12 +1511,28 @@ def create_server(
             job_id=job_id,
         )
         rows = job_id is not None
+        brought = []
+        if add_to_saved and goals and temporary:
+            for given, goal_ids_, new in _added(goals, temporary):
+                only = search(
+                    store,
+                    [g for g in goals if g.id in goal_ids_],
+                    now,
+                    temporary_filters=[*(f for f in temporary if f is not given), new],
+                    limit=1,
+                    exclude=exclude,
+                    sources=statuses,
+                    job_id=job_id,
+                )
+                named = [g for g in goals if g.id in goal_ids_]
+                brought += brought_lines(new, named, only)
         out = SearchReply.model_validate(search_output(result, now, rows).model_dump())
         active = [g for g in goals if g.active]
         out.temporary_filter = temporary_note(active, temporary, add_to_saved)
         if ignored:
             shown = ", ".join(f"“{x}”" for x in ignored[:10])
             out.footer.insert(0, f"{shown} kod olarak okunamadı ve aramaya katılmadı.")
+        out.footer[:0] = brought
         profile = store.get_profile()
         if profile != Profile():
             for item in [i for g in result.groups for i in g.items]:
@@ -1665,7 +1748,12 @@ def create_server(
                         {c.id for c in state.clauses.review},
                         {s.clause.id for s in state.clauses.settled},
                     ]
-                    cited = reason_lines(found.reasons, job.clauses + position.clauses, preferred)
+                    told = _tidied(
+                        found.reasons,
+                        load_review(store, job, position, profile, indexes),
+                        table_note(position, profile),
+                    )
+                    cited = reason_lines(told, job.clauses + position.clauses, preferred)
                     for _, ids in cited[:_MAX_REASONS]:
                         wanted.update(ids)
                     reasons = _listed(
@@ -1836,7 +1924,12 @@ def create_server(
         verdict = saved.eligibility or evaluate(store, job, position, profile, now, indexes)
         found = capped(owner, verdict)
         assert found is not None  # noqa: S101  (the profile is not empty)
-        reasons = _listed([r for r, _ in reason_lines(found.reasons, [])])
+        told = _tidied(
+            found.reasons,
+            load_review(store, job, position, profile, indexes),
+            table_note(position, profile),
+        )
+        reasons = _listed([r for r, _ in reason_lines(told, [])])
         unknown: list[str] = []
         if found.status == Status.not_eligible:
             open_ones = still_unknown(store, job, position, profile, now, indexes)
@@ -1908,8 +2001,12 @@ def create_server(
         if not old and len(store.list_tracking()) >= _MAX_TRACKED:
             raise ToolError(f"En çok {_MAX_TRACKED} ilan takip edilir; önce eskileri çıkarın.")
         key = old.job_id if old else job.merged.id
+        # The store keys a job; the row asked about is kept as the note's first line.
+        rows = [p for p in job.view.job.positions if p.id == ident]
+        row = _row_line(rows[0]) if rows else _split_note(old.note if old else "")[0]
+        kept = "\n".join(x for x in (row, clean(note)) if x)
         try:
-            store.set_tracking(key, state, clean(note), now)
+            store.set_tracking(key, state, kept, now)
         except KeyError:
             raise ToolError("İlan takibe alınamadı; kamu_search_jobs ile tekrar bulun.") from None
         except ValueError as error:
@@ -1920,6 +2017,8 @@ def create_server(
         else:
             store.acknowledge_tracking(key, job.view.job.closes_at, job.merged.cancelled)
         message = f"{TRACK_LABELS[state]}: {short(job.view.job.institution, 70)}"
+        if row:
+            message += f"\n{row}"
         return _result(message, TrackOut(job_id=key, message=message))
 
     @server.tool(
@@ -1957,11 +2056,13 @@ def create_server(
                 TRACK_LABELS[tracked.state],
                 "İPTAL" if cancelled else deadline_text(job, now),
             ]
-            if tracked.note:
-                parts.append(f"not: {short(tracked.note, 100)}")
+            row, said = _split_note(tracked.note)
+            if said:
+                parts.append(f"not: {short(said, 100)}")
             line = (
                 f"{short(job.institution, 70)} — {short(job.title, 80)}\n  {' · '.join(parts)}\n"
-                f"  {safe_link(job.official_url)} · id: {tracked.job_id}"
+                + (f"  {row}\n" if row else "")
+                + f"  {safe_link(job.official_url)} · id: {tracked.job_id}"
             )
             closes = closing_moment(job)
             entries.append(((closes is None or closes < now, closes or now), line))
