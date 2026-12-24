@@ -389,3 +389,38 @@ def test_an_extension_is_never_shown_as_certainly_suitable(store):
     assert evaluate(store, job, position, profile, NOW).status == "eligible"
     item = search(store, [ALL], NOW).groups[0].items[0]
     assert item.positions[0].eligibility.status == "maybe"
+
+
+def _leaves_the_source(store, *now_listed: Job) -> None:
+    """Two complete listings without the other jobs of the source."""
+    for _ in range(2):
+        store.upsert_jobs(SourceName.kariyer_kapisi, list(now_listed), True, NOW)
+
+
+def test_a_tracked_job_that_left_its_source_keeps_its_last_state(store):
+    job = make("a")
+    save(store, job)
+    store.set_tracking(job.id, TrackState.applied, "", NOW)
+    save(store, job.model_copy(update={"cancelled": True}))
+    _leaves_the_source(store)
+    assert store.list_jobs() == []
+    assert [(c.title, c.kind) for c in tracked_changes(store, NOW)] == [
+        ("Temizlik görevlisi", "cancelled")
+    ]
+    assert tracked_changes(store, NOW) == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="merge_stored leaves out missing jobs, so the notice cannot join the tracked one",
+)
+def test_a_tracked_job_replaced_by_its_cancellation_is_reported_once(store):
+    job = make("a", institution="Ankara Belediyesi", title="Temizlik görevlisi alımı")
+    save(store, job)
+    store.set_tracking(job.id, TrackState.applied, "", NOW)
+    notice = make(
+        "b", institution="Ankara Belediyesi", title="Temizlik görevlisi alımı iptal ilanı"
+    )
+    _leaves_the_source(store, notice)
+    assert [c.kind for c in tracked_changes(store, NOW)] == ["cancelled"]
+    assert tracked_changes(store, NOW) == []
