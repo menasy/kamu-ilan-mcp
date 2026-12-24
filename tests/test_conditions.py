@@ -378,3 +378,134 @@ def test_reasons_are_turkish_and_present():
     (result,) = check(extract(job, position), Profile(), NOW)
     assert result.reason
     assert result.condition.clause_id == "p1c1"
+
+
+RANKED_KPSS = (
+    "b) Ölçme, Seçme ve Yerleştirme Merkezi (ÖSYM) tarafından 2026 yılında yapılan, Kamu "
+    "Personeli Seçme Sınavının KPSS (B) Grubu için KPSSP94 puan türünden asgari 60 (altmış) ve "
+    "daha yukarı puan almak kaydıyla, müracaat edenlerin en yüksek puandan başlanarak "
+    "sıralanması neticesinde alınacak personel sayısının 3 katı aday arasına girmek."
+)
+
+
+def test_ranked_kpss_sentence_gives_the_floor_but_stays_for_review():
+    found = analyse(RANKED_KPSS)
+    (condition,) = found.conditions
+    assert condition.value.options == ["P94"]
+    assert condition.value.minimum == 60
+    assert condition.value.exam_years == [2026]
+    assert not found.complete
+
+
+@pytest.mark.parametrize(
+    ("text", "level"),
+    [
+        (
+            "Üniversitelerin ön lisans düzeyinde eğitim veren Büro Yönetimi bölümü ile bu bölüme "
+            "denkliği Yükseköğretim Kurulu tarafından kabul edilmiş bölümlerden mezun olmak.",
+            "onlisans",
+        ),
+        ("Herhangi bir ön lisans programından mezun olmak.", "onlisans"),
+        (
+            "Hukuk lisans programından ya da buna denkliği Yükseköğretim Kurulu tarafından "
+            "onaylanmış programlardan mezun olmak.",
+            "lisans",
+        ),
+        (
+            "Ortaöğretim kurumlarının Ahşap Teknolojisi Alanı ve Dallarının herhangi birinden "
+            "mezun olmak.",
+            "lise",
+        ),
+    ],
+)
+def test_programme_sentences_give_the_level_and_stay_for_review(text, level):
+    found = analyse(text)
+    assert [c.value.levels for c in found.conditions] == [[EducationLevel(level)]]
+    assert not found.complete
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Lisans veya ön lisans programlarından mezun olmak.",
+        "Tarih lisans programından ya da lise mezunu olup kurs bitirmiş olmak.",
+        "Mimarlık yüksek lisans programından mezun olmak.",
+        "Ortaöğretim kurumlarının aşçılık bölümünden mezun olmak ya da ustalık belgesi almak.",
+    ],
+)
+def test_programme_sentences_with_other_levels_give_nothing(text):
+    assert analyse(text).conditions == []
+
+
+def test_licence_class_in_parentheses():
+    profile = Profile(driving_licences=["B"])
+    assert overall("En az (B) sınıfı sürücü belgesine sahip olmak.", profile) == Verdict.met
+
+
+def test_position_text_is_not_judged_strictly_because_the_parent_has_text():
+    job, position = make(
+        "1- En az lise mezunu olmak.\n2- Mezuniyet belgesi sunulacaktır.",
+        job_text="Duyurulur.",
+        positions=2,
+    )
+    assert [c.kind for c in extract(job, position)] == [ConditionKind.education]
+
+
+def test_position_heading_for_its_own_role_does_not_hide_its_conditions():
+    text = "B- Özel Şartlar Teknisyen pozisyonu için:\n1) Cinsiyeti erkek olmak."
+    assert overall(text, Profile(gender="female")) == Verdict.not_met
+
+
+def test_other_rows_in_the_parent_do_not_cancel_a_positions_own_condition():
+    job, position = make(
+        "1- 35 yaşını doldurmamış olmak.",
+        job_text="Uzman için yaş sınırı 40 olarak uygulanır.",
+        positions=2,
+    )
+    assert [c.kind for c in extract(job, position)] == [ConditionKind.age]
+
+
+def test_an_exception_in_the_parent_still_cancels():
+    job, position = make(
+        "1- 35 yaşını doldurmamış olmak.",
+        job_text="Uzman adaylar için yaş şartı aranmaz.",
+        positions=2,
+    )
+    assert extract(job, position) == []
+
+
+def test_a_shared_mention_does_not_cancel_the_positions_own_statement():
+    job, position = make(
+        "1- 35 yaşını doldurmamış olmak.",
+        job_text="GENEL ŞARTLAR\n1- 18 yaşını tamamlamış olmak.\n2- Yaş sınırı tabloda.",
+        positions=2,
+    )
+    assert [c.clause_id for c in extract(job, position)] == ["p1c1"]
+
+
+def test_tie_break_by_birth_date_is_not_an_age_rule():
+    text = (
+        "1- 35 yaşını doldurmamış olmak.\n"
+        "2- Puan eşitliğinde doğum tarihi daha önce olana öncelik verilir."
+    )
+    assert overall(text, born("1970-01-01"), source=SourceName.sbb) is None
+    general = "GENEL ŞARTLAR\n" + text
+    assert overall(general, born("1970-01-01"), source=SourceName.sbb) == Verdict.not_met
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Askerlikle ilgisi bulunmamak, askerlik çağına gelmişse muvazzaf askerlik hizmetini "
+        "yapmış yahut ertelenmiş veya yedek sınıfa geçirilmiş olmak.",
+        "35 yaşını doldurmamış olmak, kamuda çalışanlar hariç.",
+        "En az lise mezunu olmak, meslek lisesi mezunları ve üst öğrenim mezunu adaylar.",
+    ],
+)
+def test_a_later_part_that_qualifies_the_first_cancels_it(text):
+    assert analyse(text).conditions == []
+
+
+def test_bare_military_wording_never_rejects_someone_not_yet_called_up():
+    profile = Profile(gender="male", military_status="not_completed")
+    assert overall("Askerlikle ilişiği bulunmamak.", profile) == Verdict.unknown

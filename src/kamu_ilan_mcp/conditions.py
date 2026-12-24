@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import lru_cache
 
 from .models import (
     ISTANBUL,
@@ -72,7 +73,8 @@ def _strip_marker(text: str) -> str:
     return text
 
 
-def _sentences(text: str) -> list[str]:
+@lru_cache(maxsize=8192)
+def _sentences(text: str) -> tuple[str, ...]:
     """Folded sentences without their list marker and closing punctuation."""
     found = []
     for raw in _SENTENCE_BREAK.split(_strip_marker(text)):
@@ -81,7 +83,7 @@ def _sentences(text: str) -> list[str]:
         sentence = _MUST_BE.sub(" olmak", sentence)
         if sentence:
             found.append(sentence)
-    return found
+    return tuple(found)
 
 
 # --- Patterns ----------------------------------------------------------------
@@ -157,10 +159,14 @@ _BORN = re.compile(
 _KPSS_TYPE = r"(?:kpss ?)?\(?(?:kpss ?)?p ?\d{1,3}\)?"
 _KPSS_TYPES = rf"{_KPSS_TYPE}(?:(?:, ?| veya | ya da ){_KPSS_TYPE})*"
 _KPSS_NAME = r"(?:kpss|kamu personeli? secme sinav[a-z]*(?: \(kpss\))?)"
+_KPSS_PREFIX = re.compile(
+    r"^(?:olcme, secme ve yerlestirme merkezi(?: baskanligi)?(?: \(osym\))? (?:tarafindan )?"
+    r"|osym (?:tarafindan )?)"
+)
 _KPSS = re.compile(
     r"(?:(?P<years>\d{4}(?: (?:veya|ya da) \d{4})*)(?: yili(?:nda)?)?"
-    r"(?: yapil(?:an|mis olan))? )?"
-    rf"{_KPSS_NAME}(?: \(?b\)? grubu)?(?: icin| sinavindan| sinavinda| sinavinin)? "
+    r"(?: yapil(?:an|mis olan),?)? )?"
+    rf"{_KPSS_NAME}(?: kpss)?(?: \(?b\)? grubu)?(?: icin| sinavindan| sinavinda| sinavinin)? "
     rf"(?P<types>{_KPSS_TYPES})(?: puan(?:i)?)?(?: turu(?:nden|nde))?"
     r"(?: (?:en az|asgari) (?P<min>\d{2}(?:,\d+)?)(?: \([a-z ]+\))?"
     r"(?: ve (?:uzeri|daha yukari|ustu))?(?: puan)?)?"
@@ -219,6 +225,7 @@ _MILITARY_FILLER = frozenset({"olmak", "veya", "ya", "da", "yahut"})
 UNCLEAR_POSTPONEMENT = "unclear_postponed"
 
 _LICENCE_CLASS = r"(?:a1|a2|a|b1|be|b|c1e|c1|ce|c|d1e|d1|de|d|e|f|g|m)"
+_BRACKETED_CLASS = re.compile(r"\(([a-g]\d?e?)\)(?= (?:sinifi|veya))")
 _LICENCE_LIST = (
     rf"{_LICENCE_CLASS}(?: sinifi)?"
     rf"(?:(?:(?:, ?{_LICENCE_CLASS}(?: sinifi)?)*)(?: veya | ya da ){_LICENCE_CLASS}(?: sinifi)?)*"
@@ -418,32 +425,74 @@ _PATTERNS: tuple[tuple[re.Pattern[str], Builder], ...] = (
 
 
 def _match(sentence: str) -> list[Condition] | None:
+    sentence = _BRACKETED_CLASS.sub(r"\1", sentence)
     for pattern, build in _PATTERNS:
         if found := pattern.fullmatch(sentence):
             return build(found)
     return None
 
 
+# The floor is a condition; the ranking that follows is not decided here.
+_KPSS_RANKED = re.compile(
+    r"(?P<head>.+? puan) almak kaydiyla, (?:muracaat|basvur)[a-z ]*en yuksek puandan "
+    r"baslan(?:arak|mak).*(?:girmek|olmak)"
+)
+# Sentences that restrict the field of study: the level is certain, the rest is not read.
+_PROGRAMME = re.compile(
+    r"(?!.*\b(?:yuksek lisans|doktora|lise|ortaogretim|ortaokul|ilkogretim|ilkokul)\b)"
+    r"(?!.*\b(?:olup|olmayan|olmamak|sahip)\b)"
+    r"(?:(?!\blisans\b).)*?\b(?P<level>on lisans|onlisans|lisans)\b(?:(?!\blisans\b).)*"
+    r"\b(?:program|bolum)[a-z]*(?:(?!\blisans\b).)* mezun olmak"
+)
+_VOCATIONAL = re.compile(
+    r"(?!.*\b(?:ya da|olup|olmayan|lisans|ortaokul|ilkogretim|ilkokul)\b)"
+    r"ortaogretim kurumlarinin .*\b(?:alan|dal|bolum)[a-z]*.* mezun olmak"
+)
+
+
+def _partial(sentence: str) -> list[Condition]:
+    """What is certain in a sentence that says more than can be read."""
+    if ranked := _KPSS_RANKED.fullmatch(sentence):
+        head = _KPSS_PREFIX.sub("", ranked["head"])
+        found = _KPSS.fullmatch(f"{head} almak")
+        return (_kpss(found) or []) if found else []
+    if programme := _PROGRAMME.fullmatch(sentence):
+        return [_condition(K.education, levels=[_LEVELS[programme["level"]]], mode="graduate")]
+    if _VOCATIONAL.fullmatch(sentence):
+        return [_condition(K.education, levels=[EducationLevel.lise], mode="graduate")]
+    return []
+
+
+@lru_cache(maxsize=8192)
 def _analyse_sentence(sentence: str) -> Analysis:
     if (whole := _match(sentence)) is not None:
         percent = _DISABLED.fullmatch(sentence)
         return Analysis(whole, not (percent and percent["percent"]))
     if _KPSS_NOT_MANDATORY.search(sentence):
         return Analysis([_condition(K.kpss, not_mandatory=True)], False)
+    if partial := _partial(sentence):
+        return Analysis(partial, False)
     if _ALTERNATIVE_VERBS.search(sentence):
         return Analysis([], False)
     parts = _CONJUNCTION.split(sentence)
     if len(parts) < 2:
         return Analysis([], False)
     conditions: list[Condition] = []
-    complete = True
+    unread: list[str] = []
     for part in parts:
         matched = _match(_TRAILING.sub("", part))
         if matched is None:
-            complete = False
+            unread.append(part)
         else:
             conditions.extend(matched)
-    return Analysis(conditions, complete)
+    # A part that was not read may widen or limit a part that was.
+    rest = " ".join(unread)
+    if _EXCEPTION.search(rest):
+        conditions = [c for c in conditions if c.kind in UNIVERSAL_KINDS]
+    conditions = [
+        c for c in conditions if c.kind in UNIVERSAL_KINDS or not _MENTIONS[c.kind].search(rest)
+    ]
+    return Analysis(conditions, not unread)
 
 
 _ENDS_OPEN = re.compile(r"\b(?:veya|ya da|yahut|ve/veya)[\s,;:]*$")
@@ -453,6 +502,7 @@ _EXCEPTION = re.compile(
 )
 
 
+@lru_cache(maxsize=8192)
 def analyse(text: str) -> Analysis:
     """Read one clause on its own, without the rest of the announcement."""
     if _ENDS_OPEN.search(fold(text)) or text.rstrip().endswith(":"):
@@ -483,7 +533,11 @@ _HEADING_WORDS = re.compile(
     r"(?:sartlar[a-z]*|kosullar[a-z]*|nitelikler[a-z]*|hususlar|sebebi|bilgiler|belgeler)[\W]*$"
 )
 _ONE_OF = re.compile(r"\b(?:birine|birinden|birini|herhangi biri)\b")
-_CONDITIONAL_LEAD = re.compile(r"\b(?:icin|adaylar|olanlar|olanlarin|pozisyon|unvan)\b")
+# A lead-in for some applicants only; one that just names the position is not.
+_CONDITIONAL_LEAD = re.compile(
+    r"\b(?:erkek|kadin|bayan|olanlar[a-z]*|mezunlar[a-z]*|durumunda)\b"
+    r"|^(?!.*\b(?:pozisyon|kadro|unvan|basvur|aranacak|aranan|istihdam)).*\bicin\b"
+)
 _GENERAL = re.compile(r"\bgenel (?:basvuru )?(?:sart|kosul|nitelik)")
 _SPECIAL = re.compile(
     r"\b(?:ozel (?:sart|kosul|nitelik)|aranan nitelik|pozisyon[a-z]* icin|kadro[a-z]* icin"
@@ -561,7 +615,7 @@ _MENTIONS: dict[ConditionKind, re.Pattern[str]] = {
         K.education_excluded: r"mezun",
         K.department: r"mezun",
         K.kpss: r"kpss|kamu personel",
-        K.age: r"\byas(?:i|in|ini|inda|indan)?\b|\bdogum|\bdogan",
+        K.age: r"\byas(?:i|in|ini|inda|indan)?\b|dogumlu|\bdogan|dogmus",
         K.gender: r"\b(?:erkek|kadin|bayan|cinsiyet)",
         K.military: r"asker",
         K.licence: r"ehliyet|surucu",
@@ -574,8 +628,12 @@ _MENTIONS: dict[ConditionKind, re.Pattern[str]] = {
 }
 
 
-def _mentioned_elsewhere(kind: ConditionKind, reads: list[_Read], strict: bool) -> bool:
-    """Is there unread wording that might limit or cancel a condition of this kind?"""
+def _mentioned_elsewhere(kind: ConditionKind, reads: list[_Read], shared: bool) -> bool:
+    """Is there unread wording that might limit or cancel a condition of this kind?
+
+    An exception anywhere counts. Any other mention counts against a condition
+    from wording ``shared`` by several positions, or within the position's own.
+    """
     pattern = _MENTIONS[kind]
     for read in reads:
         if read.analysis.complete:
@@ -583,9 +641,9 @@ def _mentioned_elsewhere(kind: ConditionKind, reads: list[_Read], strict: bool) 
         for sentence in _sentences(read.clause.text):
             if not pattern.search(sentence):
                 continue
-            if _analyse_sentence(sentence).complete and not (strict and not read.general):
+            if _analyse_sentence(sentence).complete and not (read.strict and not read.general):
                 continue
-            if strict or _EXCEPTION.search(sentence):
+            if (shared and read.strict) or _EXCEPTION.search(sentence):
                 return True
     return False
 
@@ -644,17 +702,18 @@ def _from_text(job: Job, position: Position) -> list[Condition]:
         if condition.kind not in merged
         and any(len(stated[key]) > 1 for key, _ in _bounds(condition))
     }
-    strict = any(read.strict for read in reads)
+    strict_ids = {read.clause.id for read in reads if read.strict}
     doubtful = {
-        kind
-        for kind in {c.kind for c in found} - UNIVERSAL_KINDS
-        if _mentioned_elsewhere(kind, reads, strict)
+        (c.kind, c.clause_id)
+        for c in found
+        if c.kind not in UNIVERSAL_KINDS
+        and _mentioned_elsewhere(c.kind, reads, c.clause_id in strict_ids)
     }
     if any(c.value.not_mandatory for c in found if c.kind == K.kpss):
         found = [c for c in found if c.kind != K.kpss or c.value.not_mandatory]
         conflicting.discard(K.kpss)
-        doubtful.discard(K.kpss)
-    return [c for c in found if c.kind not in conflicting | doubtful]
+        doubtful = {key for key in doubtful if key[0] != K.kpss}
+    return [c for c in found if c.kind not in conflicting and (c.kind, c.clause_id) not in doubtful]
 
 
 def _from_structured(details: PositionDetails, deadline: date | None) -> list[Condition]:
@@ -864,8 +923,9 @@ def _check_military(value: ConditionValue, profile: Profile, structured: bool) -
         return _MET, "Askerlik durumunuz şartı sağlıyor."
     if profile.gender is None or status is None:
         return _UNKNOWN, "Cinsiyet veya askerlik durumunuz kayıtlı değil."
-    if status == "postponed" and UNCLEAR_POSTPONEMENT in value.options:
-        return _UNKNOWN, "Tecilli adayların kabul edilip edilmediği belli değil."
+    if UNCLEAR_POSTPONEMENT in value.options:
+        # "No military tie" may also admit those not yet called up.
+        return _UNKNOWN, "Tecilli veya çağı gelmemiş adayların durumu belli değil."
     return _NOT_MET, "Askerlik durumunuz ilandaki şartı sağlamıyor."
 
 
