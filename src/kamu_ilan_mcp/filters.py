@@ -49,6 +49,12 @@ class _View:
     def conditions(self) -> list[Condition]:
         return extract(self.job, self.position)
 
+    @property
+    def body(self) -> str:
+        """The position's own wording; an SBB announcement is the position's wording."""
+        whole = self.job.source == SourceName.sbb
+        return self.position.text or (self.job.text if whole else "")
+
     def of(self, kind: ConditionKind) -> list[Condition]:
         return [c for c in self.conditions if c.kind == kind]
 
@@ -175,7 +181,7 @@ def _stem(word: str) -> str:
 
 def _occupation(view: _View, f: Filter) -> Match:
     title = fold(view.position.title)
-    text = fold(view.position.text)
+    text = fold(view.body)
     words = re.findall(r"[a-z]+", title)
     whole = view.job.source == SourceName.sbb  # one "position" for the whole announcement
     wide = whole or all(w in _WIDE_TITLE_WORDS for w in words)
@@ -201,7 +207,7 @@ def _department(view: _View, f: Filter) -> Match:
     wanted = [fold(v) for v in f.values]
     if stated:
         return _decide(True, any(w in s for w in wanted for s in stated))
-    text = fold(view.position.text)
+    text = fold(view.body)
     return _decide(any(w in text for w in wanted), True)
 
 

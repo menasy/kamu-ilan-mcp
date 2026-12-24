@@ -316,3 +316,18 @@ def test_filter_options_counts_open_values_and_suggests_for_typos():
     )
     assert filter_options("province", "ankra", jobs)[0].value == "Ankara"
     assert filter_options("text", None, jobs) == []
+
+
+def test_sbb_positions_are_read_from_the_announcement_text():
+    from kamu_ilan_mcp.text import split_clauses
+
+    c = candidate(
+        title="5 Sözleşmeli Personel Alacak",
+        details=PositionDetails(),
+        text="",
+        source=SourceName.sbb,
+    )
+    c.job.text = "Temizlik görevlisi alınacaktır. Arşiv uzmanlığı programından mezun olmak."
+    c.job.clauses = split_clauses(c.job.text)
+    assert match_filter(flt("occupation", "temizlik"), c.job, c.position) == "match"
+    assert match_filter(flt("department", "arşiv uzmanlığı"), c.job, c.position) == "match"
