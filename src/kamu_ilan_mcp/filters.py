@@ -22,7 +22,7 @@ from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
 from typing import Literal
 
-from .conditions import UNCLEAR, extract
+from .conditions import UNCLEAR, age_limit, extract, kpss_code, licence_covers
 from .models import (
     ISTANBUL,
     Candidate,
@@ -417,7 +417,8 @@ def _kpss_type(view: _View, f: Filter) -> Match:
     if _kpss_requirement(view) is False:
         return "no_match"
     have = view.position.structured.kpss_types or view.options(ConditionKind.kpss)
-    return _one_of(have, f.values)
+    wanted = [kpss_code(v) for v in f.values]
+    return _one_of([kpss_code(x) for x in have], wanted)
 
 
 def _kpss_floor(view: _View) -> float | None:
@@ -468,8 +469,8 @@ def _residence(view: _View, f: Filter) -> Match:
 
 def _age_limits(view: _View) -> tuple[float | None, float | None]:
     details = view.position.structured
-    minimum: float | None = details.age_min
-    maximum: float | None = details.age_max
+    minimum = age_limit(details.age_min)
+    maximum = age_limit(details.age_max)
     for c in view.of(ConditionKind.age):
         minimum = c.value.minimum if minimum is None else minimum
         maximum = c.value.maximum if maximum is None else maximum
@@ -515,7 +516,9 @@ def _gender(view: _View, f: Filter) -> Match:
 def _licence(view: _View, f: Filter) -> Match:
     have = view.position.structured.licences or view.options(ConditionKind.licence)
     wanted = {v.strip().upper() for v in f.values}
-    hit = bool(wanted & {x.upper() for x in have}) or ("*" in have and not _wanted(f) & _NO)
+    hit = any(licence_covers(w, x.upper()) for w in wanted for x in have) or (
+        "*" in have and not _wanted(f) & _NO
+    )
     return _named(view, f, "licence", have, hit)
 
 
@@ -642,7 +645,13 @@ FIELDS: dict[str, Callable[[_View, Filter], Match]] = {
 }
 
 
+# Filter values are input: far beyond any real goal they are cut, not matched in full.
+_MAX_VALUES, _MAX_VALUE = 200, 200
+
+
 def _evaluate(f: Filter, view: _View) -> Match:
+    if len(f.values) > _MAX_VALUES or any(len(v) > _MAX_VALUE for v in f.values):
+        f = f.model_copy(update={"values": [v[:_MAX_VALUE] for v in f.values[:_MAX_VALUES]]})
     evaluator = FIELDS.get(f.field)
     return evaluator(view, f) if evaluator else "unknown"
 
@@ -787,7 +796,7 @@ def filter_options(field: str, query: str | None, jobs: list[Job]) -> list[Optio
             continue
         counts.update({value for p in job.positions for value in read(_View(job, p)) if value})
 
-    wanted = fold(query or "")
+    wanted = fold((query or "")[:_MAX_VALUE])
     scored = []
     for value, count in counts.items():
         score = 1.0

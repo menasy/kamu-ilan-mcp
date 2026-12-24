@@ -703,3 +703,154 @@ def test_a_degree_worded_without_graduation_is_still_a_requirement(text):
     found = check(extract(job, position), Profile(educations=edu("lise")), NOW)
     assert found and all(r.verdict != Verdict.met for r in found if r.condition.kind == "education")
     assert "education" in {r.condition.kind.value for r in found}
+
+
+# --- Extreme values ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("age", [1, 13, 81, 99999])
+def test_an_age_limit_outside_working_life_is_ignored(age):
+    job, position = make(
+        "",
+        source=SourceName.kamu_ik,
+        structured=PositionDetails(age_max=age, age_min=age),
+    )
+    assert check(extract(job, position), born("2000-01-01"), NOW) == []
+
+
+@pytest.mark.parametrize("born_on", ["0001-01-01", "9990-12-31"])
+def test_any_birth_year_is_compared_without_error(born_on):
+    job, position = make("18 yaşını doldurmuş olmak ve 35 yaşını doldurmamış olmak.")
+    check(extract(job, position), born(born_on), NOW)
+
+
+def test_a_sentence_too_long_to_analyse_stays_unclear():
+    text = "En az lise mezunu olmak " + "ve çalışkan olmak " * 200
+    job, position = make(text)
+    (result,) = check(extract(job, position), Profile(educations=edu("lise")), NOW)
+    assert result.verdict == Verdict.unknown
+
+
+# --- Wordings that must never reject -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Aşağıdaki durumlarda başvuru yapılamaz:\na) Kadın aday olmak.\nb) Erkek aday olmak.",
+        "BAŞVURU YAPAMAYACAK OLANLAR\n- Kadın adaylar\n- Erkek adaylar",
+        "Aşağıdaki niteliklere sahip olanlara öncelik verilecektir.\na) En az lisans mezunu olmak.",
+        "ÖNCELİK SEBEPLERİ\n- Kadın adaylar\n- En az lisans mezunu olmak.",
+        "TERCİH SEBEBİ\n- En az lisans mezunu olmak.\n- Erkek aday olmak.",
+        "a) En az lisans mezunu olmak,\nb) veya en az 5 yıl deneyim sahibi olmak.",
+        "a) KPSS P93 puan türünden en az 70 puan almak,\nb) veya en az 5 yıl deneyimli olmak.",
+        "ERKEK ADAYLAR\na) Askerlikle ilişiği bulunmamak.",
+    ],
+)
+@pytest.mark.parametrize("source", [SourceName.kariyer_kapisi, SourceName.sbb])
+def test_negated_preferred_and_alternative_wording_never_rejects(text, source):
+    profile = Profile(educations=edu("lise"), gender="female", kpss=kpss("P93", 40, 2026).kpss)
+    job, position = make(text, source=source)
+    found = check(extract(job, position), profile, NOW)
+    assert all(r.verdict != Verdict.not_met for r in found), found
+
+
+def test_a_military_item_still_binds_the_men_it_is_about():
+    text = "ERKEK ADAYLAR\na) Askerlik hizmetini yapmış olmak."
+    profile = Profile(gender="male", military_status="not_completed")
+    assert verdicts(text, profile)["military"] == Verdict.not_met
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "KPSS puanı olmayanların başvuruları kabul edilmeyecektir.",
+        "KPSS sınavına girmemiş olanlar değerlendirilmeyecektir.",
+        "KPSS puanı olmayanlar sayılmaz.",
+        "KPSS puanı olmayan adayların başvurusu kabul edilmez.",
+    ],
+)
+def test_a_refusal_never_reads_as_kpss_not_mandatory(text):
+    job, position = make(text)
+    found = extract(job, position)
+    assert not any(c.value.not_mandatory for c in found)
+    (result,) = check(found, Profile(), NOW)
+    assert (result.condition.kind, result.verdict) == (ConditionKind.kpss, Verdict.unknown)
+
+
+@pytest.mark.parametrize("written", ["KPSS P93", "P-93", "p 93", "KPSSP93", "P93"])
+def test_kpss_types_compare_however_they_are_written(written):
+    job, position = make(
+        "", source=SourceName.kamu_ik, structured=PositionDetails(kpss_types=[written], kpss_min=60)
+    )
+    for held in ("P93", written):
+        (result,) = check(extract(job, position), kpss(held, 70, 2026), NOW)
+        assert result.verdict == Verdict.met, (written, held)
+
+
+def test_a_dashed_kpss_type_is_read_from_the_text():
+    text = "2026 KPSS P-93 puan türünden en az 60 puan almış olmak."
+    assert verdicts(text, kpss("P93", 70, 2026)) == {"kpss": Verdict.met}
+
+
+@pytest.mark.parametrize(
+    ("held", "wanted", "verdict"),
+    [
+        ("D", "E", Verdict.met),
+        ("DE", "E", Verdict.met),
+        ("CE", "E", Verdict.unknown),
+        ("CE", "D", Verdict.unknown),
+        ("E", "D", Verdict.unknown),
+        ("B", "E", Verdict.not_met),
+    ],
+)
+def test_old_and_new_licence_classes(held, wanted, verdict):
+    job, position = make(f"{wanted} sınıfı sürücü belgesine sahip olmak.")
+    (result,) = check(extract(job, position), Profile(driving_licences=[held]), NOW)
+    assert result.verdict == verdict
+
+
+# --- A Kamu İK row beside a readable announcement ----------------------------
+
+
+def attached_row(text, structured, status="ok"):
+    job, position = make("", job_text=text, source=SourceName.sbb, structured=structured)
+    job.text_status = status
+    return job, position.model_copy(update={"id": "kamu_ik:abc#1", "text": "", "clauses": []})
+
+
+def test_a_kamu_ik_field_never_overrides_what_the_announcement_mentions():
+    text = "35 yaşını doldurmamış olmak. Daha önce çalışanlarda yaş şartı aranmaz."
+    details = PositionDetails(age_max=35, gender="male")
+    job, position = attached_row(text, details)
+    found = check(extract(job, position), born("1970-01-01"), NOW)
+    assert all(r.condition.source != "structured" for r in found if r.condition.kind == "age")
+    assert all(r.verdict != Verdict.not_met for r in found)
+    # The announcement says nothing about gender, so the row's field still counts.
+    assert any(r.condition.kind == "gender" and r.condition.source == "structured" for r in found)
+
+
+def test_a_kamu_ik_field_counts_when_the_announcement_was_not_read():
+    job, position = attached_row("Yaş şartı vardır.", PositionDetails(age_max=35), "missing")
+    assert any(c.source == "structured" for c in extract(job, position))
+
+
+# --- Judging one chosen diploma ----------------------------------------------
+
+
+def test_the_judgement_can_be_narrowed_to_chosen_diplomas():
+    profile = Profile(educations=[*edu("lise"), *edu("onlisans")])
+    job, position = make("Ön lisans mezunu olmak.")
+    conditions = extract(job, position)
+    assert check(conditions, profile, NOW)[0].verdict == Verdict.met
+    assert check(conditions, profile, NOW, education_indexes=[0])[0].verdict == Verdict.not_met
+    assert check(conditions, profile, NOW, education_indexes=[1])[0].verdict == Verdict.met
+    assert check(conditions, profile, NOW, education_indexes=[])[0].verdict == Verdict.unknown
+
+
+def test_narrowing_never_hides_a_higher_diploma_from_an_exclusion():
+    profile = Profile(educations=[*edu("lise"), *edu("lisans")])
+    for text in ("Lisans mezuniyeti bulunmamak.", "Yalnız lise mezunu olmak."):
+        job, position = make(text)
+        found = check(extract(job, position), profile, NOW, education_indexes=[0])
+        assert Verdict.not_met in [r.verdict for r in found], text

@@ -33,7 +33,7 @@ def fold(s: str) -> str:
 _BULLET_TAG = re.compile(r"\[(?:\*|li)\]", re.IGNORECASE)
 _BBCODE = re.compile(
     r"\[/?(?:b|i|u|s|url|color|size|font|justify|center|left|right|indent|quote|code|img"
-    r"|list|ul|ol|li|table|tbody|tr|td|th|sub|sup|h[1-6])(?:=[^\]\n]*)?\]",
+    r"|list|ul|ol|li|table|tbody|tr|td|th|sub|sup|h[1-6])(?:=[^\[\]\n]*)?\]",
     re.IGNORECASE,
 )
 

@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 
 from .conditions import (
+    MAX_SENTENCE,
     UNCLEAR,
     UNIVERSAL_KINDS,
     analyse,
@@ -51,7 +52,20 @@ _CONDITION_HINT = re.compile(
     r"sart|kosul|nitelik|olmak|olmamak|olmali|olanlar|olmayan|bulunmamak|bulunmayan|sahip"
     r"|mezun|\byas|dogum|doganlar|basvuramaz|basvuramay|basvurabil|ikamet|asker|ehliyet"
     r"|surucu belge|sertifika|deneyim|tecrube|en az|asgari|zorunlu|almamak|almis"
-    r"|doldurm|engel|kabul edilmey|yalniz|sadece|hukumlu|saglik"
+    r"|doldurm|engel|yalniz|sadece|hukumlu|saglik"
+)
+# Wording that turns applicants away; a sentence with it is never hidden from the review.
+_REFUSES = re.compile(
+    r"edemez|edemeyecek|yapamaz|yapamayacak|basvuramayacak|katilamaz|katilamayacak"
+    r"|reddedil|olmayacak|alinmaz|alinmayacak|atanmaz|atanmayacak"
+    # "edilmez", "edilmeyecek": not the noun in "değerlendirilmesi".
+    r"|(?:kabul edil|degerlendiril)(?:mez|meyecek|memek)|sayil(?:maz|mayacak|mamak)"
+)
+# ... except about how an application travels: that turns no kind of applicant away.
+_BY_POST = re.compile(
+    r"(?:sahsen, )?(?:posta|kargo|elden|e-?posta|faks)[a-z ,/]{0,80}?"
+    r"yapil(?:an|acak) (?:muracaat|basvuru)lar (?:kesinlikle )?(?:dikkate )?"
+    r"(?:kabul edil|alin|degerlendiril)[a-z]*"
 )
 _PURE_TITLE = re.compile(r"(?:sartlar|sartlari|kosullar|kosullari|nitelikler)[\W]*$")
 
@@ -79,7 +93,7 @@ _ASKS = re.compile(
     r"|mezun|\byas(?:i|ini|indan|ina)?\b|dogum|ikamet|asker|ehliyet|surucu|sertifika|deneyim"
     r"|tecrube|saglik rapor|\bboy(?:u)?\b|kilo|en az|asgari|sart|kosul|nitelik|basvuramaz"
     r"|basvuramay|basvurabil|basvurusu|yalniz|sadece|zorunlu|gerek|hukumlu|engelli|cinsiyet"
-    r"|erkek|kadin|kpss.*\b\d\d\b"
+    r"|erkek|kadin|kpss.{0,200}?\b\d\d\b"
 )
 
 # A parent clause with these words may mean something else for each position.
@@ -95,19 +109,28 @@ def profile_hash(profile: Profile) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
-def _covered(clause: Clause, checks: list[Check]) -> bool:
+def _covered(clause: Clause, own: list[Check]) -> bool:
     """Did the server decide everything this clause says?"""
     found = analyse(clause.text)
     if not found.complete:
         return False
-    own = [c for c in checks if c.condition.clause_id == clause.id]
     return len(own) == len(found.conditions) and all(c.verdict != Verdict.unknown for c in own)
+
+
+def _too_long(clause: Clause) -> bool:
+    return any(len(s) > MAX_SENTENCE for s in sentences_of(clause.text))
+
+
+def _refuses(sentences: tuple[str, ...]) -> bool:
+    return any(_REFUSES.search(s) and not _BY_POST.fullmatch(s) for s in sentences)
 
 
 def _states_nothing(clause: Clause) -> bool:
     if clause.text.rstrip().endswith((":", ";")):
         return False  # what follows may be read through it
     sentences = sentences_of(clause.text)
+    if _too_long(clause) or _refuses(sentences):
+        return False
     return bool(sentences) and all(_PROCEDURE.search(s) and not _ASKS.search(s) for s in sentences)
 
 
@@ -154,6 +177,9 @@ def clauses_to_review(job: Job, position: Position, checks: list[Check]) -> Revi
     # An open server check needs its clause answered, wherever the sentence is.
     open_ids = {c.condition.clause_id for c in checks if c.verdict == Verdict.unknown}
     elsewhere = _reviewed_elsewhere(job, position) - open_ids
+    decided: dict[str | None, list[Check]] = {}
+    for c in checks:
+        decided.setdefault(c.condition.clause_id, []).append(c)
     for clauses in (job.clauses, position.clauses):
         in_procedure = False
         for clause in clauses:
@@ -166,12 +192,17 @@ def clauses_to_review(job: Job, position: Position, checks: list[Check]) -> Revi
                     continue
             elif re.search(r"(?:sartlar|kosullar)", folded) and len(folded) <= 80:
                 in_procedure = False
-            if _covered(clause, checks):
+            if _covered(clause, decided.get(clause.id, [])):
                 continue
             if clause.id in elsewhere or (clause.id not in open_ids and _states_nothing(clause)):
                 result.procedural.append(clause)
                 continue
-            hidden = _CONDITION_HINT.search(folded) or analyse(clause.text).conditions
+            hidden = (
+                _CONDITION_HINT.search(folded)
+                or analyse(clause.text).conditions
+                or _too_long(clause)
+                or _refuses(sentences_of(clause.text))
+            )
             if in_procedure and not hidden:
                 result.procedural.append(clause)
             else:
@@ -187,9 +218,42 @@ def expand_groups(groups: list[ReviewGroup]) -> list[ClauseReview]:
     ]
 
 
+# Titles share these words, so they do not tell one position from another.
+_COMMON_TITLE = frozenset(
+    {"personel", "personeli", "gorevli", "gorevlisi", "isci", "iscisi", "memur", "memuru"}
+    | {"sozlesmeli", "surekli", "kadro", "pozisyon", "alimi", "yardimci", "yardimcisi"}
+)
+_SOME_APPLICANTS = re.compile(
+    r"\b(?:erkek|kadin|bayan)|olanlar|mezunlar|durumunda|(?:aday|personel)[a-z]* icin"
+)
+
+
+def _shareable(job: Job) -> set[str]:
+    """Parent clauses that speak to every position alike."""
+    stems = {
+        word[:-1] if word.endswith("k") else word
+        for position in job.positions
+        for word in re.findall(r"[a-z]+", fold(position.title))
+        if len(word) >= 4 and word not in _COMMON_TITLE
+    }
+    found = set()
+    for clause in job.clauses:
+        folded = fold(clause.text)
+        if _PER_POSITION.search(folded) or _SOME_APPLICANTS.search(folded):
+            continue
+        words = re.findall(r"[a-z]+", folded)
+        if not any(word.startswith(stem) for word in set(words) for stem in stems):
+            found.add(clause.id)
+    return found
+
+
 def _parent_answers(store: Store, job: Job, owner: str) -> list[ClauseReview]:
+    """Answers other positions may rely on: only "met", only about everyone."""
     stored = store.get_review(job.id, owner, text_version(job.clauses))
-    return stored.answers if stored else []
+    if not stored:
+        return []
+    shared = _shareable(job)
+    return [a for a in stored.answers if a.verdict == Verdict.met and a.clause_id in shared]
 
 
 def load_review(store: Store, job: Job, position: Position, profile: Profile) -> Review | None:
@@ -259,15 +323,20 @@ def save_review(
 def _share_with_siblings(
     store: Store, job: Job, owner: str, answers: list[ClauseReview], now: datetime
 ) -> None:
-    shared = {c.id for c in job.clauses if not _PER_POSITION.search(fold(c.text))}
+    shared = _shareable(job)
     merged = {a.clause_id: a for a in _parent_answers(store, job, owner)}
-    merged.update({a.clause_id: a for a in answers if a.clause_id in shared})
-    if merged:
+    for answer in answers:
+        if answer.clause_id in shared and answer.verdict == Verdict.met:
+            merged[answer.clause_id] = answer
+        else:
+            merged.pop(answer.clause_id, None)  # a later doubt withdraws it
+    version = text_version(job.clauses)
+    if merged or store.get_review(job.id, owner, version):
         store.save_review(
             Review(
                 position_id=job.id,
                 profile_hash=owner,
-                text_version=text_version(job.clauses),
+                text_version=version,
                 answers=list(merged.values()),
                 saved_at=now,
             )
@@ -298,11 +367,9 @@ def _missing_field(kind: ConditionKind, profile: Profile) -> str | None:
     return name if value is None or value == [] else None
 
 
-def _quoted(job: Job, position: Position, clause_id: str | None, reason: str) -> str:
-    for clause in job.clauses + position.clauses:
-        if clause.id == clause_id:
-            return f"{reason} İlandaki cümle: “{clause.text}”"
-    return reason
+def _quoted(texts: dict[str, str], clause_id: str | None, reason: str) -> str:
+    text = texts.get(clause_id or "")
+    return reason if text is None else f"{reason} İlandaki cümle: “{text}”"
 
 
 def final_status(
@@ -312,6 +379,7 @@ def final_status(
     checks: list[Check],
     review: Review | None,
 ) -> Eligibility:
+    texts = {c.id: c.text for c in job.clauses + position.clauses}
     missing = sorted(
         {
             name
@@ -331,7 +399,7 @@ def final_status(
         )
 
     rejected = [
-        _quoted(job, position, c.condition.clause_id, c.reason)
+        _quoted(texts, c.condition.clause_id, c.reason)
         for c in checks
         if c.verdict == Verdict.not_met
     ]
@@ -345,7 +413,7 @@ def final_status(
     )
     answers = {a.clause_id: a for a in review.answers} if review and current else {}
     failed = [
-        _quoted(job, position, a.clause_id, a.reason)
+        _quoted(texts, a.clause_id, a.reason)
         for a in answers.values()
         if a.verdict == Verdict.not_met
     ]
@@ -363,10 +431,10 @@ def final_status(
         if c.verdict == Verdict.unknown and not settled:
             quote = c.condition.value.options == [UNCLEAR]
             open_reasons.append(
-                _quoted(job, position, c.condition.clause_id, c.reason) if quote else c.reason
+                _quoted(texts, c.condition.clause_id, c.reason) if quote else c.reason
             )
     open_reasons += [
-        _quoted(job, position, a.clause_id, a.reason)
+        _quoted(texts, a.clause_id, a.reason)
         for a in answers.values()
         if a.verdict == Verdict.unknown
     ]
@@ -382,4 +450,7 @@ def final_status(
         return result(Status.maybe, "ai" if current else "server", open_reasons)
 
     met = [c.reason for c in checks]
+    if not met and not answers:
+        empty = "Doğrulanmış hiçbir şart yok; resmî ilandan kontrol edin."
+        return result(Status.maybe, "server", [empty])
     return result(Status.eligible, "ai", [*met, "Kalan şart cümleleri sağlanıyor."])

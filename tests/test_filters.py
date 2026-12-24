@@ -583,3 +583,21 @@ def test_without_a_readable_official_text_the_list_decides(text, status):
 def test_a_single_position_reads_the_job_text():
     c = official("Bilgisayar Mühendisliği mezunu olmak.")
     assert outcome(c, "department", "bilgisayar mühendisliği") == "match"
+
+
+@pytest.mark.parametrize("written", ["KPSS P93", "P-93", "p 93", "KPSSP93"])
+def test_kpss_type_filter_compares_however_it_is_written(written):
+    c = candidate(details=PositionDetails(kpss_types=["P93"]))
+    assert outcome(c, "kpss_type", written) == "match"
+    d = candidate(details=PositionDetails(kpss_types=[written]))
+    assert outcome(d, "kpss_type", "P93") == "match"
+
+
+def test_a_refusal_does_not_answer_that_kpss_is_not_required():
+    c = official("KPSS puanı olmayanların başvuruları kabul edilmeyecektir.")
+    assert outcome(c, "kpss_required", "hayır", "is") != "match"
+
+
+def test_an_impossible_age_limit_is_ignored_by_the_filter():
+    c = candidate(details=PositionDetails(age_max=5), text="")
+    assert outcome(c, "age", "30", "is") != "no_match"

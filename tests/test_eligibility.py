@@ -399,3 +399,78 @@ def test_a_sentence_that_opens_a_list_stays_in_the_review():
     text = "1- Başarı listesi, yapılacak yazılı ve sözlü aşamalardan sonra hazırlanacaktır; aday;"
     job = make(parent=text)
     assert "c1" in review_ids(job)
+
+
+# --- What one position's review says about the others ------------------------
+
+
+def two_posts(parent):
+    job = make("Başvuru formu doldurulacaktır.", parent=parent, count=2)
+    job.positions[0].title, job.positions[1].title = "Aşçı", "Şoför"
+    return job
+
+
+@pytest.mark.parametrize("verdict", ["not_met", "not_a_condition", "unknown"])
+def test_only_a_met_answer_is_shared_with_siblings(store, verdict):
+    job = two_posts("Gece çalışabilmek.")
+    cook = job.positions[0]
+    ids = [c.id for c in job.clauses + cook.clauses]
+    save(store, job, answers(*[(i, verdict) for i in ids]))
+    assert status_of(store, job, position=1).status == Status.maybe
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Aşçı adayları için hijyen belgesi gereklidir.",
+        "Şoför adayları için SRC belgesine sahip olmak.",
+        "Şoförler SRC belgesi almış olmalıdır.",
+        "Erkek adaylar gece çalışabilmelidir.",
+    ],
+)
+def test_a_sentence_about_one_role_or_group_is_never_shared(store, sentence):
+    job = two_posts(sentence)
+    ids = [c.id for c in job.clauses + job.positions[0].clauses]
+    save(store, job, answers(*[(i, "met") for i in ids]))
+    review = load_review(store, job, job.positions[1], PROFILE)
+    assert review is None or "c1" not in {a.clause_id for a in review.answers}
+
+
+def test_a_met_answer_about_everyone_is_shared(store):
+    job = two_posts("Gece çalışabilmek.")
+    ids = [c.id for c in job.clauses + job.positions[0].clauses]
+    save(store, job, answers(*[(i, "met") for i in ids]))
+    review = load_review(store, job, job.positions[1], PROFILE)
+    assert review is not None and [a.clause_id for a in review.answers] == ["c1"]
+
+
+# --- Refusals ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Kurumumuzdan daha önce ayrılanlar müracaat edemez.",
+        "Disiplin cezası alanların başvurusu kabul edilmez.",
+        "İki kez atanıp vazgeçenler alınmaz.",
+        "Sonuçlar ilan edilecek, ikinci kez başvuranlar değerlendirilmeyecektir.",
+        "Emekliler sınava katılamaz.",
+        "Borcu bulunanların başvurusu reddedilecektir.",
+        "Eşi kurumda çalışanlar atanmayacak, başvuruları geçerli sayılmaz.",
+        "Bu durumdakiler işe alınmayacaktır.",
+    ],
+)
+def test_a_refusal_under_a_procedure_heading_is_reviewed(sentence):
+    job = make(parent=f"BAŞVURU ŞEKLİ VE TARİHİ\n{sentence}")
+    assert "c2" in review_ids(job)
+
+
+def test_nothing_checked_and_nothing_answered_is_never_eligible(store):
+    job = make("", parent="BAŞVURU ŞEKLİ VE TARİHİ\nBaşvurular internetten alınır.")
+    result = save(store, job, [])
+    assert result.eligibility.status == Status.maybe
+
+
+def test_a_heading_about_evaluation_is_not_read_as_a_refusal():
+    job = make(parent="BAŞVURULARIN DEĞERLENDİRİLMESİ VE SONUÇLARIN DUYURULMASI\nMetin.")
+    assert "c1" not in review_ids(job)
