@@ -423,7 +423,10 @@ def describe_profile_value(name: str, value: object) -> str:
     if name == "facts" and isinstance(value, dict):
         return "; ".join(f"{short(k, 60)}: {short(v, 200)}" for k, v in value.items())
     if isinstance(value, list):
-        return "; ".join(describe_profile_value(name, item) for item in value)
+        between = ", " if name == "driving_licences" else "; "
+        return between.join(describe_profile_value(name, item) for item in value)
+    if name == "experience" and isinstance(value, dict):
+        return f"{short(value['field'], 200)} {value['years']:g} yıl"
     if isinstance(value, dict):
         return " ".join(describe_profile_value(name, v) for v in value.values() if v is not None)
     if isinstance(value, float):

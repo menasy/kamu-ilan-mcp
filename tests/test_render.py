@@ -14,6 +14,7 @@ from kamu_ilan_mcp.models import (
     Duration,
     EducationLevel,
     Eligibility,
+    Experience,
     Filter,
     Gender,
     InstitutionType,
@@ -304,3 +305,10 @@ def test_a_source_warning_is_written_once_in_a_search_answer():
 def test_any_driving_licence_is_written_in_words():
     condition = Condition(kind=ConditionKind.licence, value=ConditionValue(options=["*"]))
     assert conditions_summary([condition]) == "Şartlar: ehliyet gerekli"
+
+
+def test_the_profile_names_the_unit_of_experience_and_separates_licences():
+    profile = Profile(
+        experience=[Experience(field="çağrı merkezi", years=2)], driving_licences=["B", "A2"]
+    )
+    assert describe_profile(profile) == ["Ehliyet: B, A2", "Deneyim: çağrı merkezi 2 yıl"]
