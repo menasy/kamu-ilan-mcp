@@ -13,7 +13,15 @@ from mcp import Client
 from mcp_types import ElicitationCapability, ElicitResult, InputRequiredResult
 
 from kamu_ilan_mcp.first_setup import GENERAL_CONDITIONS
-from kamu_ilan_mcp.models import CodeBook, QualificationCode
+from kamu_ilan_mcp.models import (
+    Clause,
+    CodeBook,
+    PlaceSet,
+    Position,
+    QualificationCode,
+    SourceName,
+    job_id,
+)
 from kamu_ilan_mcp.server import create_server
 
 from .test_server import FakeSync, call, ctx, text_of  # noqa: F401
@@ -442,3 +450,74 @@ async def test_a_goal_from_the_form_that_finds_nothing_says_so(ctx):
     ctx.add("a", "1. Lise mezunu olmak.")
     result = await setup(ctx, "legacy", Person(content={"job": "röntgen teknikeri"}))
     assert "“röntgen teknikeri” adıyla kadro yok" in text_of(result)
+
+
+def _lab_row(ctx) -> None:
+    text = (
+        "Nitelik kodu 3037: Tıbbi Görüntüleme Teknikleri önlisans programlarının birinden "
+        "mezun olmak."
+    )
+    ctx.add(
+        "a",
+        "1. Ön lisans mezunu olmak.",
+        positions=[
+            Position(
+                id=f"{job_id(SourceName.kariyer_kapisi, 'a')}#1",
+                title="Sağlık Teknikeri",
+                places=PlaceSet(provinces={"İzmir"}),
+                codes=["3037"],
+                clauses=[Clause(id="k3037", text=text)],
+            )
+        ],
+    )
+
+
+RADIOLOGY = {
+    "education_level": "onlisans",
+    "department": "Tıbbi Görüntüleme",
+    "job": "röntgen teknikeri",
+    "provinces": "İzmir",
+}
+
+
+@pytest.mark.parametrize("mode", PROTOCOLS)
+async def test_a_job_nothing_is_called_is_saved_as_job_or_department(ctx, mode):
+    _lab_row(ctx)
+    async with client_of(ctx, mode, Person(content=RADIOLOGY)) as client:
+        saved = await call(client, "kamu_setup")
+        found = await call(client, "kamu_search_jobs")
+    (goal,) = ctx.store.list_goals()
+    by_field = {f.field: f for f in goal.filters}
+    assert by_field["department"].values == ["Tıbbi Görüntüleme"]
+    assert (
+        by_field["occupation"].group
+        and by_field["occupation"].group == by_field["department"].group
+    )
+    assert by_field["province"].group is None
+    assert text_of(saved).count("VEYA bölümünüz") == 1
+    assert "adıyla kadro yok" not in text_of(found)
+    assert "Sağlık Teknikeri" in text_of(found)
+
+
+async def test_a_job_that_is_found_is_saved_as_it_was_written(ctx):
+    _lab_row(ctx)
+    await setup(ctx, "legacy", Person(content=RADIOLOGY | {"job": "sağlık teknikeri"}))
+    (goal,) = ctx.store.list_goals()
+    assert [f.field for f in goal.filters] == ["occupation", "province"]
+
+
+async def test_the_hint_for_a_goal_offers_job_or_department(ctx):
+    _lab_row(ctx)
+    async with Client(ctx.server) as client:
+        await call(
+            client,
+            "kamu_update_profile",
+            changes={"educations": [{"level": "onlisans", "department": "Tıbbi Görüntüleme"}]},
+        )
+        saved = await call(
+            client,
+            "kamu_save_goal",
+            name="Röntgen",
+            add_filters=[{"field": "occupation", "values": ["röntgen teknikeri"]}],
+        )
+    assert "meslek VEYA bölüm" in text_of(saved) and "group" in text_of(saved)

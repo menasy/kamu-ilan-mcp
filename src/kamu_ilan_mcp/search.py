@@ -549,7 +549,12 @@ def _occupation_advice(
     book: CodeBook | None,
 ) -> str | None:
     """Said instead of a bare zero when no open row has the occupation asked for."""
-    asked = [f for f in goal.filters if f.active and f.field == "occupation" and f.effect == "must"]
+    # A grouped occupation already has its alternative beside it.
+    asked = [
+        f
+        for f in goal.filters
+        if f.active and f.field == "occupation" and f.effect == "must" and not f.group
+    ]
     if not asked or not candidates:
         return None
     if _passed(apply_filters(goal.model_copy(update={"filters": asked}), candidates, book)):
@@ -582,8 +587,9 @@ def _occupation_advice(
     if not found:
         return f"{start}; bölümünüz {name} ile de bu ölçütlerde ilan çıkmıyor."
     return (
-        f"{start}; bölümünüz {name} ile {len(found)} ilan çıkıyor. İsterseniz meslek yerine "
-        "department filtresiyle arayın ya da hedefi öyle değiştirin."
+        f"{start}; bölümünüz {name} ile {len(found)} ilan çıkıyor. İsterseniz hedefi meslek VEYA "
+        "bölüm yapın: occupation filtresine bir group verip aynı group ile department filtresi "
+        "ekleyin."
     )
 
 

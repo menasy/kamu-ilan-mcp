@@ -8,7 +8,7 @@ meaning: it goes back to the assistant as the user's own words.
 import asyncio
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from difflib import get_close_matches
@@ -447,6 +447,7 @@ class FirstSetup:
         save_goal: SaveGoal,
         province: Callable[[str], str],
         check_text: Callable[[str], str],
+        ready: Callable[[Context], Awaitable[None]],
         form_wait: float = FORM_WAIT_SECONDS,
     ) -> None:
         self._store = store
@@ -454,6 +455,7 @@ class FirstSetup:
         self._save_goal = save_goal
         self._province = province
         self._check_text = check_text
+        self._ready = ready  # waits for the first announcements
         self._form_wait = form_wait
         self._closed: bool = False
 
@@ -475,7 +477,10 @@ class FirstSetup:
         if answer.action == "decline":
             self._closed = True
             return _declined()
-        return await asyncio.to_thread(self._save, dict(answer.content or {}))
+        content = dict(answer.content or {})
+        if content.get("job"):  # whether the job exists is read from the announcements
+            await self._ready(ctx)
+        return await asyncio.to_thread(self._save, content)
 
     async def _list(self, lead: str = "") -> CallToolResult:
         saved = await asyncio.to_thread(

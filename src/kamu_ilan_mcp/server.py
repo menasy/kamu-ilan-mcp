@@ -2199,10 +2199,33 @@ def create_server(
         return found["changes"], found["note"]
 
     def setup_goal(name: str, filters: list[dict[str, Any]]) -> str:
+        filters, said = _or_department(filters)
         added = [FilterInput.model_validate(f) for f in filters]
         found = save_goal(None, name, None, added, [], [], {}).structured_content
         assert found is not None  # noqa: S101
-        return str(found["description"])
+        return "\n".join(x for x in (str(found["description"]), said) if x)
+
+    def _or_department(filters: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+        """A job name that lists nothing is saved beside the department, joined with OR."""
+        jobs = [f for f in filters if f["field"] == "occupation"]
+        profile = store.get_profile()
+        departments = [e.department for e in profile.educations if e.department]
+        if not jobs or not departments or not open_jobs():
+            return filters, ""
+        asked = Goal(name="x", filters=[_filter(FilterInput.model_validate(f)) for f in filters])
+        now = clock()
+        found = search(store, [asked], now, exclude=disabled())
+        if found.total or found.nationwide_count:
+            return filters, ""
+        group = "meslek-veya-bolum"
+        either = [{**f, "group": group} for f in jobs]
+        either.append({"field": "department", "values": departments, "group": group})
+        rest = [f for f in filters if f not in jobs]
+        said = short(", ".join(v for f in jobs for v in f["values"]), 80)
+        return either + rest, (
+            f"“{said}” adıyla bu ölçütlerde şu an kadro yok; hedefi bu meslek VEYA bölümünüz "
+            f"({', '.join(departments)}) olarak kaydettim."
+        )
 
     first_setup = FirstSetup(
         store,
@@ -2210,6 +2233,7 @@ def create_server(
         save_goal=setup_goal,
         province=_province,
         check_text=_safe,
+        ready=wait_for_first_sync,
         form_wait=form_wait,
     )
 
