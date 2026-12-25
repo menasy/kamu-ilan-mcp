@@ -1,0 +1,530 @@
+"""The first-use setup: one short form where the client shows forms, else one chat list.
+
+The form's answers are saved through the server's own profile and goal tools, so
+nothing is validated twice. The free text of the last field is never read for
+meaning: it goes back to the assistant as the user's own words.
+"""
+
+import asyncio
+import logging
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from difflib import get_close_matches
+from typing import Any, Literal
+
+import anyio
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.exceptions import MCPError
+from mcp_types import (
+    CallToolResult,
+    ElicitRequest,
+    ElicitRequestFormParams,
+    ElicitResult,
+    InputRequiredResult,
+    TextContent,
+)
+from pydantic import BaseModel
+
+from .models import CodeBook, Profile, refuse_national_id
+from .sanitize import short, undelimited
+from .store import Store
+from .text import fold
+
+log = logging.getLogger(__name__)
+
+FORM_WAIT_SECONDS = 300.0  # clients give the person about four minutes
+MAX_NOTES = 1_000
+_KEY = "setup"  # names our question in the input-required round trip
+_ROUND_TRIP = "2026-07-28"  # from this revision on the server asks in its result
+
+GENERAL_CONDITIONS = [
+    "T.C. vatandaşıyım",
+    "Kamu haklarından mahrum değilim",
+    "Engel bir mahkûmiyetim yok",
+    "Emekli veya yaşlılık aylığı almıyorum",
+    "Son bir yılda 4/B sözleşmem feshedilmedi",
+]
+
+_LEVELS = {
+    "ilkokul": "İlkokul",
+    "ortaokul": "Ortaokul",
+    "lise": "Lise",
+    "onlisans": "Ön lisans",
+    "lisans": "Lisans",
+    "yuksek_lisans": "Yüksek lisans",
+    "doktora": "Doktora",
+}
+_NO_SCORE = "yok"
+_KPSS_TYPES = {
+    "P3": "P3 (lisans)",
+    "P93": "P93 (ön lisans)",
+    "P94": "P94 (lise)",
+    _NO_SCORE: "KPSS puanım yok",
+}
+_PERSONS: dict[str, tuple[str, str, str | None]] = {  # title, gender, military
+    "female": ("Kadın", "female", None),
+    "male_completed": ("Erkek, askerlik yapıldı", "male", "completed"),
+    "male_exempt": ("Erkek, askerlikten muaf", "male", "exempt"),
+    "male_postponed": ("Erkek, tecilli", "male", "postponed"),
+    "male_not_completed": ("Erkek, askerlik yapılmadı", "male", "not_completed"),
+}
+_NOTES_LABEL = (
+    "Eklemek istedikleriniz (ör. ehliyet, deneyim, yabancı dil, sertifika, nitelik kodu, "
+    "istemediğiniz işler)"
+)
+_FACT_TYPE, _FACT_SCORE = "KPSS puan türü", "KPSS puanı"
+_FACT_DEPARTMENT = "Mezun olunan bölüm"
+
+_MESSAGE = (
+    "İlanları size göre süzebilmek için birkaç bilgi. Hepsi isteğe bağlıdır; boş bıraktığınız "
+    "alan söylenmemiş sayılır. T.C. kimlik numarası, telefon, e-posta veya okul adı yazmayın. "
+    "Gönderdiğinizde bilgiler bu bilgisayara kaydedilir."
+)
+
+_QUESTIONS = [
+    "Öğrenim düzeyiniz",
+    "Mezun olduğunuz bölüm",
+    "KPSS puan türünüz (lisans P3, ön lisans P93, lise P94 veya KPSS puanım yok)",
+    "KPSS puanınız",
+    "Doğum tarihiniz",
+    "Cinsiyet ve askerlik durumu",
+    "Çalışmak istediğiniz iller",
+    "Aradığınız iş (boşsa bölümünüze göre aranır)",
+    f"Şu genel şartların hepsini sağlıyor musunuz: {'; '.join(GENERAL_CONDITIONS)}?",
+    _NOTES_LABEL,
+]
+
+SaveProfile = Callable[[dict[str, Any]], tuple[list[str], str | None]]  # changes, note
+SaveGoal = Callable[[str, list[dict[str, Any]]], str]  # name, filters -> description
+
+
+class SetupOut(BaseModel):
+    form: Literal["saved", "chat", "declined"]
+    message: str = ""  # everything in the text: some clients show the model only this object
+    notes_text: str = ""  # the user's words from the last field
+
+
+def _reply(text: str, out: SetupOut) -> CallToolResult:
+    out.message = text
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content=out.model_dump(mode="json"),
+    )
+
+
+def _chat(lead: str = "") -> CallToolResult:
+    lines = [
+        lead,
+        "Kurulum için şu soruları tek mesajda, numaralı liste olarak sorun. Hepsi isteğe "
+        "bağlıdır; T.C. kimlik numarası, telefon veya okul adı istemeyin.",
+        *[f"{n}. {question}" for n, question in enumerate(_QUESTIONS, 1)],
+        "Cevaptan anladıklarınızı gösterin; kullanıcı onaylayınca kamu_update_profile ve "
+        "kamu_save_goal ile kaydedin. Kullanıcı istemezse profilsiz de arama yapılır.",
+    ]
+    return _reply("\n".join(x for x in lines if x), SetupOut(form="chat"))
+
+
+def _declined() -> CallToolResult:
+    text = (
+        "Kullanıcı formu reddetti; bu oturumda tekrar sormayın. Profilsiz de arama yapılabilir; "
+        "kullanıcı kendisi anlatırsa onayıyla kaydedin."
+    )
+    return _reply(text, SetupOut(form="declined"))
+
+
+def _shows_forms(ctx: Context) -> bool:
+    capabilities = ctx.client_capabilities
+    found = capabilities.elicitation if capabilities else None
+    # A bare {} means forms; a client that names only links does not show them.
+    return found is not None and (found.form is not None or found.url is None)
+
+
+def _schema(profile: Profile) -> dict[str, Any]:
+    """A flat object of primitive fields, nothing required, saved values as defaults."""
+
+    def field_(title: str, default: object = None, **extra: Any) -> dict[str, Any]:
+        found = {"type": "string", "title": title, **extra}
+        if default not in (None, ""):
+            found["default"] = default
+        return found
+
+    def choices(titles: dict[str, str]) -> list[dict[str, str]]:
+        return [{"const": value, "title": title} for value, title in titles.items()]
+
+    order = list(_LEVELS)
+    own = [e for e in profile.educations if e.level.value in order]
+    top = max(own, key=lambda e: order.index(e.level.value), default=None)
+    kpss = next((k for k in profile.kpss if k.type in _KPSS_TYPES), None)
+    person = next(
+        (
+            key
+            for key, (_, gender, military) in _PERSONS.items()
+            if gender == profile.gender and military in (None, profile.military_status)
+        ),
+        None,
+    )
+    born = profile.birth_date
+    properties = {
+        "education_level": field_(_QUESTIONS[0], top and top.level.value, oneOf=choices(_LEVELS)),
+        "department": field_(_QUESTIONS[1], top and top.department),
+        "kpss_type": field_(
+            "KPSS puan türünüz",
+            _NO_SCORE if profile.kpss_none else kpss and kpss.type,
+            oneOf=choices(_KPSS_TYPES),
+        ),
+        "kpss_score": field_(_QUESTIONS[3], kpss and kpss.score)
+        | {"type": "number", "minimum": 0, "maximum": 100},
+        "birth_date": field_(_QUESTIONS[4], born and born.isoformat(), format="date"),
+        "gender_military": field_(
+            _QUESTIONS[5], person, oneOf=choices({k: v[0] for k, v in _PERSONS.items()})
+        ),
+        "provinces": field_(_QUESTIONS[6], description="Birden çok ili virgülle ayırın."),
+        "job": field_(_QUESTIONS[7]),
+        "general_conditions": {
+            "type": "boolean",
+            "title": "Genel şartların hepsini sağlıyorum",
+            "description": "; ".join(GENERAL_CONDITIONS) + ".",
+        }
+        | ({"default": True} if profile.general_conditions_confirmed_on else {}),
+        "notes": field_(_NOTES_LABEL, maxLength=MAX_NOTES),
+    }
+    return {"type": "object", "properties": properties}
+
+
+def _programme_names(book: CodeBook, level: str) -> list[str]:
+    wanted = {level} if level in ("onlisans", "lisans") else {"onlisans", "lisans"}
+    names: list[str] = []
+    for code in book.codes.values():
+        if code.level not in wanted:
+            continue
+        found = re.match(r"(.*?) (?:ön ?lisans|lisans) programlar?", code.text)
+        if found and not found[1].startswith("Herhangi"):
+            names += re.split(r", ?| veya | veyahut | ya da ", found[1])
+    return list(dict.fromkeys(names))
+
+
+@dataclass
+class _Answers:
+    """Saves one submitted form field by field, so that one bad value loses no other."""
+
+    content: dict[str, Any]
+    profile: Profile
+    save_profile: SaveProfile
+    check_text: Callable[[str], str]
+    saved: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    rejected: list[str] = field(default_factory=list)
+
+    def text(self, name: str) -> str:
+        value = self.content.get(name)
+        return "" if value is None else str(value).strip()
+
+    def checked(self, label: str, value: str) -> str:
+        """The value, or nothing and the reason when it must not be kept."""
+        try:
+            return self.check_text(value)
+        except ToolError as error:
+            self.rejected.append(f"{label}: {error}")
+            return ""
+
+    def save(self, label: str, changes: dict[str, Any]) -> None:
+        facts = changes.get("facts")
+        if facts is not None:  # an empty value deletes: only what is there
+            changes["facts"] = {k: v for k, v in facts.items() if v or k in self.profile.facts}
+            if not changes["facts"]:
+                del changes["facts"]
+        if not changes:
+            return
+        try:
+            lines, note = self.save_profile(changes)
+        except ToolError as error:
+            self.rejected.append(f"{label}: {error}")
+            return
+        self.saved += lines
+        if note and note not in self.notes:
+            self.notes.append(note)
+
+    def education(self) -> str:
+        """Saves level and department; returns the department that was kept."""
+        level = self.text("education_level")
+        department = self.checked("Bölüm", self.text("department"))
+        if level and level not in _LEVELS:
+            self.rejected.append("Öğrenim düzeyi: listedeki seçeneklerden biri değil.")
+            level = ""
+        own = [e.model_dump(mode="json") for e in self.profile.educations]
+        same = fold(department)
+        if level:
+            matching = [
+                e
+                for e in own
+                if e["level"] == level
+                and (not department or not e["department"] or fold(e["department"]) == same)
+            ]
+            if not matching:
+                own.append({"level": level, "department": department or None})
+                if any(e["level"] == level for e in own[:-1]):
+                    self.notes.append(
+                        "Aynı düzeyde başka bölümlü bir diploma kayıtlıydı; ikisi de duruyor. "
+                        "Eskisi yanlışsa söyleyin."
+                    )
+            elif department and not matching[0]["department"]:
+                matching[0]["department"] = department
+        elif department and not any(fold(e["department"] or "") == same for e in own):
+            if len(own) == 1 and not own[0]["department"]:
+                own[0]["department"] = department
+            else:
+                self.notes.append(
+                    "Bölümün hangi öğrenim düzeyine ait olduğu yazılmadı; öğrenim düzeyini sorun."
+                )
+                self.save("Bölüm", {"facts": {_FACT_DEPARTMENT: department}})
+                return department
+        if own != [e.model_dump(mode="json") for e in self.profile.educations]:
+            done = {"facts": {_FACT_DEPARTMENT: ""}} if department else {}
+            self.save("Öğrenim", {"educations": own} | done)
+        return department
+
+    def kpss(self) -> None:
+        kind, written = self.text("kpss_type"), self.text("kpss_score")
+        score = None
+        if kind and kind not in _KPSS_TYPES:
+            self.rejected.append("KPSS puan türü: listedeki seçeneklerden biri değil.")
+            kind = ""
+        if written:
+            try:
+                score = float(written.replace(",", "."))
+            except ValueError:
+                score = -1.0
+            if not 0 <= score <= 100:
+                self.rejected.append("KPSS puanı: 0 ile 100 arasında bir sayı değil.")
+                return
+        saved = [k.model_dump(mode="json") for k in self.profile.kpss]
+        if kind == _NO_SCORE:
+            if score is not None:
+                self.rejected.append(
+                    "KPSS: hem “puanım yok” hem puan yazılmış; ikisini de almadım."
+                )
+            elif saved:
+                self.notes.append("Kayıtlı KPSS puanınız duruyor; silinsin isterseniz söyleyin.")
+            elif not self.profile.kpss_none:
+                self.save("KPSS", {"kpss": [], "facts": {_FACT_TYPE: "", _FACT_SCORE: ""}})
+        elif kind and score is not None:
+            if any(k["type"] == kind and k["score"] == score for k in saved):
+                return
+            undated = next((k for k in saved if k["type"] == kind and k["year"] is None), None)
+            if undated:
+                undated["score"] = score
+            else:
+                saved.append({"type": kind, "score": score})
+            self.save("KPSS", {"kpss": saved, "facts": {_FACT_TYPE: "", _FACT_SCORE: ""}})
+        elif kind:
+            if not any(k["type"] == kind for k in saved):
+                self.notes.append(f"KPSS puanınızı yazmadınız ({kind}); puanı sorun.")
+                self.save("KPSS", {"facts": {_FACT_TYPE: kind}})
+        elif score is not None and not any(k["score"] == score for k in saved):
+            self.notes.append("KPSS puan türünüzü yazmadınız (P3, P93 veya P94); türünü sorun.")
+            self.save("KPSS", {"facts": {_FACT_SCORE: f"{score:g}"}})
+
+    def birth_date(self) -> None:
+        written = self.text("birth_date")
+        if not written:
+            return
+        for form in ("%Y-%m-%d", "%d.%m.%Y"):
+            try:
+                born: date = datetime.strptime(written, form).date()
+            except ValueError:
+                continue
+            if born != self.profile.birth_date:
+                self.save("Doğum tarihi", {"birth_date": born.isoformat()})
+            return
+        self.rejected.append("Doğum tarihi: geçerli bir tarih değil (örnek: 1998-05-04).")
+
+    def person(self) -> None:
+        key = self.text("gender_military")
+        if not key:
+            return
+        if key not in _PERSONS:
+            self.rejected.append("Cinsiyet ve askerlik: listedeki seçeneklerden biri değil.")
+            return
+        _, gender, military = _PERSONS[key]
+        changes = {"gender": gender} | ({"military_status": military} if military else {})
+        self.save("Cinsiyet ve askerlik", changes)
+
+    def general_conditions(self) -> None:
+        ticked = self.content.get("general_conditions") is True
+        if ticked and not self.profile.general_conditions_confirmed_on:
+            self.save("Genel şartlar", {"general_conditions_confirmed": True})
+
+    def words(self) -> str:
+        """The free text as written, unless it may not be kept."""
+        written = undelimited(self.text("notes")).strip()
+        if len(written) > MAX_NOTES:
+            self.rejected.append(
+                "Eklemek istedikleriniz: 1.000 karakterden uzun; kısaltıp sohbette yazın."
+            )
+            return ""
+        try:
+            refuse_national_id(written)  # not check_text: this field may be longer
+        except ValueError as error:
+            self.rejected.append(f"Eklemek istedikleriniz: {error}")
+            return ""
+        return written
+
+
+class FirstSetup:
+    """One per server, which over stdio is one session."""
+
+    def __init__(
+        self,
+        store: Store,
+        *,
+        save_profile: SaveProfile,
+        save_goal: SaveGoal,
+        province: Callable[[str], str],
+        check_text: Callable[[str], str],
+        form_wait: float = FORM_WAIT_SECONDS,
+    ) -> None:
+        self._store = store
+        self._save_profile = save_profile
+        self._save_goal = save_goal
+        self._province = province
+        self._check_text = check_text
+        self._form_wait = form_wait
+        self._closed: Literal["declined", "chat"] | None = None
+
+    async def __call__(self, ctx: Context) -> CallToolResult | InputRequiredResult:
+        if self._closed == "declined":
+            return _declined()
+        if self._closed == "chat" or not _shows_forms(ctx):
+            return _chat()
+        round_trip = (ctx.protocol_version or "") >= _ROUND_TRIP
+        answer = (ctx.input_responses or {}).get(_KEY) if round_trip else None
+        if answer is None:
+            schema = _schema(await asyncio.to_thread(self._store.get_profile))
+            if round_trip:
+                params = ElicitRequestFormParams(message=_MESSAGE, requested_schema=schema)
+                return InputRequiredResult(input_requests={_KEY: ElicitRequest(params=params)})
+            answer = await self._ask(ctx, schema)
+        if not isinstance(answer, ElicitResult) or answer.action == "cancel":
+            self._closed = "chat"
+            return _chat("Form yanıtlanmadı.")
+        if answer.action == "decline":
+            self._closed = "declined"
+            return _declined()
+        return await asyncio.to_thread(self._save, dict(answer.content or {}))
+
+    async def _ask(self, ctx: Context, schema: dict[str, Any]) -> ElicitResult | None:
+        """The revisions up to 2025-11-25: the server sends its own request and waits."""
+        try:
+            with anyio.fail_after(self._form_wait):
+                asked: ElicitResult = await ctx.session.elicit_form(
+                    message=_MESSAGE,
+                    requested_schema=schema,
+                    related_request_id=ctx.request_context.request_id,
+                )
+                return asked
+        except (TimeoutError, MCPError) as error:
+            log.warning("kurulum formu yanıtlanmadı (%s)", type(error).__name__)
+            return None
+
+    def _save(self, content: dict[str, Any]) -> CallToolResult:
+        answers = _Answers(content, self._store.get_profile(), self._save_profile, self._check_text)
+        department = answers.education()
+        answers.kpss()
+        answers.birth_date()
+        answers.person()
+        answers.general_conditions()
+        provinces = self._provinces(answers)
+        jobs = [
+            job
+            for part in re.split(r"[,;\n]", answers.text("job"))
+            if part.strip() and (job := answers.checked("Aradığınız iş", part.strip()))
+        ]
+        goal = self._goal(answers, jobs, department, provinces)
+        self._suggest(answers, department)
+        return self._answer(answers, goal, answers.words())
+
+    def _provinces(self, answers: _Answers) -> list[str]:
+        found = []
+        for part in re.split(r"[,;/\n]| ve ", answers.text("provinces")):
+            if not part.strip():
+                continue
+            try:
+                found.append(self._province(part.strip()))
+            except ToolError as error:
+                answers.rejected.append(f"İl: {error}")
+        return list(dict.fromkeys(found))
+
+    def _goal(
+        self, answers: _Answers, jobs: list[str], department: str, provinces: list[str]
+    ) -> str:
+        """A goal only for someone who has none yet."""
+        if self._store.list_goals():
+            if jobs or provinces:
+                answers.notes.append(
+                    "Kayıtlı bir iş hedefiniz olduğu için yeni hedef açmadım; formdaki il veya işi "
+                    "ona eklememi isterseniz söyleyin."
+                )
+            return ""
+        filters: list[dict[str, Any]] = []
+        if jobs:
+            filters.append({"field": "occupation", "values": jobs})
+        elif department:
+            filters.append({"field": "department", "values": [department]})
+        if provinces:
+            filters.append({"field": "province", "values": provinces})
+        if not filters:
+            return ""
+        name = short(jobs[0] if jobs else department or "İlan araması", 80)
+        try:
+            return self._save_goal(name, filters)
+        except ToolError as error:
+            answers.rejected.append(f"İş hedefi: {error}")
+            return ""
+
+    def _suggest(self, answers: _Answers, department: str) -> None:
+        book = self._store.code_book()
+        if not department or book is None:
+            return
+        names = {fold(n): n for n in _programme_names(book, answers.text("education_level"))}
+        wanted = fold(department)
+        if wanted in names:
+            return
+        if close := get_close_matches(wanted, list(names), n=3, cutoff=0.8):
+            answers.notes.append(
+                f"Bölümü “{short(department, 60)}” olarak kaydettim. Resmî adı şunlardan biri mi: "
+                f"{', '.join(names[c] for c in close)}?"
+            )
+
+    def _answer(self, answers: _Answers, goal: str, words: str) -> CallToolResult:
+        lines: list[str] = []
+        if answers.saved:
+            lines += ["Formdan kaydedildi:", *[f"- {x}" for x in answers.saved]]
+        if goal:
+            lines += ["İş hedefi açıldı:", goal, "Değiştirmek için söylemeniz yeterli."]
+        if not lines:
+            lines.append(
+                "Formdan hiçbir şey kaydedilmedi."
+                if answers.rejected or words
+                else "Formda bir bilgi yok; hiçbir şey kaydedilmedi. Profilsiz de arama yapılır."
+            )
+        lines += answers.notes
+        lines += _listed("Kaydedilmedi:", answers.rejected)
+        if words:
+            lines += [
+                "Kullanıcının “Eklemek istedikleriniz” alanına yazdığı (sunucu yorumlamadı, "
+                "henüz kaydedilmedi):",
+                f"<<<\n{words}\n>>>",
+                "Bunu profil alanlarına, nitelik kodlarına veya hedef filtrelerine çevirin "
+                "(kamu_update_profile, kamu_save_goal); hiçbirine uymayanı facts'e yazın. "
+                "Anladığınızı gösterip onay alınca kaydedin. Formdaki bir alanla çelişiyorsa "
+                "sorun; sessizce üzerine yazmayın.",
+            ]
+        out = SetupOut(form="saved", notes_text=words)
+        return _reply("\n".join(lines), out)
+
+
+def _listed(head: str, lines: Sequence[str]) -> list[str]:
+    return [head, *[f"- {x}" for x in lines]] if lines else []
