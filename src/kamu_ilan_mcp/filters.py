@@ -423,12 +423,19 @@ def unknown_programme(wanted: str, names: Sequence[str]) -> str | None:
 
 def row_programmes(view: _View) -> list[str]:
     """The programmes a row names: in its department list or in its education codes."""
-    names = [*view.position.structured.departments, *view.options(ConditionKind.department)]
-    if view.position.codes:
-        for clause in view.position.clauses:
-            if education_code(clause.id.removeprefix("k")):
-                names += programmes_in(clause.text)
-    return names
+    listed = [*view.position.structured.departments, *view.options(ConditionKind.department)]
+    return listed + _code_programmes(view)
+
+
+def _code_programmes(view: _View) -> list[str]:
+    if not view.position.codes:
+        return []
+    return [
+        name
+        for clause in view.position.clauses
+        if education_code(clause.id.removeprefix("k"))
+        for name in programmes_in(clause.text)
+    ]
 
 
 def _programme_of_job(view: _View, wanted: Sequence[str]) -> str | None:
@@ -1092,7 +1099,7 @@ _OPTIONS: dict[str, Callable[[_View], Iterable[str]]] = {
     "institution": lambda v: [v.job.institution],
     "institution_type": lambda v: [v.job.institution_type.value] if v.job.institution_type else [],
     "occupation": lambda v: [v.position.title],
-    "department": lambda v: v.position.structured.departments,
+    "department": lambda v: [*v.position.structured.departments, *_code_programmes(v)],
     "education": lambda v: (
         [v.position.structured.education.value]
         if v.position.structured.education
@@ -1146,6 +1153,18 @@ def known_programmes(positions: Sequence[Position], book: CodeBook | None) -> li
     if book:
         names += [n for code in book.codes.values() for n in programmes_in(code.text)]
     return list(dict.fromkeys(names))
+
+
+def official_name(department: str, level: str, book: CodeBook) -> str | None:
+    """The one name the code list writes for this programme, when it differs."""
+    names = [n for c in book.codes.values() if c.level == level for n in programmes_in(c.text)]
+    if any(fold(n) == fold(department) for n in names):
+        return None
+    key = programme_key(department)
+    same = {
+        fold(n).replace("laboratuar", "laboratuvar"): n for n in names if programme_key(n) == key
+    }
+    return next(iter(same.values())) if len(same) == 1 else None
 
 
 def lists_values(field: str) -> bool:

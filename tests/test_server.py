@@ -7,6 +7,7 @@ import threading
 import uuid
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
+from types import SimpleNamespace
 
 import pytest
 from mcp import Client
@@ -14,11 +15,13 @@ from mcp import Client
 from kamu_ilan_mcp import models
 from kamu_ilan_mcp.eligibility import with_codes
 from kamu_ilan_mcp.explain import fit_line, fit_of
+from kamu_ilan_mcp.merge import job_view
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     Clause,
     CodeBook,
     Job,
+    MergedJob,
     PlaceSet,
     Position,
     PositionDetails,
@@ -28,7 +31,8 @@ from kamu_ilan_mcp.models import (
     job_id,
     position_id,
 )
-from kamu_ilan_mcp.server import create_server, reason_lines
+from kamu_ilan_mcp.search import OpenJob
+from kamu_ilan_mcp.server import _job_notes, create_server, reason_lines
 from kamu_ilan_mcp.store import Store
 from kamu_ilan_mcp.text import split_clauses
 
@@ -2073,3 +2077,60 @@ async def test_a_goal_saved_with_an_unknown_occupation_says_what_to_do(ctx):
         )
     assert "“laborant” adıyla kadro yok" in text_of(result)
     assert "adıyla kadro yok" in result.structured_content["description"]
+
+
+async def test_a_department_close_to_one_official_name_is_asked_about(ctx):
+    ctx.store.save_code_book(_imaging_book())
+    async with Client(ctx.server) as client:
+        saved = await call(
+            client,
+            "kamu_update_profile",
+            changes={"educations": [{"level": "onlisans", "department": "Tıbbi Görüntüleme"}]},
+        )
+        assert "“Tıbbi Görüntüleme Teknikleri” mi?" in text_of(saved)
+        again = await call(client, "kamu_update_profile", changes={"gender": "male"})
+        assert "Teknikleri” mi?" not in text_of(again)
+        exact = await call(
+            client,
+            "kamu_update_profile",
+            changes={"educations": [{"level": "onlisans", "department": "Radyoloji"}]},
+        )
+        assert "” mi?" not in text_of(exact)
+
+
+async def test_department_options_include_the_code_list_names(ctx):
+    ctx.store.save_code_book(_imaging_book())
+    ctx.add("a", "1. Lise mezunu olmak.")
+    async with Client(ctx.server) as client:
+        for query in ("tıbbi görüntüleme", "görüntüleme"):
+            found = await call(client, "kamu_list_filter_options", field="department", query=query)
+            assert any(
+                "Tıbbi Görüntüleme Teknikleri" in o for o in found.structured_content["options"]
+            )
+
+
+def _imaging_book() -> CodeBook:
+    text = "Radyoloji, Tıbbi Görüntüleme Teknikleri önlisans programlarının birinden mezun olmak."
+    code = QualificationCode(code="3037", text=text, level="onlisans")
+    return CodeBook(round="KPSS-2026/2", codes={"3037": code})
+
+
+def test_a_possible_duplicate_is_named_by_an_id_that_opens(ctx):
+    """kamu_get_job takes row ids; an announcement's own id does not open."""
+    other = ctx.add("diger")
+    listed = SimpleNamespace(view=SimpleNamespace(job=other, positions=other.positions))
+    this = ctx.add("bu")
+    for known, said in (
+        ({other.id: listed}, f"Aynı ilan olabilir: {other.positions[0].id}"),
+        ({}, "Aynı ilanın başka bir kaydı daha olabilir."),
+    ):
+        merged = MergedJob(id=this.id, primary=this, sources=[this], cancelled=False)
+        merged.possible_duplicates = [other.id]
+        notes = _job_notes(
+            OpenJob(merged, job_view(merged), [this.source], frozenset({this.id})),
+            False,
+            ctx.now,
+            known,
+        )
+        assert said in notes
+        assert not any(n.endswith(other.id) for n in notes)

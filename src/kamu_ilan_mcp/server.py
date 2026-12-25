@@ -31,6 +31,7 @@ from .filters import (
     filter_options,
     known_programmes,
     lists_values,
+    official_name,
     unknown_programme,
 )
 from .first_setup import FORM_WAIT_SECONDS, GENERAL_CONDITIONS, FirstSetup, SetupOut
@@ -55,6 +56,7 @@ from .models import (
     Kpss,
     Language,
     MilitaryStatus,
+    OptionCount,
     Position,
     Profile,
     Review,
@@ -883,6 +885,21 @@ def _age(moment: datetime, now: datetime) -> str:
     return f"{hours} saat önce" if hours < 48 else f"{hours // 24} gün önce"
 
 
+def _official_names(old: list[Education], new: list[Education], book: CodeBook | None) -> list[str]:
+    """Asks once, when a department is saved, whether the code list's name is meant."""
+    known = {(e.level, e.department) for e in old}
+    lines = []
+    for e in new:
+        if not book or not e.department or (e.level, e.department) in known:
+            continue
+        if name := official_name(e.department, e.level.value, book):
+            lines.append(
+                f"Bölümünüzün resmî adı “{name}” mi? Diplomanızda böyle yazıyorsa bu adla "
+                f"kaydedelim (kayıtlı: {short(e.department, 80)})."
+            )
+    return lines
+
+
 def _job_notes(
     job: OpenJob, row_from_elsewhere: bool, now: datetime, jobs: dict[str, OpenJob]
 ) -> list[str]:
@@ -904,8 +921,14 @@ def _job_notes(
         notes.append(f"Bu kopya {_age(shown.fetched_at, now)} alındı; yenilenemedi.")
     if row_from_elsewhere:
         notes.append("Kadro bilgisi Kamu İK'dan geliyor (resmî metin değil).")
-    if duplicates := [i for i in merged.possible_duplicates if safe_id(i)][:3]:
-        notes.append(f"Aynı ilan olabilir: {', '.join(duplicates)}")
+    if merged.possible_duplicates:
+        # An announcement's own id does not open; a row of it does.
+        found = [jobs.get(i) for i in merged.possible_duplicates]
+        rows = [j.view.positions[0].id for j in found if j and j.view.positions]
+        if opening := [i for i in rows if safe_id(i)][:3]:
+            notes.append(f"Aynı ilan olabilir: {', '.join(opening)}")
+        else:
+            notes.append("Aynı ilanın başka bir kaydı daha olabilir.")
     notes += partial_notes(merged)
     notes += conflict_notes(merged, now)
     notes += related_notes(merged, {i: j.view.job for i, j in jobs.items()})
@@ -1193,6 +1216,7 @@ def create_server(
             notes += _code_warnings(new, store.code_book())
         if old.educations != new.educations:
             notes += _follow_diplomas(store, old.educations, new.educations)
+            notes += _official_names(old.educations, new.educations, store.code_book())
         if lines and had_reviews:
             notes.append("Profil değiştiği için eski değerlendirmeler artık sayılmıyor.")
         if new.birth_date is None and _states_an_age(changes.facts):
@@ -1430,6 +1454,11 @@ def create_server(
                 positions=[every],
             )
             found = filter_options(field, wanted, [probe], book)
+            counted = False
+        if field == "department" and not found and wanted:
+            have = fold(wanted)
+            named = [n for n in known_programmes([], book) if have in fold(n)]
+            found = [OptionCount(value=n, count=0) for n in named]
             counted = False
         options = []
         for option in found[:limit]:
