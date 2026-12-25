@@ -129,8 +129,9 @@ def _chat(lead: str = "") -> CallToolResult:
 
 def _declined() -> CallToolResult:
     text = (
-        "Kullanıcı formu reddetti; bu oturumda tekrar sormayın. Profilsiz de arama yapılabilir; "
-        "kullanıcı kendisi anlatırsa onayıyla kaydedin."
+        "Kullanıcı formu reddetti; kendiliğinizden tekrar sormayın. Profilsiz de arama yapılır; "
+        "kullanıcı kendisi anlatırsa onayıyla kaydedin, soruları sonradan isterse kamu_setup'ı "
+        "yeniden çağırın."
     )
     return _reply(text, SetupOut(form="declined"))
 
@@ -392,12 +393,11 @@ class FirstSetup:
         self._province = province
         self._check_text = check_text
         self._form_wait = form_wait
-        self._closed: Literal["declined", "chat"] | None = None
+        self._closed: bool = False
 
     async def __call__(self, ctx: Context) -> CallToolResult | InputRequiredResult:
-        if self._closed == "declined":
-            return _declined()
-        if self._closed == "chat" or not _shows_forms(ctx):
+        # A form that was declined or left open is not shown again; the list still is.
+        if self._closed or not _shows_forms(ctx):
             return _chat()
         round_trip = (ctx.protocol_version or "") >= _ROUND_TRIP
         answer = (ctx.input_responses or {}).get(_KEY) if round_trip else None
@@ -408,10 +408,10 @@ class FirstSetup:
                 return InputRequiredResult(input_requests={_KEY: ElicitRequest(params=params)})
             answer = await self._ask(ctx, schema)
         if not isinstance(answer, ElicitResult) or answer.action == "cancel":
-            self._closed = "chat"
+            self._closed = True
             return _chat("Form yanıtlanmadı.")
         if answer.action == "decline":
-            self._closed = "declined"
+            self._closed = True
             return _declined()
         return await asyncio.to_thread(self._save, dict(answer.content or {}))
 

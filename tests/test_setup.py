@@ -124,15 +124,17 @@ async def test_an_empty_form_saves_nothing(ctx, mode, content):
 
 
 @pytest.mark.parametrize("mode", PROTOCOLS)
-async def test_a_declined_form_is_not_shown_again(ctx, mode):
+async def test_a_declined_form_is_not_shown_again_but_the_questions_can_be_had(ctx, mode):
     person = Person("decline")
     async with client_of(ctx, mode, person) as client:
         first = await call(client, "kamu_setup")
         second = await call(client, "kamu_setup")
     assert len(person.shown) == 1
-    for result in (first, second):
-        assert result.structured_content["form"] == "declined"
-        assert CHAT not in text_of(result)
+    assert first.structured_content["form"] == "declined"
+    assert CHAT not in text_of(first)
+    # Called again only because the user asked: they get the list, never the form.
+    assert second.structured_content["form"] == "chat"
+    assert CHAT in text_of(second)
     assert ctx.store.list_goals() == []
 
 
