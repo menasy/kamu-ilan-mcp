@@ -57,7 +57,7 @@ Depo: https://github.com/menasy/kamu-ilan-mcp
    Ayar dosyasını değiştirmeden veya komutu çalıştırmadan önce ne yapacağını göster ve onayımı al.
 6. Kontrol et: sunucuyu 5. maddedeki komut ve argümanlarla başlat, stdin'den MCP `initialize`,
    `notifications/initialized` ve `tools/list` mesajlarını gönder, cevap gelene kadar stdin'i açık
-   tut. 14 araç görmelisin. Claude Code için ayrıca `claude mcp list` çıktısına bak.
+   tut. 15 araç görmelisin. Claude Code için ayrıca `claude mcp list` çıktısına bak.
 7. Uygulamayı tamamen kapatıp açmamı ve şunu yazmamı iste: Kamu ilanı kaynaklarının durumunu göster
 
 Kurallar:
@@ -138,13 +138,16 @@ uv sync --frozen --no-dev
 
 ## Kullanım
 
-Günlük dille yazmanız yeterlidir. Önce kendinizi tanıtın:
+Günlük dille yazmanız yeterlidir. İlk kullanımda "Kurulumu yap" yazın: uygulamanız destekliyorsa kısa
+bir form açılır, desteklemiyorsa sorular sohbette tek listede gelir; her soru isteğe bağlıdır. Formu
+beklemeden kendinizi doğrudan da tanıtabilirsiniz:
 
 > Ön lisans mezunuyum, bölümüm Bilgisayar Programcılığı. KPSS P93 puanım 78, B sınıfı ehliyetim var.
 > Ankara'da yaşıyorum ama Eskişehir'de de çalışabilirim. Bu iki ilde bölümüme uygun kamu ilanlarını
 > arıyorum.
 
-Asistan kaydedeceği bilgileri gösterir ve onayınızı ister. Sonraki sohbetlerde yeniden yazmanız gerekmez.
+Böyle yazdığınızda asistan kaydedeceği bilgileri gösterir ve onayınızı ister; formu gönderdiğinizde
+bilgiler doğrudan kaydedilir. Sonraki sohbetlerde yeniden yazmanız gerekmez.
 Ardından şunları sorabilirsiniz:
 
 | İstediğiniz | Örnek |
