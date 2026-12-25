@@ -778,3 +778,31 @@ def test_a_lise_row_matching_by_a_word_is_counted_for_an_associate_degree(store)
 
 def test_no_advice_before_any_job_is_read(store):
     assert search(store, [_occupation_goal("laborant")], NOW).occupation_advice == []
+
+
+# --- Open to every department only when the ad says so ------------------------
+
+
+@pytest.mark.parametrize(
+    "text, open_to_all",
+    [
+        ("Lisans mezunu olmak.", False),
+        ("Herhangi bir lisans programından mezun olmak.", True),
+        ("Herhangi bir lisans programından mezun olmak. İktisat programından mezun olmak.", False),
+    ],
+)
+def test_only_the_ads_own_sentence_opens_a_post_to_every_department(store, text, open_to_all):
+    save(store, make("a", text=text))
+    result = search(store, [_department_goal("Makine Mühendisliği")], NOW)
+    assert result.open_to_all_departments_count == int(open_to_all)
+
+
+def test_a_row_without_a_department_list_is_unknown_not_open(store):
+    row = _row(1, "Büro personeli", "lisans", [])
+    save(store, _table_ad(row, source=SourceName.kamu_ik))
+    result = search(store, [_department_goal("Makine Mühendisliği")], NOW)
+    assert result.open_to_all_departments_count == 0
+    assert [w for w in result.warnings if "bölüm bilgisi yazmıyor" in w]
+    goal = _department_goal("Makine Mühendisliği")
+    goal.filters[0].include_unknown = True
+    assert keys(search(store, [goal], NOW)) == ["tablo"]

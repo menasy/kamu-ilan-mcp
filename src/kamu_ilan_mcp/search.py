@@ -6,7 +6,6 @@ counted or listed in its own section instead of being dropped silently.
 """
 
 import logging
-import re
 from collections import Counter
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -29,6 +28,7 @@ from .filters import (
     filter_notes,
     known_programmes,
     only_any_programme,
+    takes_any_programme,
     unknown_programme,
 )
 from .merge import JobView, job_view, merge_stored, resolve_id
@@ -75,11 +75,6 @@ MAX_LIMIT = 30
 AD_HOC_NAME = "Bu arama"
 _STATUS_RANK = {Status.eligible: 0, Status.maybe: 1, None: 1, Status.not_eligible: 2}
 _FAR = datetime(9999, 1, 1, tzinfo=ISTANBUL)
-
-_ANY_DEPARTMENT = re.compile(
-    r"herhangi bir (?:lisans|on ?lisans|fakulte)?.{0,30}?(?:program|bolum|alan)"
-)
-_DEPARTMENT_WORDS = re.compile(r"\bbolum|program|anabilim|\bbrans|alanindan mezun")
 
 
 # --- the stored jobs ---------------------------------------------------------
@@ -265,7 +260,8 @@ def _open_to_all(
         return False
     if any(c.kind == ConditionKind.department for c in conditions):
         return False
-    education = {position.structured.education} - {None}
+    stated = position.structured.education
+    education = {stated} if stated else set()
     education |= {
         level for c in conditions if c.kind == ConditionKind.education for level in c.value.levels
     }
@@ -274,13 +270,9 @@ def _open_to_all(
     if position.codes:  # the education codes of a row say which programmes it takes
         texts = (c.text for c in position.clauses if education_code(c.id.removeprefix("k")))
         return any("herhangi bir" in fold(text) for text in texts)
-    is_row = job.source == SourceName.kamu_ik or not position.id.startswith(f"{job.id}#")
-    if is_row:
-        return position.structured.education is not None
-    body = fold(position.text or (job.text if len(job.positions) == 1 else ""))
-    if _ANY_DEPARTMENT.search(body):
-        return True
-    return bool(education) and bool(body) and not _DEPARTMENT_WORDS.search(body)
+    # An empty department list or a silent text is "not stated", never "any department".
+    asked = levels & education if levels and education else levels or education
+    return takes_any_programme(job, position, asked or set(EducationLevel))
 
 
 # --- goals -------------------------------------------------------------------

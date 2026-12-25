@@ -1147,6 +1147,16 @@ def only_any_programme(job: Job, position: Position, wanted: Sequence[str]) -> b
     return open_to_all and not named
 
 
+def takes_any_programme(job: Job, position: Position, levels: set[EducationLevel]) -> bool:
+    """Do the ad's own words take every programme of one of ``levels``?"""
+    view = _View(job, position)
+    return any(
+        _says_any_programme(view, sentence)
+        for level, sentence in _ANY_PROGRAMME.values()
+        if level in levels
+    )
+
+
 def known_programmes(positions: Sequence[Position], book: CodeBook | None) -> list[str]:
     """Every programme name of the rows' department lists and of the code list."""
     names = [d for p in positions for d in p.structured.departments]
