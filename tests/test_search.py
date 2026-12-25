@@ -315,7 +315,8 @@ def test_unknown_count_is_what_would_really_be_added(store):
     )
     result = search(store, [goal], NOW)
     assert result.warnings == [
-        "1 kadroda bölüm bilgisi yazmıyor; bunları da görmek isterseniz söyleyin."
+        "1 kadroda bölüm bilgisi yazmıyor; bunları da görmek isterseniz söyleyin "
+        "(department filtresinde include_unknown=true)."
     ]
     included = [Filter(field="department", values=["Muhasebe"], include_unknown=True)]
     assert "belirsiz" in keys(search(store, [goal], NOW, temporary_filters=included))
@@ -531,15 +532,13 @@ def test_a_review_is_bound_to_the_diploma_choice(store):
 
 
 def test_filter_warnings_are_readable_turkish():
-    lines = _filter_warnings([("A", "text", 3), ("A", "text", 3), ("B", "province", 1)], False)
-    assert lines == [
+    found = [("A", "text", 3, ()), ("A", "text", 3, ()), ("B", "province", 1, ("nationwide",))]
+    assert _filter_warnings(found, False) == [
         "3 kadroda ilan metni okunamadığı için kelime aranamadı; "
-        "bunları da görmek isterseniz söyleyin.",
-        "1 kadroda il bilgisi yazmıyor; bunları da görmek isterseniz söyleyin.",
+        "bunları da görmek isterseniz söyleyin (text filtresinde include_unknown=true).",
+        "1 kadroda il bilgisi yazmıyor; bunları da görmek isterseniz söyleyin "
+        "(province filtresinde include_unknown=true; section=nationwide).",
     ]
-
-
-# --- The row that leads an announcement with many rows -------------------------
 
 
 def _row(number: int, title: str, level: str, departments: list[str], count: int = 1) -> Position:
@@ -638,3 +637,18 @@ def test_a_row_above_the_diploma_says_so_and_keeps_its_status(store):
     item, text = _found(store, Goal(name="Hepsi"))
     assert "Kamu İK'ya göre lisans isteniyor" in text
     assert item.positions[0].eligibility.status == "maybe"
+
+
+def test_the_unknown_line_names_the_section_the_rows_would_be_in(store):
+    job = make("yurt", province=None, text="1. Başvuru formu doldurmak.")
+    job.positions[0].places = PlaceSet(nationwide=True)
+    save(store, job)
+    goal = Goal(
+        name="Bölüm",
+        filters=[
+            Filter(field="department", values=["Muhasebe"]),
+            Filter(field="province", values=["Ankara"]),
+        ],
+    )
+    (line,) = search(store, [goal], NOW).warnings
+    assert line.endswith("(department filtresinde include_unknown=true; section=nationwide).")

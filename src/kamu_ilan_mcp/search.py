@@ -547,8 +547,9 @@ def _left_out(
     name: str,
     candidates: list[Candidate],
     book: CodeBook | None,
-) -> set[str]:
-    """Positions that would be listed if jobs silent about ``name`` were let in."""
+) -> dict[str, str]:
+    """Positions that would be listed if jobs silent about ``name`` were let in,
+    each with the section it would be in."""
     relaxed = [
         f.model_copy(update={"include_unknown": True})
         if f.active and f.field == name and f.effect == "must"
@@ -556,9 +557,18 @@ def _left_out(
         for f in goal.filters
     ]
     if relaxed == goal.filters:
-        return set()
+        return {}
     found = apply_filters(goal.model_copy(update={"filters": relaxed}), candidates, book)
-    return _passed(found) - filtered_ids
+    return {
+        c.position.id: section
+        for section, listed in (
+            ("main", found.kept),
+            ("nationwide", found.nationwide),
+            ("unknown_place", found.unknown_place),
+        )
+        for c in listed
+        if c.position.id not in filtered_ids
+    }
 
 
 def _passed(found: Any) -> set[str]:
@@ -824,7 +834,8 @@ def search(
     }
     buckets["unknown_deadline"] = {}
     hidden: set[str] = set()
-    warnings: list[tuple[str, str, int]] = []  # goal, field, positions left out
+    # goal, field, positions left out, sections other than the main one they would be in
+    warnings: list[tuple[str, str, int, tuple[str, ...]]] = []
 
     def put(bucket: str, goal: Goal, candidate: Candidate, hits: int) -> None:
         item = by_choice[_choice(goal, profile)][0][candidate.position.id]
@@ -868,13 +879,17 @@ def search(
                     put("open_to_all", goal, candidate, 0)
         for name in filtered.unknown_counts:
             added = {
-                p
-                for p in _left_out(goal, _passed(filtered), name, candidates, book)
+                p: section
+                for p, section in _left_out(goal, _passed(filtered), name, candidates, book).items()
                 if not _hidden(goal, judged[p])
                 and not any(p in e.positions for e in buckets["open_to_all"].values())
             }
             if added:
-                warnings.append((goal.name, name, len(added)))
+                apart_from_main = {
+                    where if judged[p].job.view.job.closes_at else "unknown_deadline"
+                    for p, where in added.items()
+                } - {"main"}
+                warnings.append((goal.name, name, len(added), tuple(sorted(apart_from_main))))
 
     main = buckets["main"]
     for name in ("nationwide", "unknown_place", "open_to_all"):
@@ -996,7 +1011,7 @@ def search(
                     break
 
     unknown: dict[str, int] = {}
-    for _, name, count in warnings:
+    for _, name, count, _ in warnings:
         unknown[name] = max(count, unknown.get(name, 0))
     syncing = any(s.enabled and s.refreshing and s.last_success is None for s in sources)
     message = None
@@ -1046,11 +1061,13 @@ def search(
     )
 
 
-def _filter_warnings(found: list[tuple[str, str, int]], name_goal: bool) -> list[str]:
+def _filter_warnings(
+    found: list[tuple[str, str, int, tuple[str, ...]]], name_goal: bool
+) -> list[str]:
     from .render import FIELD_LABELS, lower
 
     lines = []
-    for goal, name, count in found:
+    for goal, name, count, sections in found:
         prefix = f"{goal} – " if name_goal else ""
         if name == "text":
             why = "ilan metni okunamadığı için kelime aranamadı"
@@ -1058,7 +1075,12 @@ def _filter_warnings(found: list[tuple[str, str, int]], name_goal: bool) -> list
             why = "KPSS şartı anlaşılamadığı için listeye alınmadı"
         else:
             why = f"{lower(FIELD_LABELS.get(name, name))} bilgisi yazmıyor"
-        lines.append(f"{prefix}{count} kadroda {why}; bunları da görmek isterseniz söyleyin.")
+        how = f"{name} filtresinde include_unknown=true"
+        if sections:
+            how += f"; section={', '.join(sections)}"
+        lines.append(
+            f"{prefix}{count} kadroda {why}; bunları da görmek isterseniz söyleyin ({how})."
+        )
     return list(dict.fromkeys(lines))
 
 
