@@ -6,6 +6,7 @@ from kamu_ilan_mcp import search as search_module
 from kamu_ilan_mcp.eligibility import load_review, profile_hash, save_review, text_version_of
 from kamu_ilan_mcp.models import (
     ISTANBUL,
+    Clause,
     ClauseReview,
     Education,
     EducationLevel,
@@ -652,3 +653,49 @@ def test_the_unknown_line_names_the_section_the_rows_would_be_in(store):
     )
     (line,) = search(store, [goal], NOW).warnings
     assert line.endswith("(department filtresinde include_unknown=true; section=nationwide).")
+
+
+# --- "Any programme" rows of another level ---------------------------------------
+
+
+def _anyone(key, level, code):
+    text = "Herhangi bir programdan mezun olmak."
+    job = make(key, text="Kadrolar tablodadır.")
+    job.positions[0] = job.positions[0].model_copy(
+        update={
+            "text": "",
+            "codes": [code],
+            "clauses": [Clause(id=f"k{code}", text=text)],
+            "structured": PositionDetails(education=level),
+        }
+    )
+    return job
+
+
+def test_any_programme_rows_of_another_level_are_counted_not_listed(store):
+    store.save_profile(_technician())
+    save(store, _anyone("lise", "lise", "2001"), _anyone("onlisans", "onlisans", "3001"))
+    goal = _department_goal("Bilgisayar Programcılığı")
+    result = search(store, [goal], NOW)
+    assert keys(result) == ["onlisans"]
+    (line,) = [w for w in result.warnings if "herhangi bir program" in w]
+    assert line.startswith("1 kadro") and "education" in line and "lise" in line
+    asked = [Filter(field="education", values=["lise"])]
+    assert keys(search(store, [goal], NOW, temporary_filters=asked)) == ["lise"]
+
+
+def test_without_a_diploma_every_any_programme_row_is_listed(store):
+    save(store, _anyone("lise", "lise", "2001"), _anyone("onlisans", "onlisans", "3001"))
+    result = search(store, [_department_goal("Bilgisayar Programcılığı")], NOW)
+    assert sorted(keys(result)) == ["lise", "onlisans"]
+    assert not [w for w in result.warnings if "herhangi bir program" in w]
+
+
+def test_an_unknown_programme_name_is_answered_with_the_closest_ones(store):
+    store.save_profile(_technician())
+    save(store, _table_ad(_row(1, "Tekniker", "onlisans", ["Tıbbi Görüntüleme Teknikleri"])))
+    result = search(store, [_department_goal("Tıbbi Görüntülme")], NOW)
+    (line,) = [w for w in result.warnings if "adlı bir program" in w]
+    assert "Tıbbi Görüntüleme Teknikleri" in line and "programın adıyla" in line
+    known = search(store, [_department_goal("Tıbbi Görüntüleme")], NOW)
+    assert not [w for w in known.warnings if "adlı bir program" in w]

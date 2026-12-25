@@ -28,6 +28,7 @@ from mcp_types import (
 )
 from pydantic import BaseModel
 
+from .filters import programmes_in
 from .models import CodeBook, Goal, Profile, refuse_national_id
 from .render import describe_filter, describe_profile
 from .sanitize import short, undelimited
@@ -265,13 +266,7 @@ def _schema(profile: Profile) -> dict[str, Any]:
 
 def _programme_names(book: CodeBook, level: str) -> list[str]:
     wanted = {level} if level in ("onlisans", "lisans") else {"onlisans", "lisans"}
-    names: list[str] = []
-    for code in book.codes.values():
-        if code.level not in wanted:
-            continue
-        found = re.match(r"(.*?) (?:ön ?lisans|lisans) programlar?", code.text)
-        if found and not found[1].startswith("Herhangi"):
-            names += re.split(r", ?| veya | veyahut | ya da ", found[1])
+    names = [n for c in book.codes.values() if c.level in wanted for n in programmes_in(c.text)]
     return list(dict.fromkeys(names))
 
 

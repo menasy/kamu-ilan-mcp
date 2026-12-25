@@ -26,7 +26,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from .conditions import education_code
 from .eligibility import expand_groups, load_review, save_review, text_version_of
 from .explain import codes_fit, education_line, listed, meaning_of, position_fit, read_codes
-from .filters import FIELDS, filter_options, lists_values
+from .filters import (
+    FIELDS,
+    filter_options,
+    known_programmes,
+    lists_values,
+    unknown_programme,
+)
 from .first_setup import FORM_WAIT_SECONDS, GENERAL_CONDITIONS, FirstSetup, SetupOut
 from .http import PoliteClient
 from .merge import find_position, job_view
@@ -1434,6 +1440,9 @@ def create_server(
             elif lists_values(field):
                 what = "bu kelime yok" if wanted else "bu alan için değer yok"
                 message = f"Açık ilanların hiçbirinde {what}; yine de kaydedilebilir."
+                if field == "department" and query:
+                    names = known_programmes([p for j in jobs for p in j.positions], book)
+                    message = unknown_programme(query, names) or message
             else:
                 message = (
                     "Bu alan için açık ilanlarda listelenecek değer yok. Sayı, tarih, kelime "

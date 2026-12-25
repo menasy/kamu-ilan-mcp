@@ -868,3 +868,87 @@ def test_only_does_not_count_a_code_that_is_information(text, result):
     assert code(c, ["4689", "7300"], "all") == "match"
     goal = Goal(name="g", filters=[Filter(field="code", values=["7300"], effect="exclude")])
     assert not apply_filters(goal, [c]).kept
+
+
+# --- A job asked for by its everyday name, a programme by another spelling -------
+
+_LAB = ("Sağlık Laboratuvarı", "Tıbbi Laboratuvar", "Tıbbi Laboratuar Teknikleri")
+
+
+def row(title, departments=(), codes=()):
+    """A table row that states its programmes in a list or in its education codes."""
+    c = candidate(title=title, details=PositionDetails(departments=list(departments)), text="")
+    if codes:
+        c.position.codes = [code for code, _ in codes]
+        c.position.clauses = [Clause(id=f"k{code}", text=text) for code, text in codes]
+    return c
+
+
+def _code(names, code="3023"):
+    return (code, f"Nitelik kodu {code}: {names} önlisans programlarının birinden mezun olmak.")
+
+
+@pytest.mark.parametrize("wanted", ["Tıbbi Laboratuvar Teknikeri", "tıbbi laboratuvar teknisyeni"])
+def test_a_job_name_is_found_in_the_programmes_of_the_row(wanted):
+    for c in (
+        row("SAĞLIK TEKNİKERİ", codes=[_code(", ".join(_LAB))]),
+        row("SAĞLIK TEKNİKERİ", ["Tıbbi Laboratuvar Teknikleri"]),
+        row("Laborant", ["Tıbbi Laboratuvar"]),
+    ):
+        f = flt("occupation", wanted)
+        assert match_filter(f, c.job, c.position) == "match"
+        (note,) = filter_notes(f, c.job, c.position)
+        assert note.startswith(f"Kadro adı {c.position.title};")
+        assert "Tıbbi Laboratuvar" in note and note.endswith("mezunu arıyor.")
+
+
+@pytest.mark.parametrize(
+    ("wanted", "title", "programmes"),
+    [
+        ("Laboratuvar Teknikeri", "SAĞLIK TEKNİKERİ", ["Tarımsal Laboratuvar"]),
+        ("Tıbbi Laboratuvar Teknikeri", "SAĞLIK TEKNİKERİ", ["Patoloji Laboratuvar Teknikleri"]),
+        ("Tıbbi Laboratuvar Teknikeri", "MEMUR", ["Tıbbi Laboratuvar"]),
+        ("Elektrik Mühendisi", "Tekniker", ["Elektrik"]),
+        ("Elektrik Teknikeri", "Mühendis", ["Elektrik Mühendisliği"]),
+        ("Elektrik Teknikeri", "PERSONEL", ["Elektrik"]),
+    ],
+)
+def test_a_job_name_does_not_reach_another_programme_or_title_family(wanted, title, programmes):
+    c = row(title, programmes)
+    assert outcome(c, "occupation", wanted) != "match"
+
+
+def test_an_engineer_is_found_in_the_engineering_programme():
+    c = row("Mühendis", ["Harita Mühendisliği"])
+    assert outcome(c, "occupation", "Harita Mühendisi") == "match"
+
+
+@pytest.mark.parametrize(
+    "wanted",
+    ["Tıbbi Laboratuvar Teknikerliği", "Tıbbi Laboratuvar Teknolojisi", "Tıbbi Laboratuvar"],
+)
+def test_an_ending_does_not_hide_the_same_programme(wanted):
+    for c in (
+        row("SAĞLIK TEKNİKERİ", codes=[_code("Tıbbi Laboratuvar Teknikleri")]),
+        row("SAĞLIK TEKNİKERİ", ["Tıbbi Laboratuar Teknikleri"]),
+    ):
+        assert outcome(c, "department", wanted) == "match"
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "Laborant ve Veteriner Sağlık",
+        "Patoloji Laboratuvar Teknikleri",
+        "Tarımsal Laboratuvar",
+    ],
+)
+def test_other_programmes_are_not_merged(other):
+    c = row("SAĞLIK TEKNİKERİ", codes=[_code(other)])
+    assert outcome(c, "department", "Tıbbi Laboratuvar Teknikerliği") == "no_match"
+
+
+def test_a_code_with_a_single_programme_names_it():
+    text = "Nitelik kodu 3249: Elektrik önlisans programından mezun olmak."
+    c = row("TEKNİSYEN", codes=[("3249", text)])
+    assert outcome(c, "occupation", "Elektrik Teknikeri") == "match"

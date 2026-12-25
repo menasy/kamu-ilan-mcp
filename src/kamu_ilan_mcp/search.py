@@ -23,7 +23,7 @@ from .eligibility import (
     unlisted_department,
 )
 from .explain import position_fit
-from .filters import apply_filters, filter_notes
+from .filters import apply_filters, filter_notes, known_programmes, unknown_programme
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
     ISTANBUL,
@@ -464,6 +464,7 @@ def _judge(
                     sources=job.sources,
                     status=eligibility.status if eligibility else None,
                     ad_departments=_ad_departments(job),
+                    diploma_levels=_levels(profile, indexes),
                 ),
                 job=job,
                 eligibility=eligibility,
@@ -506,6 +507,51 @@ def _above(judged: _Judged, levels: set[EducationLevel]) -> EducationLevel | Non
         return None
     order = list(EducationLevel)
     return stated if order.index(stated) > max(map(order.index, levels)) else None
+
+
+def _levels(profile: Profile, indexes: Sequence[int] | None) -> list[str]:
+    return [
+        e.level.value for n, e in enumerate(profile.educations) if indexes is None or n in indexes
+    ]
+
+
+def _other_level(
+    goal: Goal,
+    listed: set[str],
+    candidates: list[Candidate],
+    judged: dict[str, _Judged],
+    book: CodeBook | None,
+) -> str | None:
+    """Says how many "any programme" rows of another level a department filter left out."""
+    any_level = [c.model_copy(update={"diploma_levels": []}) for c in candidates]
+    left = [
+        judged[p]
+        for p in _passed(apply_filters(goal, any_level, book)) - listed
+        if not _hidden(goal, judged[p])
+    ]
+    if not left:
+        return None
+    found = {j.candidate.position.structured.education for j in left}
+    levels = ", ".join(sorted(level.value for level in found if level))
+    return (
+        f"{len(left)} kadro başka öğrenim düzeyinin “herhangi bir program” kadrosu olduğu için "
+        f"listelenmedi; istenirse education filtresiyle gösterilir (values: {levels})."
+    )
+
+
+def _programme_warnings(
+    goals: Sequence[Goal], candidates: list[Candidate], book: CodeBook | None
+) -> list[str]:
+    """Department filters that name no programme of any open row or of the code list."""
+    wanted = [
+        v
+        for g in goals
+        for f in g.filters
+        if f.active and f.field == "department" and f.effect == "must"
+        for v in f.values
+    ]
+    names = known_programmes([c.position for c in candidates], book) if wanted else []
+    return [line for v in wanted if names and (line := unknown_programme(v, names))]
 
 
 def _filtered(
@@ -610,6 +656,7 @@ def goal_for_position(
             sources=owner.sources,
             status=verdict.status if verdict else None,
             ad_departments=_ad_departments(owner),
+            diploma_levels=_levels(profile, indexes),
         )
         # A status filter would make the answer move as soon as a review is saved.
         filters = [f for f in goal.filters if f.field != "status"]
@@ -764,7 +811,7 @@ def _notes(
                     notes += [
                         short(note, 300)
                         for note in found
-                        if position == lead or not note.startswith(_ONE_ROW)
+                        if position == lead or not note.startswith((_ONE_ROW, "Kadro adı "))
                     ]
     row = entry.best[lead][0].candidate.position
     if level := _table_level(row):
@@ -834,6 +881,7 @@ def search(
     }
     buckets["unknown_deadline"] = {}
     hidden: set[str] = set()
+    other_levels: list[str] = []
     # goal, field, positions left out, sections other than the main one they would be in
     warnings: list[tuple[str, str, int, tuple[str, ...]]] = []
 
@@ -863,6 +911,8 @@ def search(
             f for f in goal.filters if f.active and f.field == "department" and f.effect == "must"
         ]
         if departments:
+            if line := _other_level(goal, _passed(filtered), candidates, judged, book):
+                other_levels.append(f"{goal.name}: {line}" if len(active) > 1 else line)
             wider = goal.model_copy(
                 update={"filters": [f for f in goal.filters if f not in departments]}
             )
@@ -1055,7 +1105,10 @@ def search(
         unreadable_count=len(broken),
         unlisted_rows=sum(j.unlisted for j in coded),
         missing_profile_counts=dict(sorted(counts.items(), key=lambda x: (-x[1], x[0]))),
-        warnings=list(dict.fromkeys(unusable)) + _filter_warnings(warnings, len(active) > 1),
+        warnings=list(dict.fromkeys(unusable))
+        + _programme_warnings(active, next(iter(by_choice.values()))[1], book)
+        + other_levels
+        + _filter_warnings(warnings, len(active) > 1),
         code_rows=len(coded),
         full_code_rows=sum(j.full for j in coded),
     )

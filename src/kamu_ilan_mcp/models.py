@@ -647,6 +647,7 @@ class Candidate(BaseModel):
     status: Status | None = None
     # The department lists of every row of the announcement, this one's included.
     ad_departments: list[str] = Field(default_factory=list)
+    diploma_levels: list[str] = Field(default_factory=list)  # of the diplomas judged with
 
 
 class FilterResult(BaseModel):

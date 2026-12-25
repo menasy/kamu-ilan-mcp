@@ -22,7 +22,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from difflib import SequenceMatcher
+from difflib import SequenceMatcher, get_close_matches
 from functools import cached_property, lru_cache
 from typing import Literal
 
@@ -54,6 +54,7 @@ from .models import (
     Status,
     upper,
 )
+from .sanitize import short
 from .sources.osym import _job_type as osym_job_type
 from .text import fold
 
@@ -134,6 +135,8 @@ class _View:
     assumed: str | None = None  # the topic a result took as "not mentioned"
     note: str | None = None  # why a match differs from what the listing states
     ad_departments: Sequence[str] = ()  # listed by any row of the announcement
+    # The diplomas and the levels asked for; empty when the profile has no diploma.
+    levels: frozenset[str] = frozenset()
 
     @property
     def is_row(self) -> bool:
@@ -392,6 +395,90 @@ def _occupation_stem(word: str) -> str:
     return _stem(word)
 
 
+_PROGRAMMES = re.compile(r"(.*?) (?:[öo]n ?lisans|lisans) program", re.IGNORECASE)
+_SAME_PROGRAMME = re.compile(
+    r" (?:teknikerligi|teknikleri|teknolojisi|teknolojileri|programi|bolumu)$"
+)
+_ENGINEERING = " muhendisligi"
+# The family of a job name: what the title of a row has to say for it.
+_FAMILIES = {
+    "muhendis": ("muhendisi", "muhendisligi"),
+    "tekniker|teknisyen|teknik|laborant": (
+        "teknikeri",
+        "teknisyeni",
+        "teknikerligi",
+        "teknisyenligi",
+        "teknikleri",
+    ),
+}
+
+
+def programmes_in(text: str) -> list[str]:
+    """The programmes a code's text names, as written."""
+    found = _PROGRAMMES.match(re.sub(r"^Nitelik kodu \d+: ", "", text))
+    if not found or fold(found[1]).startswith("herhangi"):
+        return []
+    return re.split(r", ?| veya | veyahut | ya da ", found[1])
+
+
+def _programme(name: str) -> str:
+    """A programme's name without the ending that different lists write differently."""
+    found = fold(name).replace("laboratuar", "laboratuvar").strip()
+    while (shorter := _SAME_PROGRAMME.sub("", found)) != found:
+        found = shorter
+    return found
+
+
+def _same_programme(wanted: Sequence[str], names: Sequence[str]) -> bool:
+    asked = {_programme(w) for w in wanted}
+    return any(_programme(name) in asked for name in names)
+
+
+def unknown_programme(wanted: str, names: Sequence[str]) -> str | None:
+    """Said when no programme is called ``wanted``: the closest names there are."""
+    have = fold(wanted)
+    if any(have in fold(name) or _programme(name) == _programme(wanted) for name in names):
+        return None
+    known = {_programme(name): name for name in names}
+    close = get_close_matches(_programme(wanted), list(known), n=3, cutoff=0.7)
+    nearest = f" En yakın resmî adlar: {', '.join(known[c] for c in close)}." if close else ""
+    return (
+        f"“{short(wanted, 60)}” adlı bir program açık ilanlarda ve kod listesinde yok.{nearest} "
+        "Bu bir meslek adıysa mezun olunan programın adıyla yeniden arayın."
+    )
+
+
+def row_programmes(view: _View) -> list[str]:
+    """The programmes a row names: in its department list or in its education codes."""
+    names = [*view.position.structured.departments, *view.options(ConditionKind.department)]
+    if view.position.codes:
+        for clause in view.position.clauses:
+            if education_code(clause.id.removeprefix("k")):
+                names += programmes_in(clause.text)
+    return names
+
+
+def _programme_of_job(view: _View, wanted: Sequence[str]) -> str | None:
+    """The row's programme behind a job name such as "Tıbbi Laboratuvar Teknikeri"."""
+    if len(wanted) < 2:
+        return None
+    title = fold(view.position.title)
+    family = next((f for f, endings in _FAMILIES.items() if wanted[-1] in endings), None)
+    if not family or not re.search(family, title):
+        return None
+    engineer = family == "muhendis"
+    if not engineer and "muhendis" in title:
+        return None
+    asked = _programme(" ".join(wanted[:-1]))
+    for name in row_programmes(view):
+        have = fold(name)
+        if have.endswith(_ENGINEERING) != engineer:
+            continue
+        if _programme(have.removesuffix(_ENGINEERING)) == asked:
+            return name
+    return None
+
+
 def _occupation(view: _View, f: Filter) -> Match:
     title = fold(view.position.title)
     text = _folded(view.body)
@@ -408,6 +495,9 @@ def _occupation(view: _View, f: Filter) -> Match:
         phrase = " ".join(wanted)
         if all(re.search(s, _without_other_senses(title, phrase)) for s in stems):
             return "match"
+        if name := _programme_of_job(view, wanted):
+            view.note = f"Kadro adı {view.position.title}; {name} mezunu arıyor."
+            return "match"
         body = _without_other_senses(text, phrase) if wide else ""
         mentioned = mentioned or all(re.search(s, body) for s in stems)
     if wide and mentioned:
@@ -423,7 +513,8 @@ def _department(view: _View, f: Filter) -> Match:
     wanted = [fold(v) for v in f.values]
     if view.position.codes and not stated:
         return _code_department(view, wanted)
-    if any(w in s for w in wanted for s in stated):
+    listed = [*view.position.structured.departments, *view.options(ConditionKind.department)]
+    if any(w in s for w in wanted for s in stated) or _same_programme(wanted, listed):
         return "match"
     # When another row of the ad lists it, the official text speaks of that row.
     elsewhere = any(w in fold(s) for w in wanted for s in view.ad_departments)
@@ -447,7 +538,12 @@ def _code_department(view: _View, wanted: list[str]) -> Match:
     written = [fold(texts.get(f"k{code}", "")) for code in codes]
     if any(w in text for w in wanted for text in written):
         return "match"
+    if _same_programme(wanted, row_programmes(view)):
+        return "match"
     if any("herhangi bir" in text for text in written):
+        level = view.position.structured.education
+        if view.levels and level and level.value not in view.levels:
+            return "no_match"
         view.note = "Bu kadro herhangi bir programdan mezunlara açık."
         return "match"
     return _decide(bool(codes) and all(t.startswith("nitelik kodu") for t in written), False)
@@ -912,7 +1008,14 @@ def apply_filters(
             preferred.append(f)
         else:
             units.setdefault(f"group:{f.group}" if f.group else f"own:{n}", []).append(f)
+    asked = {
+        v
+        for f in goal.filters
+        if f.active and f.field == "education" and f.effect == "must"
+        for v in f.values
+    }
     for candidate in candidates:
+        own = candidate.diploma_levels
         view = _View(
             candidate.job,
             candidate.position,
@@ -920,6 +1023,7 @@ def apply_filters(
             candidate.status,
             book=book,
             ad_departments=candidate.ad_departments,
+            levels=frozenset([*own, *asked]) if own else frozenset(),
         )
         failed: list[list[Filter]] = []
         unclear: list[str] = []
@@ -1016,6 +1120,14 @@ _OPTIONS: dict[str, Callable[[_View], Iterable[str]]] = {
 }
 
 _CLOSE_ENOUGH = 0.6
+
+
+def known_programmes(positions: Sequence[Position], book: CodeBook | None) -> list[str]:
+    """Every programme name of the rows' department lists and of the code list."""
+    names = [d for p in positions for d in p.structured.departments]
+    if book:
+        names += [n for code in book.codes.values() for n in programmes_in(code.text)]
+    return list(dict.fromkeys(names))
 
 
 def lists_values(field: str) -> bool:
