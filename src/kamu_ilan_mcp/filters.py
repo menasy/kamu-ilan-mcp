@@ -57,7 +57,7 @@ from .models import (
 )
 from .sanitize import short
 from .sources.osym import _job_type as osym_job_type
-from .text import fold, programme_key, programmes_in
+from .text import fold, programme_key, programmes_in, title_genders
 
 Match = Literal["match", "no_match", "unknown"]
 
@@ -96,14 +96,6 @@ _GENDER_NAMES = {
     "bay": "male",
     "male": "male",
 }
-_GENDER_WORD = r"(?:erkek|kadin|bayan|bay)"
-_QUALIFIER = r"(?:silahli|silahsiz|aday(?:lar)?|[^a-z()])"
-# "(Erkek)", "(ERKEK- SİLAHLI)", "... - Kadın": the title says who the post is for.
-_GENDER_IN_TITLE = re.compile(
-    rf"\((?:{_QUALIFIER})*{_GENDER_WORD}(?:{_QUALIFIER}|{_GENDER_WORD})*\)"
-    rf"|[-–]\s*{_GENDER_WORD}\s*$"
-)
-
 _folded = lru_cache(maxsize=65536)(fold)
 
 
@@ -118,12 +110,6 @@ def _topics(text: str) -> frozenset[str]:
         units.append(unit)
     joined = " . ".join(units)
     return frozenset(name for name, pattern in _TOPICS.items() if pattern.search(joined))
-
-
-def _title_genders(title: str) -> list[str]:
-    found = _GENDER_IN_TITLE.finditer(fold(title))
-    words = [w for m in found for w in re.findall(rf"\b{_GENDER_WORD}\b", m[0])]
-    return sorted({_GENDER_NAMES[w] for w in words})
 
 
 @dataclass
@@ -658,7 +644,7 @@ def _gender(view: _View, f: Filter) -> Match:
     """ "kadın" means open to women: only a post for men alone fails it."""
     stated = view.position.structured.gender
     have: list[str] = [stated] if stated else view.options(ConditionKind.gender)
-    have = have or _title_genders(view.position.title)
+    have = have or title_genders(view.position.title)
     wanted = {_GENDER_NAMES[v] for v in _wanted(f) if v in _GENDER_NAMES}
     if not wanted:
         return "unknown"
@@ -817,7 +803,7 @@ def _equivalent(view: _View, code: str) -> str | None:
         wanted = "male" if found[1] == "erkek" else "female"
         gender = view.position.structured.gender
         said = [str(gender)] if gender else view.options(ConditionKind.gender)
-        said = said or [str(x) for x in _title_genders(view.position.title)]
+        said = said or [str(x) for x in title_genders(view.position.title)]
         return meaning.text if said == [wanted] else None
     if found := re.fullmatch(r"([a-z0-9]{1,3}) sinifi surucu belgesi sahibi olmak\.?", text):
         have = view.position.structured.licences or view.options(ConditionKind.licence)

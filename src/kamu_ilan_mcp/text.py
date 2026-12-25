@@ -197,3 +197,20 @@ def programmes_in(text: str) -> list[str]:
     if not found or fold(found[1]).startswith("herhangi"):
         return []
     return re.split(r", ?| veya | veyahut | ya da ", found[1])
+
+
+_GENDER_WORD = r"(?:erkek|kadin|bayan|bay)"
+_QUALIFIER = r"(?:silahli|silahsiz|aday(?:lar)?|[^a-z()])"
+# "(Erkek)", "(ERKEK- SİLAHLI)", "... - Kadın": the title says who the post is for.
+# A dash counts only at an end, so "- Kadın Doğum" and "- Kadın ve Aile" do not.
+_GENDER_IN_TITLE = re.compile(
+    rf"\((?:{_QUALIFIER})*{_GENDER_WORD}(?:{_QUALIFIER}|{_GENDER_WORD})*\)"
+    rf"|[-–]\s*{_GENDER_WORD}(?=\s*(?:$|[()]|vefa\b))"
+)
+
+
+def title_genders(title: str) -> list[str]:
+    """ "male" and "female" as a post's title names them; both when it names both."""
+    found = _GENDER_IN_TITLE.finditer(fold(title))
+    words = {w for m in found for w in re.findall(rf"\b{_GENDER_WORD}\b", m[0])}
+    return sorted({"male" if w in ("erkek", "bay") else "female" for w in words})

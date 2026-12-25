@@ -1369,3 +1369,59 @@ def test_explaining_a_code_says_which_name_to_check():
     fit = codes_fit(["3037"], book, profile, datetime(2026, 12, 24, tzinfo=ISTANBUL))
     assert fit.met == ["3037"]
     assert "kontrol edin" in fit_line(fit)
+
+
+# --- A post title for one gender ----------------------------------------------
+
+
+def _titled(title: str, gender: str | None):
+    position = Position(id="sbb:1#1", title=title, clauses=[])
+    job = Job(
+        id="sbb:1",
+        source=SourceName.sbb,
+        source_key="1",
+        institution="BELEDİYE",
+        title="Alım",
+        official_url="https://sbb.gov.tr/",
+        positions=[position],
+    )
+    profile = Profile(gender=gender)
+    checks = check(extract(job, position), profile, datetime(2026, 12, 24, tzinfo=ISTANBUL))
+    return final_status(job, position, profile, checks, None)
+
+
+@pytest.mark.parametrize(
+    "title, excluded",
+    [
+        ("Koruma ve Güvenlik Görevlisi (Erkek)", "female"),
+        ("KORUMA VE GÜVENLİK GÖREVLİSİ- KADIN", "male"),
+        ("Temizlik Personeli (BAYAN)", "male"),
+        ("KORUMA VE GÜVENLİK GÖREVLİSİ (ERKEK- SİLAHLI)", "female"),
+        ("Destek Personeli (Temizlik Hizmetleri - Erkek)", "female"),
+        ("Geçici Personel - Kadın VEFA Saha Temizlik Görevlisi", "male"),
+    ],
+)
+def test_a_title_for_one_gender_is_a_condition_of_the_row(title, excluded):
+    other = "male" if excluded == "female" else "female"
+    result = _titled(title, excluded)
+    assert result.status == Status.not_eligible
+    assert f"Yalnız {'erkek' if other == 'male' else 'kadın'} adaylar" in result.reasons[0]
+    assert _titled(title, other).status != Status.not_eligible
+    unknown = _titled(title, None)
+    assert unknown.status == Status.maybe and "gender" in unknown.missing_profile_fields
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Destek Personeli (Kadın/Erkek)",
+        "Hemşire - Kadın Doğum Servisi",
+        "Memur (Erkek Yurdu)",
+        "Sosyal Çalışmacı - Kadın ve Aile Hizmetleri",
+        "Kadın Doğum Uzmanı",
+    ],
+)
+def test_other_titles_state_no_gender(title):
+    assert "gender" not in _titled(title, None).missing_profile_fields
+    assert _titled(title, "male").status != Status.not_eligible
+    assert _titled(title, "female").status != Status.not_eligible

@@ -28,7 +28,7 @@ from .models import (
     upper,
 )
 from .places import parse_places, provinces
-from .text import fold, programme_key, programmes_in
+from .text import fold, programme_key, programmes_in, title_genders
 
 K = ConditionKind
 
@@ -1221,7 +1221,14 @@ def extract(job: Job, position: Position) -> list[Condition]:
             )
         )
     )
-    return found + _code_conditions(job, position) if position.codes else found
+    if position.codes:
+        found += _code_conditions(job, position)
+    genders = title_genders(position.title)
+    if len(genders) == 1 and not any(
+        x.kind == K.gender and x.value.options == genders for x in found
+    ):
+        found.append(_condition(K.gender, options=genders))
+    return found
 
 
 # --- Checking ----------------------------------------------------------------
