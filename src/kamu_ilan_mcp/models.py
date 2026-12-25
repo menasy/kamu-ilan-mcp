@@ -645,6 +645,8 @@ class Candidate(BaseModel):
     position: Position
     sources: list[SourceName] = Field(default_factory=list)
     status: Status | None = None
+    # The department lists of every row of the announcement, this one's included.
+    ad_departments: list[str] = Field(default_factory=list)
 
 
 class FilterResult(BaseModel):

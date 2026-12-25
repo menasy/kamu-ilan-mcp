@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, time
 from typing import Any, Literal
 
-from .conditions import check, education_code, extract
+from .conditions import LEVEL_NAMES, check, education_code, extract
 from .eligibility import (
     GUIDE_NOTES,
     clauses_to_review,
@@ -463,6 +463,7 @@ def _judge(
                     position=position,
                     sources=job.sources,
                     status=eligibility.status if eligibility else None,
+                    ad_departments=_ad_departments(job),
                 ),
                 job=job,
                 eligibility=eligibility,
@@ -473,6 +474,38 @@ def _judge(
                 unlisted=unlisted,
             )
     return found, broken
+
+
+def _ad_departments(job: OpenJob) -> list[str]:
+    return [d for p in job.view.positions for d in p.structured.departments]
+
+
+def _fit(judged: _Judged, goal: Goal, profile: Profile) -> tuple[bool, bool, bool]:
+    """How a row suits the person, worst first: not in its department list, above
+    their diplomas, another KPSS score type."""
+    position = judged.candidate.position
+    choice = _choice(goal, profile)
+    own = [e for n, e in enumerate(profile.educations) if choice is None or n in choice]
+    wanted = [fold(e.department) for e in own if e.department]
+    wanted += [
+        fold(v) for f in goal.filters if f.active and f.field == "department" for v in f.values
+    ]
+    listed = any(w in fold(d) for w in wanted for d in position.structured.departments)
+    types = set(position.structured.kpss_types)
+    have = {k.type for k in profile.kpss}
+    other = judged.other_score is not None or bool(types and have and not types & have)
+    return (not listed, _above(judged, {e.level for e in own}) is not None, other)
+
+
+def _above(judged: _Judged, levels: set[EducationLevel]) -> EducationLevel | None:
+    """The level Kamu İK states for a row, when it is above every diploma."""
+    position = judged.candidate.position
+    stated = position.structured.education
+    borrowed = judged.job.view.details_from.get(position.id) == SourceName.kamu_ik
+    if not (stated and levels and (borrowed or position.id.startswith("kamu_ik:"))):
+        return None
+    order = list(EducationLevel)
+    return stated if order.index(stated) > max(map(order.index, levels)) else None
 
 
 def _filtered(
@@ -566,6 +599,7 @@ def goal_for_position(
             position=position,
             sources=owner.sources,
             status=verdict.status if verdict else None,
+            ad_departments=_ad_departments(owner),
         )
         # A status filter would make the answer move as soon as a review is saved.
         filters = [f for f in goal.filters if f.field != "status"]
@@ -621,7 +655,7 @@ def _restrictive(
     return best
 
 
-def _sort_key(entry: _Entry, order: str) -> tuple[Any, ...]:
+def _sort_key(entry: _Entry, order: str, profile: Profile) -> tuple[Any, ...]:
     closes = closing_moment(entry.job.view.job) or _FAR
     if order == "newest":
         published = entry.job.view.job.published
@@ -631,10 +665,13 @@ def _sort_key(entry: _Entry, order: str) -> tuple[Any, ...]:
     rank = min(entry.rank(p) for p in entry.positions)
     partial = not any(entry.best[p][0].full for p in entry.positions)
     other = all(entry.best[p][0].other_score for p in entry.positions)
+    levels = {e.level for e in profile.educations}
+    above = all(_above(entry.best[p][0], levels) for p in entry.positions)
     unlisted = all(entry.best[p][0].unlisted for p in entry.positions)
     return (
         rank,
         unlisted,
+        above,
         other,
         partial,
         -max(entry.positions.values()),
@@ -725,6 +762,11 @@ def _notes(
         notes = [anyone if note == _ANYONE else note for note in notes]
     if below := table_note(row, profile):
         notes.append(below)
+    item, goal = entry.best[lead]
+    choice = _choice(goal, profile)
+    levels = {e.level for n, e in enumerate(profile.educations) if choice is None or n in choice}
+    if above := _above(item, levels):
+        notes.append(f"Kamu İK'ya göre {LEVEL_NAMES[above]} isteniyor")
     return list(dict.fromkeys(notes))
 
 
@@ -839,7 +881,7 @@ def search(
         buckets[name] = {k: v for k, v in buckets[name].items() if k not in main}
 
     order = active[0].sort
-    entries = sorted(buckets[section].values(), key=lambda e: _sort_key(e, order))
+    entries = sorted(buckets[section].values(), key=lambda e: _sort_key(e, order, profile))
     seen = resolved(store, store.seen_ids())
     if only_new:
         # The list shrinks as jobs are marked seen, so an offset would jump over unseen ones.
@@ -857,10 +899,10 @@ def search(
         ordered = _take_turns(ordered, active)
 
     def position_order(entry: _Entry) -> list[str]:
-        def key(p: str) -> tuple[int, bool, bool, bool, int, str]:
-            item = entry.best[p][0]
-            other = item.other_score is not None
-            return (entry.rank(p), item.unlisted, other, not item.full, -entry.positions[p], p)
+        def key(p: str) -> tuple[int, bool, tuple[bool, bool, bool], bool, int, str]:
+            item, goal = entry.best[p]
+            fit = _fit(item, goal, profile)
+            return (entry.rank(p), item.unlisted, fit, not item.full, -entry.positions[p], p)
 
         return sorted(entry.positions, key=key)
 

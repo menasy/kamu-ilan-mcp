@@ -19,7 +19,7 @@ Unclear is "unknown". This is for filtering only: eligibility never relies on it
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from difflib import SequenceMatcher
@@ -133,6 +133,7 @@ class _View:
     book: CodeBook | None = None  # explains the codes a user asks for
     assumed: str | None = None  # the topic a result took as "not mentioned"
     note: str | None = None  # why a match differs from what the listing states
+    ad_departments: Sequence[str] = ()  # listed by any row of the announcement
 
     @property
     def is_row(self) -> bool:
@@ -424,7 +425,9 @@ def _department(view: _View, f: Filter) -> Match:
         return _code_department(view, wanted)
     if any(w in s for w in wanted for s in stated):
         return "match"
-    if stated and view.is_row and view.official_text:
+    # When another row of the ad lists it, the official text speaks of that row.
+    elsewhere = any(w in fold(s) for w in wanted for s in view.ad_departments)
+    if stated and view.is_row and view.official_text and not elsewhere:
         # Kamu İK lists often differ from the announcement, so they rule nothing out.
         official = fold(view.official_text)
         if not any(w in official for w in wanted):
@@ -911,7 +914,12 @@ def apply_filters(
             units.setdefault(f"group:{f.group}" if f.group else f"own:{n}", []).append(f)
     for candidate in candidates:
         view = _View(
-            candidate.job, candidate.position, candidate.sources, candidate.status, book=book
+            candidate.job,
+            candidate.position,
+            candidate.sources,
+            candidate.status,
+            book=book,
+            ad_departments=candidate.ad_departments,
         )
         failed: list[list[Filter]] = []
         unclear: list[str] = []

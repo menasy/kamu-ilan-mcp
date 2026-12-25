@@ -12,8 +12,10 @@ from kamu_ilan_mcp.models import (
     Filter,
     Goal,
     Job,
+    Kpss,
     PlaceSet,
     Position,
+    PositionDetails,
     Profile,
     SourceName,
     SourceStatus,
@@ -535,3 +537,104 @@ def test_filter_warnings_are_readable_turkish():
         "bunları da görmek isterseniz söyleyin.",
         "1 kadroda il bilgisi yazmıyor; bunları da görmek isterseniz söyleyin.",
     ]
+
+
+# --- The row that leads an announcement with many rows -------------------------
+
+
+def _row(number: int, title: str, level: str, departments: list[str], count: int = 1) -> Position:
+    """A Kamu İK row attached to an official announcement."""
+    return Position(
+        id=position_id(job_id(SourceName.kamu_ik, "tablo"), number),
+        title=title,
+        count=count,
+        places=PlaceSet(provinces={"Konya"}),
+        structured=PositionDetails(
+            education=level,
+            departments=departments,
+            kpss_types=[] if level == "lisans" else ["P93"],
+        ),
+    )
+
+
+def _table_ad(*rows: Position, source: SourceName = SourceName.sbb) -> Job:
+    text = (
+        "Lisans ve ön lisans mezunu; Bilgisayar Programcılığı, İnşaat "
+        "bölümlerinden memur alınacaktır."
+    )
+    return make("tablo", source=source, text=text, positions=list(rows))
+
+
+def _technician() -> Profile:
+    return Profile(
+        educations=[Education(level="onlisans", department="Bilgisayar Programcılığı")],
+        kpss=[Kpss(type="P93", score=78)],
+    )
+
+
+def _department_goal(*wanted: str) -> Goal:
+    return Goal(name="Bölümüm", filters=[Filter(id="f1", field="department", values=list(wanted))])
+
+
+def _found(store, goal: Goal):
+    result = search(store, [goal], NOW)
+    (item,) = [i for g in result.groups for i in g.items]
+    return item, render_search(search_output(result, NOW))
+
+
+def test_only_the_rows_that_list_the_department_match_when_any_row_lists_it(store):
+    store.save_profile(_technician())
+    save(
+        store,
+        _table_ad(
+            _row(1, "Mühendis", "lisans", ["Bilgisayar Mühendisliği"], 100),
+            _row(2, "Tekniker (Bilgisayar)", "onlisans", ["Bilgisayar Programcılığı"]),
+            _row(3, "Tekniker (İnşaat)", "onlisans", ["İnşaat"], 45),
+        ),
+    )
+    item, text = _found(store, _department_goal("Bilgisayar Programcılığı"))
+    assert [r.position.title for r in item.positions] == ["Tekniker (Bilgisayar)"]
+    assert "1 kişi" in text and "146" not in text
+    assert "Kamu İK listesinde yok" not in text
+
+
+def test_the_official_text_still_speaks_when_no_row_lists_the_department(store):
+    store.save_profile(_technician())
+    save(
+        store,
+        _table_ad(
+            _row(1, "Mühendis", "lisans", ["Makine Mühendisliği"]),
+            _row(2, "Tekniker", "onlisans", ["İnşaat"]),
+        ),
+    )
+    item, text = _found(store, _department_goal("Bilgisayar Programcılığı"))
+    assert len(item.positions) == 2
+    assert "Kamu İK listesinde yok" in text
+
+
+@pytest.mark.parametrize("source", [SourceName.sbb, SourceName.kamu_ik])
+def test_the_row_of_the_persons_department_and_level_leads(store, source):
+    store.save_profile(_technician())
+    save(
+        store,
+        _table_ad(
+            _row(1, "Programcı (lisans)", "lisans", ["Bilgisayar Programcılığı"]),
+            _row(2, "Büro personeli", "onlisans", ["Büro Yönetimi"]),
+            _row(3, "Tekniker (Bilgisayar)", "onlisans", ["Bilgisayar Programcılığı"]),
+            source=source,
+        ),
+    )
+    item, _ = _found(store, Goal(name="Hepsi"))
+    titles = [r.position.title for r in item.positions]
+    assert titles[0] == "Tekniker (Bilgisayar)"
+    # Without an official text the lisans row is not_eligible today, and stays hidden.
+    if source == SourceName.sbb:
+        assert titles[1:] == ["Programcı (lisans)", "Büro personeli"]
+
+
+def test_a_row_above_the_diploma_says_so_and_keeps_its_status(store):
+    store.save_profile(_technician())
+    save(store, _table_ad(_row(1, "Mühendis", "lisans", [])))
+    item, text = _found(store, Goal(name="Hepsi"))
+    assert "Kamu İK'ya göre lisans isteniyor" in text
+    assert item.positions[0].eligibility.status == "maybe"

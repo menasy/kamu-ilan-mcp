@@ -1224,7 +1224,7 @@ Result = tuple[Verdict, str]
 _MET, _NOT_MET, _UNKNOWN = Verdict.met, Verdict.not_met, Verdict.unknown
 _RANK = {_NOT_MET: 0, _UNKNOWN: 1, _MET: 2}
 
-_LEVEL_NAMES = {
+LEVEL_NAMES = {
     EducationLevel.okur_yazar: "okuryazar",
     EducationLevel.ilkokul: "ilkokul",
     EducationLevel.ortaokul: "ortaokul",
@@ -1265,7 +1265,7 @@ def _capital(text: str) -> str:
 
 def _check_education(value: ConditionValue, own: Education, profile: Profile) -> Result:
     wanted = value.levels[0]
-    name = _LEVEL_NAMES[wanted]
+    name = LEVEL_NAMES[wanted]
     have, need = _ORDER.index(own.level), _ORDER.index(wanted)
     higher = any(_ORDER.index(e.level) > need for e in profile.educations)
     if value.mode == "at_least":
@@ -1287,7 +1287,7 @@ def _check_education(value: ConditionValue, own: Education, profile: Profile) ->
 
 
 def _check_excluded(value: ConditionValue, profile: Profile) -> Result:
-    names = ", ".join(_LEVEL_NAMES[x] for x in value.levels)
+    names = ", ".join(LEVEL_NAMES[x] for x in value.levels)
     if not profile.educations:
         return _UNKNOWN, "Öğrenim bilginiz kayıtlı değil."
     if any(e.level in value.levels for e in profile.educations):
@@ -1526,7 +1526,7 @@ def _check_code_fact(
     need = _ORDER.index(EducationLevel(level))
     own = [e for e in diplomas if e is not None]
     if own and all(_ORDER.index(e.level) < need for e in own):
-        name = _LEVEL_NAMES[EducationLevel(level)]
+        name = LEVEL_NAMES[EducationLevel(level)]
         return _NOT_MET, f"Nitelik kodu {code} {name} mezuniyeti istiyor."
     # A higher diploma does not say which programme of this level was finished.
     for e in own:
