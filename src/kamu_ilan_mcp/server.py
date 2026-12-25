@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from .conditions import education_code
 from .eligibility import expand_groups, load_review, save_review, text_version_of
 from .explain import codes_fit, education_line, listed, meaning_of, position_fit, read_codes
-from .filters import FIELDS, filter_options
+from .filters import FIELDS, filter_options, lists_values
 from .first_setup import FORM_WAIT_SECONDS, GENERAL_CONDITIONS, FirstSetup, SetupOut
 from .http import PoliteClient
 from .merge import find_position, job_view
@@ -1148,8 +1148,11 @@ def create_server(
                 "Kurulum için kamu_setup çağırın. Kullanıcı kendini zaten anlattıysa formu "
                 "açmadan, onayıyla onu kaydedin. Bilgi vermeden de arama yapılabilir."
             )
-        elif out.general_conditions:
-            lines += ["Genel şartlar (bir kez, hep birlikte sorun):"]
+        if out.general_conditions:
+            lines.append(
+                "Genel şartlar: tam olarak bu beş cümleyi, ekleme ve değiştirme yapmadan, bir kez "
+                "hep birlikte sorun. Yalnız hepsine evet denirse general_conditions_confirmed=true:"
+            )
             lines += [f"- {x}" for x in out.general_conditions]
         return _result("\n".join(lines), out)
 
@@ -1428,6 +1431,9 @@ def create_server(
             if field in _CODES:
                 codes = ", ".join(f"{c} ({value_label(c)})" for c in _CODES[field])
                 message = f"Değerler: {codes}"
+            elif lists_values(field):
+                what = "bu kelime yok" if wanted else "bu alan için değer yok"
+                message = f"Açık ilanların hiçbirinde {what}; yine de kaydedilebilir."
             else:
                 message = (
                     "Bu alan için açık ilanlarda listelenecek değer yok. Sayı, tarih, kelime "

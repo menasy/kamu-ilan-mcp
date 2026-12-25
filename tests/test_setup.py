@@ -12,6 +12,7 @@ import pytest
 from mcp import Client
 from mcp_types import ElicitationCapability, ElicitResult, InputRequiredResult
 
+from kamu_ilan_mcp.first_setup import GENERAL_CONDITIONS
 from kamu_ilan_mcp.models import CodeBook, QualificationCode
 from kamu_ilan_mcp.server import create_server
 
@@ -387,3 +388,51 @@ async def test_a_free_text_of_the_full_length_is_passed_on(ctx):
     words = ("B ehliyetim var. " * 60)[:999].strip()
     result = await setup(ctx, "legacy", Person(content={"notes": words}))
     assert result.structured_content["notes_text"] == words
+
+
+# --- The general conditions are never left to the assistant ---------------------
+
+
+async def test_an_empty_profile_still_shows_the_exact_general_conditions(ctx):
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_get_profile")
+    text = text_of(result)
+    assert "\n".join(f"- {x}" for x in GENERAL_CONDITIONS) in text
+    assert "tam olarak" in text
+    assert result.structured_content["general_conditions"] == GENERAL_CONDITIONS
+
+
+# --- The list for someone who already has a profile ------------------------------
+
+
+async def test_the_list_shows_saved_answers_and_marks_the_missing_ones(ctx):
+    async with Client(ctx.server) as client:
+        await call(
+            client,
+            "kamu_update_profile",
+            changes={
+                "educations": [{"level": "onlisans", "department": "Harita"}],
+                "kpss": [{"type": "P93", "score": 78}],
+                "driving_licences": ["B"],
+            },
+        )
+        await call(
+            client,
+            "kamu_save_goal",
+            name="Harita",
+            add_filters=[{"field": "province", "values": ["Konya"]}],
+        )
+        result = await call(client, "kamu_setup")
+    lines = {x.split(".")[0]: x for x in text_of(result).split("\n") if x[:1].isdigit()}
+    for number, saved in [("1", "Ön lisans"), ("2", "Harita"), ("3", "P93"), ("4", "78")]:
+        assert f"kayıtlı: {saved}" in lines[number]
+    assert "kayıtlı: Konya" in lines["7"]
+    assert "Ehliyet: B" in lines["10"]
+    for number in "5689":
+        assert lines[number].endswith("(eksik)")
+    assert "Yalnız eksik" in text_of(result)
+
+
+async def test_the_list_for_an_empty_profile_has_no_marks(ctx):
+    result = await setup(ctx, "legacy", None)
+    assert "eksik" not in text_of(result) and "kayıtlı:" not in text_of(result)

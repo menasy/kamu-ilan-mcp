@@ -1018,6 +1018,11 @@ _OPTIONS: dict[str, Callable[[_View], Iterable[str]]] = {
 _CLOSE_ENOUGH = 0.6
 
 
+def lists_values(field: str) -> bool:
+    """Do open jobs have values of this field to pick from?"""
+    return field in _OPTIONS
+
+
 def filter_options(
     field: str, query: str | None, jobs: list[Job], book: CodeBook | None = None
 ) -> list[OptionCount]:

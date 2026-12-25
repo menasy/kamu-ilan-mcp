@@ -2050,3 +2050,13 @@ async def test_no_kpss_score_decides_a_table_row_until_a_score_is_saved(ctx):
     assert "KPSS puanınız yok" in text_of(shown)
     assert "KPSS sonucunuzu eklerseniz" not in text_of(found)
     assert "KPSS puanınız yok" not in text_of(later)
+
+
+async def test_a_word_no_open_job_has_can_still_be_saved(ctx):
+    ctx.add("a", "1. Lise mezunu olmak.")
+    async with Client(ctx.server) as client:
+        result = await call(client, "kamu_list_filter_options", field="occupation", query="mutfak")
+    assert result.structured_content["options"] == []
+    message = result.structured_content["message"]
+    assert "bu kelime yok" in message and "kaydedilebilir" in message
+    assert "Sayı" not in message

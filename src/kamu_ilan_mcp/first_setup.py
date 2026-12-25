@@ -28,7 +28,8 @@ from mcp_types import (
 )
 from pydantic import BaseModel
 
-from .models import CodeBook, Profile, refuse_national_id
+from .models import CodeBook, Goal, Profile, refuse_national_id
+from .render import describe_filter, describe_profile
 from .sanitize import short, undelimited
 from .store import Store
 from .text import fold
@@ -115,12 +116,79 @@ def _reply(text: str, out: SetupOut) -> CallToolResult:
     )
 
 
-def _chat(lead: str = "") -> CallToolResult:
+def _saved_answers(profile: Profile, goals: Sequence[Goal]) -> list[str]:
+    """What is already known for each of the ten questions; "" where nothing is."""
+    filters = [f for goal in goals for f in goal.filters if f.active]
+
+    def wanted(name: str) -> list[str]:
+        return [v for f in filters if f.field == name and f.effect != "exclude" for v in f.values]
+
+    def joined(values: Sequence[str]) -> str:
+        return ", ".join(dict.fromkeys(short(v, 80) for v in values if v))
+
+    facts = profile.facts
+    departments = [e.department for e in profile.educations if e.department]
+    kpss_type = [k.type for k in profile.kpss] or [facts.get(_FACT_TYPE, "")]
+    score = [f"{k.score:g}" for k in profile.kpss] or [facts.get(_FACT_SCORE, "")]
+    military = profile.military_status
+    person = next(
+        (
+            title
+            for title, gender, status in _PERSONS.values()
+            if gender == profile.gender and status in (None, military)
+        ),
+        "Erkek (askerlik durumu eksik)" if profile.gender == "male" else "",
+    )
+    born, confirmed = profile.birth_date, profile.general_conditions_confirmed_on
+    # Everything saved that has no question of its own answers the last one.
+    rest = profile.model_copy(
+        update={
+            "educations": [],
+            "kpss": [],
+            "kpss_none": False,
+            "birth_date": None,
+            "gender": None,
+            "military_status": None,
+            "general_conditions_confirmed_on": None,
+            "facts": {
+                k: v
+                for k, v in facts.items()
+                if k not in (_FACT_TYPE, _FACT_SCORE, _FACT_DEPARTMENT)
+            },
+        }
+    )
+    unwanted = [describe_filter(f) for f in filters if f.effect == "exclude"]
+    return [
+        joined([_LEVELS.get(e.level.value, e.level.value) for e in profile.educations]),
+        joined(departments or [facts.get(_FACT_DEPARTMENT, "")]),
+        _KPSS_TYPES[_NO_SCORE] if profile.kpss_none else joined(kpss_type),
+        "puanı yok" if profile.kpss_none else joined(score),
+        f"{born:%d.%m.%Y}" if born else "",
+        person,
+        joined(wanted("province")),
+        joined(wanted("occupation")),
+        f"onaylandı ({confirmed:%d.%m.%Y})" if confirmed else "",
+        "; ".join([*describe_profile(rest), *unwanted]),
+    ]
+
+
+def _chat(lead: str = "", saved: Sequence[str] = ()) -> CallToolResult:
+    """The ten questions; with ``saved`` answers, each says what is known or missing."""
+    questions = list(_QUESTIONS)
+    ask = "Kurulum için şu soruları tek mesajda, numaralı liste olarak sorun."
+    if any(saved):
+        questions = [
+            f"{q} — kayıtlı: {answer}" if answer else f"{q} (eksik)"
+            for q, answer in zip(questions, saved, strict=True)
+        ]
+        ask = (
+            "Tek mesajda numaralı liste gösterin. Yalnız eksik olanları sorun; kayıtlıları "
+            "yanlarında gösterip değişen var mı diye bir kez sorun, yeniden yazdırmayın."
+        )
     lines = [
         lead,
-        "Kurulum için şu soruları tek mesajda, numaralı liste olarak sorun. Hepsi isteğe "
-        "bağlıdır; T.C. kimlik numarası, telefon veya okul adı istemeyin.",
-        *[f"{n}. {question}" for n, question in enumerate(_QUESTIONS, 1)],
+        f"{ask} Hepsi isteğe bağlıdır; T.C. kimlik numarası, telefon veya okul adı istemeyin.",
+        *[f"{n}. {question}" for n, question in enumerate(questions, 1)],
         "Cevaptan anladıklarınızı gösterin; kullanıcı onaylayınca kamu_update_profile ve "
         "kamu_save_goal ile kaydedin. Kullanıcı istemezse profilsiz de arama yapılır.",
     ]
@@ -398,7 +466,7 @@ class FirstSetup:
     async def __call__(self, ctx: Context) -> CallToolResult | InputRequiredResult:
         # A form that was declined or left open is not shown again; the list still is.
         if self._closed or not _shows_forms(ctx):
-            return _chat()
+            return await self._list()
         round_trip = (ctx.protocol_version or "") >= _ROUND_TRIP
         answer = (ctx.input_responses or {}).get(_KEY) if round_trip else None
         if answer is None:
@@ -409,11 +477,17 @@ class FirstSetup:
             answer = await self._ask(ctx, schema)
         if not isinstance(answer, ElicitResult) or answer.action == "cancel":
             self._closed = True
-            return _chat("Form yanıtlanmadı.")
+            return await self._list("Form yanıtlanmadı.")
         if answer.action == "decline":
             self._closed = True
             return _declined()
         return await asyncio.to_thread(self._save, dict(answer.content or {}))
+
+    async def _list(self, lead: str = "") -> CallToolResult:
+        saved = await asyncio.to_thread(
+            lambda: _saved_answers(self._store.get_profile(), self._store.list_goals())
+        )
+        return _chat(lead, saved)
 
     async def _ask(self, ctx: Context, schema: dict[str, Any]) -> ElicitResult | None:
         """The revisions up to 2025-11-25: the server sends its own request and waits."""
