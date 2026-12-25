@@ -47,6 +47,7 @@ from .store import Store
 from .text import fold, text_version
 
 # The server cannot judge equivalent wording of these; a clause answer settles them.
+_PROGRAMME = re.compile(r"programlarinin birinden mezun|programindan mezun")
 _SETTLED_BY_REVIEW = frozenset(
     {ConditionKind.department, ConditionKind.experience, ConditionKind.language}
 )
@@ -565,6 +566,28 @@ def _quoted(texts: dict[str, str], clause_id: str | None, reason: str) -> str:
     return reason if text is None else f"{reason} İlandaki cümle: “{text}”"
 
 
+def _other_rows(
+    position: Position, texts: dict[str, str], answers: dict[str, ClauseReview]
+) -> set[str]:
+    """Programme sentences of the other rows of a table, once the row's own is met.
+
+    The official text carries every row's requirement. A Kamu İK row names its
+    departments, so its sentence can be told from the others'.
+    """
+    listed = [fold(d) for d in position.structured.departments]
+    if not position.id.startswith(f"{SourceName.kamu_ik.value}:") or not listed:
+        return set()
+    programmes = {i: fold(t) for i, t in texts.items() if _PROGRAMME.search(fold(t))}
+    named = {i for i, t in programmes.items() if any(d in t for d in listed)}
+    if not any(i in answers and answers[i].verdict == Verdict.met for i in named):
+        return set()
+    return {
+        i
+        for i in programmes.keys() - named
+        if i in answers and answers[i].verdict == Verdict.not_a_condition
+    }
+
+
 def final_status(
     job: Job,
     position: Position,
@@ -656,6 +679,7 @@ def final_status(
         if a.verdict != Verdict.met and i in texts
     }
 
+    other_rows = _other_rows(position, texts, answers)
     first: list[str] = []  # one of each kind of open requirement, so that a short list names all
     again: list[str] = []
     named: set[str] = set()
@@ -676,8 +700,15 @@ def final_status(
             dismissed = read and supplied and not settled
         if ident in unreadable:
             settled = False
-        elif ident in education and proven:
+        elif (ident in education and proven) or (
+            c.condition.kind == ConditionKind.education and ident in other_rows
+        ):
             settled = True
+        # An "unknown" answer says why in its own words; the server adds nothing.
+        own = answers.get(ident)
+        answered = c.condition.value.options == [UNCLEAR] and supplied and own is not None
+        if answered and own is not None and own.verdict == Verdict.unknown:
+            continue
         if c.verdict == Verdict.unknown and not settled:
             reason = c.reason
             if dismissed:

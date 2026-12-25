@@ -1180,3 +1180,60 @@ def test_an_unarmed_card_is_pointed_out_on_an_armed_post(title, certificate, war
     found, _ = status_and_checks(job, position, carded)
     assert found.status == without.status
     assert any("silahsız" in r for r in found.reasons) == warned
+
+
+# --- Answered sentences close their line ----------------------------------------
+
+_OWN = "- Bilgisayar programcılığı önlisans programlarının birinden mezun olmak,"
+_OTHER = "- İnşaat teknolojisi önlisans programlarının birinden mezun olmak,"
+_BOTH = (
+    "a) Öğrenim şartını taşımak ve bu öğrenimle ilgili 2026 yılı KPSS sınavından "
+    "asgari puanı almış olmak,"
+)
+TECHNICIAN = Profile(
+    educations=[Education(level=EducationLevel.onlisans, department="Bilgisayar Programcılığı")],
+    kpss=[Kpss(type="P93", score=78)],
+)
+
+
+def _table(*lines, departments=("Bilgisayar Programcılığı",)):
+    """An official announcement with one Kamu İK row attached to it."""
+    job = make("x", parent="\n".join(lines), source=SourceName.sbb)
+    row = Position(
+        id="kamu_ik:2#1",
+        title="Tekniker",
+        structured=PositionDetails(education="onlisans", departments=list(departments)),
+    )
+    return job.model_copy(update={"positions": [row]})
+
+
+def _education_lines(found):
+    return [r for r in found.reasons if "öğrenim şartı olabilecek" in r]
+
+
+def test_another_rows_programme_closes_once_the_rows_own_is_met(store):
+    job = _table(_OWN, _OTHER)
+    assert _education_lines(status_of(store, job, TECHNICIAN))
+    result = save(store, job, answers(("c1", "met"), ("c2", "not_a_condition")), TECHNICIAN)
+    assert not _education_lines(result.eligibility)
+
+
+@pytest.mark.parametrize(
+    ("departments", "own"),
+    [((), "met"), (("Bilgisayar Programcılığı",), "not_a_condition")],
+)
+def test_a_programme_sentence_stays_open_unless_the_rows_own_was_found(store, departments, own):
+    job = _table(_OWN, _OTHER, departments=departments)
+    result = save(store, job, answers(("c1", own), ("c2", "not_a_condition")), TECHNICIAN)
+    assert _education_lines(result.eligibility)
+
+
+def test_an_unknown_answer_gives_the_only_reason_for_its_sentence(store):
+    job = _table(_OWN, _BOTH)
+    given = answers(("c1", "met"), ("c2", "unknown"))
+    result = save(store, job, given, TECHNICIAN)
+    reasons = result.eligibility.reasons
+    assert result.eligibility.status == Status.maybe
+    assert not _education_lines(result.eligibility)
+    assert not [r for r in reasons if "KPSS şartı olabilecek" in r]
+    assert [r for r in reasons if _BOTH in r] == [f"gerekçe İlandaki cümle: “{_BOTH}”"]
