@@ -1063,3 +1063,65 @@ def test_a_kind_of_worker_does_not_contradict_worker() -> None:
     )[0]
     assert len(merged.sources) == 2
     assert not [c for c in merged.conflicts if c.field == "job_type"]
+
+
+# --- Titles with head counts and other decoration ----------------------------
+
+
+def _with_departments(title: str, count: int | None, department: str = "Elektrik"):
+    return (title, count, PositionDetails(departments=[department]), ())
+
+
+@pytest.mark.parametrize(
+    "official, supplementary",
+    [
+        ("YAZILIM UZMANI (1 KİŞİ)", "Yazılım Uzmanı"),
+        ("SİSTEM UZMANI (1 kişi, Tam Zamanlı, Aylık Brüt Sözleşme Ücret)", "Sistem Uzmanı"),
+        ("B.5. Linux Sistem Uzmanı (Tam zamanlı, aylık brüt ücret)", "Linux Sistem Uzmanı"),
+        ("Kıdemli Uzman (Java) (2 Kişi - Tam Zamanlı)", "Kıdemli Uzman (Java)"),
+        ("D01- Destek Personeli (Şoför)", "Destek Personeli (Şoför)"),
+        ("2026-2/01 BÜRO PERSONELİ", "Büro Personeli"),
+    ],
+)
+def test_decoration_around_a_title_does_not_stop_the_row_match(official, supplementary) -> None:
+    kk = detailed(KK, "a", [(official, None, NOTHING, ())])
+    kik = detailed(KIK, "b", [_with_departments(supplementary, None)])
+    view = job_view(MergedJob(id=kk.id, primary=kk, sources=[kk, kik], cancelled=False))
+    assert view.positions[0].structured.departments == ["Elektrik"]
+
+
+@pytest.mark.parametrize(
+    "official, supplementary",
+    [
+        ("TEKNİSYEN (ELEKTRİK)", "Teknisyen (Kaynak)"),
+        ("GÜVENLİK GÖREVLİSİ (I.GRUP)", "Güvenlik Görevlisi (II.Grup)"),
+        ("Müfettiş Yardımcısı (Hukuk - 15 Kontenjan)", "Müfettiş Yardımcısı"),
+    ],
+)
+def test_words_that_tell_posts_apart_are_kept(official, supplementary) -> None:
+    kk = detailed(KK, "a", [(official, None, NOTHING, ())])
+    kik = detailed(KIK, "b", [_with_departments(supplementary, None)])
+    view = job_view(MergedJob(id=kk.id, primary=kk, sources=[kk, kik], cancelled=False))
+    assert view.positions[0].structured.departments == []
+
+
+def test_two_rows_with_one_bare_title_are_told_apart_by_their_counts() -> None:
+    kk = detailed(
+        KK,
+        "a",
+        [("Uzman (1 KİŞİ)", None, NOTHING, ()), ("Uzman (2 KİŞİ)", None, NOTHING, ())],
+    )
+    kik = detailed(
+        KIK,
+        "b",
+        [_with_departments("Uzman", 2, "Makine"), _with_departments("Uzman", 1, "Elektrik")],
+    )
+    view = job_view(MergedJob(id=kk.id, primary=kk, sources=[kk, kik], cancelled=False))
+    assert [p.structured.departments for p in view.positions] == [["Elektrik"], ["Makine"]]
+
+
+def test_two_rows_that_nothing_tells_apart_stay_unmatched() -> None:
+    kk = detailed(KK, "a", [("Uzman (Tam Zamanlı)", None, NOTHING, ())] * 2)
+    kik = detailed(KIK, "b", [_with_departments("Uzman", None)])
+    view = job_view(MergedJob(id=kk.id, primary=kk, sources=[kk, kik], cancelled=False))
+    assert [p.structured.departments for p in view.positions] == [[], []]

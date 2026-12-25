@@ -867,12 +867,31 @@ def _placeholder(job: Job) -> bool:
     return row.title == job.title and row.places.unknown and not row.clauses
 
 
+# Words around a post's name that do not name it: head count, pay, working hours.
+_TERMS = re.compile(
+    r"\s*\((?=[^()]*(?:\d+ *kisi|(?:tam|yari|kismi) zamanli|brut|sozlesme ucret))[^()]*\)"
+)
+_LIST_NUMBER = re.compile(r"^(?:[a-z]\.\d+\.|[a-z]\d{2} *-|20\d\d[-/][\d/]+) *")
+_HEADS = re.compile(r"\((\d+) *kisi\b")
+
+
+def _bare_title(row: Position) -> str:
+    return _TERMS.sub("", _LIST_NUMBER.sub("", fold(row.title))).strip()
+
+
+def _heads(row: Position) -> int | None:
+    if row.count is not None:
+        return row.count
+    found = _HEADS.search(fold(row.title))
+    return int(found[1]) if found else None
+
+
 def _same_rows(rows: list[Position], like: Position) -> list[Position]:
+    name, count = _bare_title(like), _heads(like)
     return [
         row
         for row in rows
-        if fold(row.title) == fold(like.title)
-        and (row.count is None or like.count is None or row.count == like.count)
+        if _bare_title(row) == name and (count is None or _heads(row) in (None, count))
     ]
 
 
