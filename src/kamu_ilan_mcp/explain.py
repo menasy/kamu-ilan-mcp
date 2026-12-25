@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 
-from .conditions import check, code_of, education_code, extract
+from .conditions import CHECK_NAME, check, code_of, education_code, extract
 from .eligibility import with_codes
 from .models import (
     Check,
@@ -91,6 +91,8 @@ def fit_of(checks: Sequence[Check], codes: Sequence[str], known: bool) -> CodeFi
             fit.alternatives.append(code)
         elif verdict == Verdict.met:
             fit.met.append(code)
+            if CHECK_NAME in reason:
+                fit.reasons[code] = reason
         elif education_code(code) and (enough or (verdict == Verdict.not_met and not refused)):
             continue  # another education code of the row can still be, or is, met
         elif verdict == Verdict.not_met:
@@ -169,6 +171,7 @@ def fit_line(fit: CodeFit, limit: int = 45) -> str:
             parts.append(either)
         if met := [c for c in fit.met if not (either and education_code(c))]:
             parts.append(f"uyan: {', '.join(met)}")
+    parts += [r.rstrip(".") for c, r in fit.reasons.items() if c in fit.met and CHECK_NAME in r]
     if fit.info:
         parts.append(f"Bilgi: {listed(fit.info, fit.meanings, limit)}")
     return "; ".join(parts)

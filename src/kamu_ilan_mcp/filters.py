@@ -57,7 +57,7 @@ from .models import (
 )
 from .sanitize import short
 from .sources.osym import _job_type as osym_job_type
-from .text import fold
+from .text import fold, programme_key, programmes_in
 
 Match = Literal["match", "no_match", "unknown"]
 
@@ -396,10 +396,6 @@ def _occupation_stem(word: str) -> str:
     return _stem(word)
 
 
-_PROGRAMMES = re.compile(r"(.*?) (?:[öo]n ?lisans|lisans) program", re.IGNORECASE)
-_SAME_PROGRAMME = re.compile(
-    r" (?:teknikerligi|teknikleri|teknolojisi|teknolojileri|programi|bolumu)$"
-)
 _ENGINEERING = " muhendisligi"
 # The family of a job name: what the title of a row has to say for it.
 _FAMILIES = {
@@ -414,36 +410,22 @@ _FAMILIES = {
 }
 
 
-def programmes_in(text: str) -> list[str]:
-    """The programmes a code's text names, as written."""
-    found = _PROGRAMMES.match(re.sub(r"^Nitelik kodu \d+: ", "", text))
-    if not found or fold(found[1]).startswith("herhangi"):
-        return []
-    return re.split(r", ?| veya | veyahut | ya da ", found[1])
-
-
-def _programme(name: str) -> str:
-    """A programme's name without the ending that different lists write differently."""
-    found = fold(name).replace("laboratuar", "laboratuvar").strip()
-    while (shorter := _SAME_PROGRAMME.sub("", found)) != found:
-        found = shorter
-    return found
-
-
 def _same_programme(wanted: Sequence[str], names: Sequence[str]) -> bool:
-    asked = {_programme(w) for w in wanted}
-    return any(_programme(name) in asked for name in names)
+    asked = {programme_key(w) for w in wanted}
+    return any(programme_key(name) in asked for name in names)
 
 
 def closest_programmes(wanted: str, names: Sequence[str]) -> list[str]:
-    known = {_programme(name): name for name in names}
-    return [known[c] for c in get_close_matches(_programme(wanted), list(known), n=3, cutoff=0.7)]
+    known = {programme_key(name): name for name in names}
+    return [
+        known[c] for c in get_close_matches(programme_key(wanted), list(known), n=3, cutoff=0.7)
+    ]
 
 
 def unknown_programme(wanted: str, names: Sequence[str]) -> str | None:
     """Said when no programme is called ``wanted``: the closest names there are."""
     have = fold(wanted)
-    if any(have in fold(name) or _programme(name) == _programme(wanted) for name in names):
+    if any(have in fold(name) or programme_key(name) == programme_key(wanted) for name in names):
         return None
     close = closest_programmes(wanted, names)
     nearest = f" En yakın resmî adlar: {', '.join(close)}." if close else ""
@@ -474,12 +456,12 @@ def _programme_of_job(view: _View, wanted: Sequence[str]) -> str | None:
     engineer = family == "muhendis"
     if not engineer and "muhendis" in title:
         return None
-    asked = _programme(" ".join(wanted[:-1]))
+    asked = programme_key(" ".join(wanted[:-1]))
     for name in row_programmes(view):
         have = fold(name)
         if have.endswith(_ENGINEERING) != engineer:
             continue
-        if _programme(have.removesuffix(_ENGINEERING)) == asked:
+        if programme_key(have.removesuffix(_ENGINEERING)) == asked:
             return name
     return None
 

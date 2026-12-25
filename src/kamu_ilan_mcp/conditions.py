@@ -28,7 +28,7 @@ from .models import (
     upper,
 )
 from .places import parse_places, provinces
-from .text import fold
+from .text import fold, programme_key, programmes_in
 
 K = ConditionKind
 
@@ -1126,6 +1126,7 @@ _GUARD_CARD = re.compile(
 )
 INFORMATION = "information"
 _NOT_LISTED = "bu kodun bölüm listesinde yok."
+CHECK_NAME = "Diplomanızdaki program adının"
 # The KPSS score ÖSYM places each table with.
 _TABLE_TYPES = {
     EducationLevel.lise: "P94",
@@ -1145,7 +1146,7 @@ def education_code(code: str) -> bool:
     return code[:1] in _CODE_LEVELS
 
 
-def _code_condition(code: str, text: str | None) -> Condition:
+def _code_condition(code: str, text: str | None, placement: bool = False) -> Condition:
     def made(kind: ConditionKind, *options: str) -> Condition:
         value = ConditionValue(options=list(options))
         return Condition(kind=kind, value=value, clause_id=f"k{code}", source="structured")
@@ -1161,7 +1162,11 @@ def _code_condition(code: str, text: str | None) -> Condition:
             return made(K.qualification, "education", level, "any")
         listed = _CODE_PROGRAMS.fullmatch(meaning)
         names = re.split(r", ?| veya | veyahut | ya da ", listed["list"]) if listed else []
-        return made(K.qualification, "education", level, *names)
+        if not placement:
+            return made(K.qualification, "education", level, *names)
+        # A placement table is compared by programme, and names it as written.
+        written = {fold(n): n for n in programmes_in(text or "")}
+        return made(K.qualification, "placement", level, *[written.get(n, n) for n in names])
     if found := _CODE_GENDER.fullmatch(meaning):
         return made(K.gender, "male" if found[1] == "erkek" else "female")
     if found := _CODE_LICENCE.fullmatch(meaning):
@@ -1176,7 +1181,8 @@ def _code_condition(code: str, text: str | None) -> Condition:
 def _code_conditions(job: Job, position: Position) -> list[Condition]:
     texts = {c.id: c.text for c in position.clauses}
     codes = list(dict.fromkeys(position.codes))
-    found = [_code_condition(code, texts.get(f"k{code}")) for code in codes]
+    placement = job.source == SourceName.osym
+    found = [_code_condition(code, texts.get(f"k{code}"), placement) for code in codes]
     if job.source != SourceName.osym:
         return found
 
@@ -1520,7 +1526,7 @@ def _check_code_fact(
         held = (" ".join(fold(c).split()).rstrip(".") for c in profile.certificates)
         if any(_GUARD_CARD.fullmatch(c) for c in held):
             return _MET, f"Nitelik kodu {code}: belgelerinizde özel güvenlik kimlik kartı var."
-    if tag != "education":
+    if tag not in ("education", "placement"):
         return _UNKNOWN, open_reason
     level, *programs = rest
     need = _ORDER.index(EducationLevel(level))
@@ -1533,8 +1539,16 @@ def _check_code_fact(
         above = EducationLevel(level) == EducationLevel.lisans and _ORDER.index(e.level) > need
         if programs == ["any"] and (e.level.value == level or above):
             return _MET, f"Nitelik kodu {code} için öğreniminiz yeterli."
-        if e.level.value == level and e.department and fold(e.department) in programs:
-            return _MET, f"Nitelik kodu {code} bölümünüzü ({e.department}) sayıyor."
+        if e.level.value != level or not e.department:
+            continue
+        counted = f"Nitelik kodu {code} bölümünüzü ({e.department}) sayıyor."
+        if fold(e.department) in map(fold, programs):
+            return _MET, counted
+        key = programme_key(e.department)
+        if tag == "placement" and (near := [p for p in programs if programme_key(p) == key]):
+            # "… Teknikleri" is how diplomas are written; prefer it over a bare spelling.
+            name = max(near, key=len)
+            return _MET, f"{counted} {CHECK_NAME} “{name}” olduğunu kontrol edin."
     # Names are written differently, so a missing one leaves the code open.
     named = [e.department for e in own if e.level.value == level and e.department]
     if named and programs and programs != ["any"]:

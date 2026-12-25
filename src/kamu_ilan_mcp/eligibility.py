@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 
 from .conditions import (
+    CHECK_NAME,
     INFORMATION,
     LEVEL_NAMES,
     MAX_SENTENCE,
@@ -633,10 +634,12 @@ def final_status(
     if profile.kpss_none:  # they have told us: there is nothing to add
         missing = [name for name in missing if name != "kpss"]
     warning = _unarmed_card(job, position, profile)
+    names = [c.reason for c in checks if c.verdict == Verdict.met and CHECK_NAME in c.reason]
 
     def result(status: Status, by: str, reasons: list[str]) -> Eligibility:
-        if warning and status != Status.not_eligible:
-            reasons = [warning, *reasons]
+        if status != Status.not_eligible:
+            said = [r for r in names if r not in reasons]
+            reasons = [*([warning] if warning else []), *said, *reasons]
         return Eligibility.model_validate(
             {
                 "status": status,

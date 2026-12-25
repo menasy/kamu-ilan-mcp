@@ -2,7 +2,7 @@ from datetime import date, datetime
 
 import pytest
 
-from kamu_ilan_mcp.conditions import check, extract
+from kamu_ilan_mcp.conditions import check, code_of, extract
 from kamu_ilan_mcp.eligibility import (
     GUIDE_NOTES,
     clauses_to_review,
@@ -15,9 +15,11 @@ from kamu_ilan_mcp.eligibility import (
     unlisted_department,
     with_codes,
 )
+from kamu_ilan_mcp.explain import codes_fit, fit_line
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     Check,
+    Clause,
     ClauseReview,
     CodeBook,
     Condition,
@@ -1277,3 +1279,93 @@ def test_other_academic_wording_is_no_faculty_post(store, title):
 @pytest.mark.parametrize("title", _FACULTY)
 def test_a_faculty_post_stays_open_from_a_bachelors_degree(store, title):
     assert _post(store, title, EducationLevel.lisans).status != Status.not_eligible
+
+
+# --- One comparison of programme names ---------------------------------------
+
+
+def _placement_row(source: SourceName, department: str) -> tuple[Job, Position, Profile]:
+    code = "3037"
+    text = (
+        "Nitelik kodu 3037: Radyoloji, Tıbbi Görüntüleme Teknikleri önlisans programlarının "
+        "birinden mezun olmak."
+    )
+    position = Position(
+        id=f"{source.value}:1#202012285",
+        title="SAĞLIK TEKNİKERİ",
+        codes=[code],
+        clauses=[Clause(id=f"k{code}", text=text)],
+        structured=PositionDetails(education=EducationLevel.onlisans),
+    )
+    job = Job(
+        id=f"{source.value}:1",
+        source=source,
+        source_key="1",
+        institution="SAĞLIK BAKANLIĞI",
+        title="Alım",
+        official_url="https://osym.gov.tr/",
+        positions=[position],
+    )
+    profile = Profile(
+        educations=[Education(level=EducationLevel.onlisans, department=department)],
+        kpss=[Kpss(type="P93", score=76.5)],
+    )
+    return job, position, profile
+
+
+def _code_check(job: Job, position: Position, profile: Profile):
+    checks = check(extract(job, position), profile, datetime(2026, 12, 24, tzinfo=ISTANBUL))
+    return checks, next(c for c in checks if code_of(c.condition) == "3037")
+
+
+@pytest.mark.parametrize(
+    "department", ["Tıbbi Görüntüleme", "tıbbi görüntüleme teknikerliği", "Tibbi Goruntuleme"]
+)
+def test_a_placement_code_is_met_by_the_programme_without_its_ending(department):
+    job, position, profile = _placement_row(SourceName.osym, department)
+    checks, found = _code_check(job, position, profile)
+    assert found.verdict == Verdict.met
+    note = "Diplomanızdaki program adının “Tıbbi Görüntüleme Teknikleri” olduğunu kontrol edin."
+    assert note in found.reason
+    assert not unlisted_department(checks)
+    result = final_status(job, position, profile, checks, None)
+    assert result.status == Status.maybe
+    assert any(note in r for r in result.reasons)
+
+
+def test_the_exact_programme_name_needs_no_note():
+    job, position, profile = _placement_row(SourceName.osym, "Tıbbi Görüntüleme Teknikleri")
+    _, found = _code_check(job, position, profile)
+    assert found.verdict == Verdict.met and "kontrol edin" not in found.reason
+
+
+@pytest.mark.parametrize(
+    "source, department",
+    [
+        (SourceName.sbb, "Tıbbi Görüntüleme"),
+        (SourceName.osym, "Tıbbi Laboratuvar"),
+        (SourceName.osym, "Görüntüleme"),
+    ],
+)
+def test_other_ads_and_other_programmes_keep_the_strict_comparison(source, department):
+    job, position, profile = _placement_row(source, department)
+    _, found = _code_check(job, position, profile)
+    assert found.verdict == Verdict.unknown
+
+
+def test_explaining_a_code_says_which_name_to_check():
+    _, _, profile = _placement_row(SourceName.osym, "Tıbbi Görüntüleme")
+    book = CodeBook(
+        round="KPSS-2026/2",
+        codes={
+            "3037": QualificationCode(
+                code="3037",
+                text="Radyoloji, Tıbbi Görüntüleme Teknikleri önlisans programlarının birinden "
+                "mezun olmak.",
+                level="onlisans",
+            )
+        },
+    )
+    fit = codes_fit(["3037"], book, profile, datetime(2026, 12, 24, tzinfo=ISTANBUL))
+    assert fit.met == ["3037"]
+    assert "kontrol edin" in fit_line(fit)

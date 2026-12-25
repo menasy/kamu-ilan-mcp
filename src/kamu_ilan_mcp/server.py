@@ -797,6 +797,8 @@ def _explain_code(
         found = codes_fit([code], book, profile, now)
         verdict = Verdict.met if found.met else Verdict.not_met if found.failed else None
         fit = _FIT_WORDS.get(verdict) if verdict else None
+        if fit and (note := found.reasons.get(code)) and verdict == Verdict.met:
+            fit = f"{fit} ({short(note, 200)})"
         if fit is None:
             reason = found.reasons.get(code) or "profildeki bilgiden anlaşılmıyor"
             fit = f"belli değil: {short(without_quote(reason), 160)}"

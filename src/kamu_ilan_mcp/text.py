@@ -174,3 +174,26 @@ def parse_day_range(s: str, published: date) -> tuple[date, date] | None:
     if end is not None and end < start:
         end = _day(start.year + 1, _MONTHS[last_month], int(last_day))
     return None if end is None else (start, end)
+
+
+# Lists write one programme with and without these; the family before them is the same.
+_SAME_PROGRAMME = re.compile(
+    r" (?:teknikerligi|teknikleri|teknolojisi|teknolojileri|programi|bolumu)$"
+)
+_PROGRAMMES = re.compile(r"(.*?) (?:[öo]n ?lisans|lisans) program", re.IGNORECASE)
+
+
+def programme_key(name: str) -> str:
+    """The one comparison of programme names: equal keys are one programme."""
+    found = fold(name).replace("laboratuar", "laboratuvar")
+    while (shorter := _SAME_PROGRAMME.sub("", found)) != found:
+        found = shorter
+    return found
+
+
+def programmes_in(text: str) -> list[str]:
+    """The programmes a code's text names, as written."""
+    found = _PROGRAMMES.match(re.sub(r"^Nitelik kodu \d+: ", "", text))
+    if not found or fold(found[1]).startswith("herhangi"):
+        return []
+    return re.split(r", ?| veya | veyahut | ya da ", found[1])

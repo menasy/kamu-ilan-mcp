@@ -65,7 +65,7 @@ from .models import (
 from .notices import notice_kind
 from .sanitize import safe_id, safe_link, short
 from .store import Store
-from .text import fold
+from .text import fold, programme_key
 
 Section = Literal["main", "nationwide", "unknown_place", "open_to_all", "unknown_deadline"]
 
@@ -494,11 +494,13 @@ def _fit(judged: _Judged, goal: Goal, profile: Profile) -> tuple[bool, bool, boo
     position = judged.candidate.position
     choice = _choice(goal, profile)
     own = [e for n, e in enumerate(profile.educations) if choice is None or n in choice]
-    wanted = [fold(e.department) for e in own if e.department]
-    wanted += [
-        fold(v) for f in goal.filters if f.active and f.field == "department" for v in f.values
-    ]
-    listed = any(w in fold(d) for w in wanted for d in position.structured.departments)
+    wanted = [e.department for e in own if e.department]
+    wanted += [v for f in goal.filters if f.active and f.field == "department" for v in f.values]
+    listed = any(
+        fold(w) in fold(d) or programme_key(w) == programme_key(d)
+        for w in wanted
+        for d in position.structured.departments
+    )
     types = set(position.structured.kpss_types)
     have = {k.type for k in profile.kpss}
     other = judged.other_score is not None or bool(types and have and not types & have)

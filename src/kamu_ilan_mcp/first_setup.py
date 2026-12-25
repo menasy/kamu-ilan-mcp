@@ -28,12 +28,11 @@ from mcp_types import (
 )
 from pydantic import BaseModel
 
-from .filters import programmes_in
 from .models import CodeBook, Goal, Profile, refuse_national_id
 from .render import describe_filter, describe_profile
 from .sanitize import short, undelimited
 from .store import Store
-from .text import fold
+from .text import fold, programmes_in
 
 log = logging.getLogger(__name__)
 
