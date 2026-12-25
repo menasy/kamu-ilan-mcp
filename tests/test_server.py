@@ -37,6 +37,7 @@ pytestmark = pytest.mark.anyio
 NOW = datetime(2026, 12, 24, 12, 0, tzinfo=ISTANBUL)
 
 TOOLS = {
+    "kamu_setup",
     "kamu_list_filter_options",
     "kamu_get_profile",
     "kamu_update_profile",
@@ -145,7 +146,7 @@ async def test_exact_tools_prompts_and_instructions(ctx):
         prompts = (await client.list_prompts()).prompts
         instructions = client.instructions
     assert {t.name for t in tools} == TOOLS
-    assert len(tools) == 14
+    assert len(tools) == 15
     assert {p.name for p in prompts} == {"ilk_kurulum", "gunluk_ozet"}
     assert instructions and len(instructions) < 2500
     for tool in tools:
@@ -159,10 +160,10 @@ async def test_exact_tools_prompts_and_instructions(ctx):
         ), tool.name
 
 
-async def test_empty_profile_returns_first_questions(ctx):
+async def test_an_empty_profile_asks_for_the_setup(ctx):
     async with Client(ctx.server) as client:
         result = await call(client, "kamu_get_profile")
-    assert "Doğum tarihiniz" in text_of(result)
+    assert "kamu_setup" in text_of(result)
     assert result.structured_content["empty"] is True
 
 
@@ -901,7 +902,7 @@ async def test_the_tool_list_stays_short_and_explains_the_new_steps(ctx):
     dumped = [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in tools.values()]
     size = len(json.dumps(dumped, ensure_ascii=False, separators=(",", ":")))
     assert len(instructions) < 2500
-    assert size < 17_600
+    assert size <= 18_000
     assert "goal_id" in instructions
     assert "goal_id" in tools["kamu_get_job"].description
     assert "goal_id" in tools["kamu_save_review"].description
