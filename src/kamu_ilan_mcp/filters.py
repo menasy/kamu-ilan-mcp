@@ -788,6 +788,25 @@ def _codes_in(values: list[str]) -> list[str]:
     ]
 
 
+_ANY_END = r"(?: \w+){0,3}? (?:program|bolum)\w*(?: birinden)? mezun"
+# What an ad writes when it takes every programme of a level.
+_ANY_PROGRAMME = {
+    "ortaogretim": (
+        EducationLevel.lise,
+        re.compile(r"herhangi bir (?:alan|bolum)\w*(?: ve dallarindan)? mezun"),
+    ),
+    "onlisans": (
+        EducationLevel.onlisans,
+        re.compile(r"herhangi bir on ?lisans" + _ANY_END),
+    ),
+    "lisans": (EducationLevel.lisans, re.compile(r"herhangi bir lisans" + _ANY_END)),
+}
+_NAMED_PROGRAMME = re.compile(
+    r"(?:programindan|programlarindan|programlarinin|programi|bolumunden|bolumlerinden"
+    r"|bolumlerinin|bolumu|alanindan|alanlarindan)\b[^.;:]{0,200}?\bmezun"
+)
+
+
 def _equivalent(view: _View, code: str) -> str | None:
     """The requirement a listing without codes states that means exactly this code."""
     meaning = view.book.codes.get(code) if view.book else None
@@ -803,13 +822,23 @@ def _equivalent(view: _View, code: str) -> str | None:
     if found := re.fullmatch(r"([a-z0-9]{1,3}) sinifi surucu belgesi sahibi olmak\.?", text):
         have = view.position.structured.licences or view.options(ConditionKind.licence)
         return meaning.text if [upper(x) for x in have] == [upper(found[1])] else None
-    if "herhangi bir" in text and meaning.level in ("onlisans", "lisans"):
+    if "herhangi bir" in text and meaning.level in _ANY_PROGRAMME:
+        level, sentence = _ANY_PROGRAMME[meaning.level]
         stated = view.position.structured.education
-        levels = [stated] if stated else []
-        levels = levels or [x for c in view.of(ConditionKind.education) for x in c.value.levels]
-        anyone = not view.of(ConditionKind.department) and not view.position.structured.departments
-        return meaning.text if anyone and [x.value for x in levels] == [meaning.level] else None
+        if stated and stated != level:
+            return None
+        return meaning.text if _says_any_programme(view, sentence) else None
     return None
+
+
+def _says_any_programme(view: _View, sentence: re.Pattern[str]) -> bool:
+    """Only the ad's own words: an empty department list does not mean any department."""
+    if view.of(ConditionKind.department) or view.position.structured.departments:
+        return False
+    # A row without its own wording is read from the announcement, as a whole.
+    said = fold(view.position.text or view.job.text)
+    rest, found = sentence.subn(" ", said)
+    return bool(found) and not _NAMED_PROGRAMME.search(rest)
 
 
 def _code(view: _View, f: Filter) -> Match:

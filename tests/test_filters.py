@@ -952,3 +952,61 @@ def test_a_code_with_a_single_programme_names_it():
     text = "Nitelik kodu 3249: Elektrik önlisans programından mezun olmak."
     c = row("TEKNİSYEN", codes=[("3249", text)])
     assert outcome(c, "occupation", "Elektrik Teknikeri") == "match"
+
+
+# --- "Any programme" is only what the ad says --------------------------------
+
+
+def _any_book() -> CodeBook:
+    rows = {
+        "2001": ("Ortaöğretim Kurumlarının herhangi bir alanından mezun olmak.", "ortaogretim"),
+        "3001": ("Herhangi bir önlisans programından mezun olmak.", "onlisans"),
+        "4001": ("Herhangi bir lisans programından mezun olmak.", "lisans"),
+    }
+    return CodeBook(
+        round="KPSS-2026/2",
+        codes={c: QualificationCode(code=c, text=t, level=v) for c, (t, v) in rows.items()},
+    )
+
+
+def _listing(text: str, level: str) -> Candidate:
+    return candidate(details=PositionDetails(education=EducationLevel(level)), text=text)
+
+
+@pytest.mark.parametrize(
+    "wanted, level, text",
+    [
+        ("3001", "onlisans", "a) Herhangi bir ön lisans programından mezun olmak,"),
+        ("3001", "onlisans", "-Herhangi bir ön lisans programlarının birinden\nmezun olmak"),
+        ("4001", "lisans", "Herhangi bir lisans programından mezun olmak."),
+        (
+            "2001",
+            "lise",
+            "Ortaöğretim kurumlarının (lise ve dengi) herhangi bir alanından mezun olmak.",
+        ),
+    ],
+)
+def test_the_ads_own_any_programme_sentence_answers_the_code(wanted, level, text):
+    c = _listing(text, level)
+    assert code(c, [wanted], book=_any_book()) == "match"
+
+
+@pytest.mark.parametrize(
+    "level, text",
+    [
+        ("onlisans", ""),
+        ("onlisans", "KPSS P93 puanı en az 70 olmak."),
+        ("onlisans", "Güvenlik ve Koruma ön lisans programlarının birinden mezun olmak."),
+        ("onlisans", "Özel Güvenlik ve Koruma ön lisans programından mezun olmak."),
+        (
+            "onlisans",
+            "Herhangi bir ön lisans programından mezun olmak. Büro Yönetimi programından "
+            "mezun olmak.",
+        ),
+        ("onlisans", "Herhangi bir lisans programından mezun olmak."),
+        ("onlisans", "Herhangi bir sebeple görevden çıkarılmamış olmak; lise mezunu olmak."),
+    ],
+)
+def test_knowing_only_the_level_is_not_any_programme(level, text):
+    c = _listing(text, level)
+    assert code(c, ["3001"], book=_any_book()) == "unknown"
