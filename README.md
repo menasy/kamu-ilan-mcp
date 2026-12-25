@@ -138,17 +138,18 @@ uv sync --frozen --no-dev
 
 ## Kullanım
 
-Günlük dille yazmanız yeterlidir. İlk kullanımda "Kurulumu yap" yazın: uygulamanız destekliyorsa kısa
-bir form açılır, desteklemiyorsa sorular sohbette tek listede gelir; her soru isteğe bağlıdır. Formu
-beklemeden kendinizi doğrudan da tanıtabilirsiniz:
+Günlük dille yazmanız yeterlidir. İlk kullanımda program sizi tanımak için birkaç kısa soru sorar;
+uygulamanız destekliyorsa bunlar form olarak açılır. Hiçbir soru zorunlu değildir, bilgilerinizi sonradan
+ekleyip değiştirebilirsiniz.
+
+İsterseniz soruları beklemeden kendinizi tanıtın:
 
 > Ön lisans mezunuyum, bölümüm Bilgisayar Programcılığı. KPSS P93 puanım 78, B sınıfı ehliyetim var.
 > Ankara'da yaşıyorum ama Eskişehir'de de çalışabilirim. Bu iki ilde bölümüme uygun kamu ilanlarını
 > arıyorum.
 
-Böyle yazdığınızda asistan kaydedeceği bilgileri gösterir ve onayınızı ister; formu gönderdiğinizde
-bilgiler doğrudan kaydedilir. Sonraki sohbetlerde yeniden yazmanız gerekmez.
-Ardından şunları sorabilirsiniz:
+Bilgileriniz bir kez kaydedilir, sonraki sohbetlerde yeniden yazmanız gerekmez. Ardından şunları
+sorabilirsiniz:
 
 | İstediğiniz | Örnek |
 |---|---|
@@ -158,6 +159,7 @@ Ardından şunları sorabilirsiniz:
 | Kalıcı değişiklik | "Artık Eskişehir'e bakma." |
 | İkinci bir arama eklemek | "Ankara'daki büro personeli ilanlarını da ayrıca takip etmek istiyorum." |
 | Başvuruyu kaydetmek | "Bu ilana başvurdum, listeme ekle." |
+| Bilgi eklemek | "Ehliyetime C sınıfını da ekle." |
 | Yenilikleri görmek | "Son baktığımdan beri ne değişti?" |
 
 Program kendiliğinden bildirim göndermez; yenilikleri siz sorduğunuzda gösterir.
