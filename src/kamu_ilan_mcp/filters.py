@@ -43,6 +43,7 @@ from .models import (
     CodeBook,
     Condition,
     ConditionKind,
+    EducationLevel,
     Filter,
     FilterResult,
     Goal,
@@ -434,14 +435,18 @@ def _same_programme(wanted: Sequence[str], names: Sequence[str]) -> bool:
     return any(_programme(name) in asked for name in names)
 
 
+def closest_programmes(wanted: str, names: Sequence[str]) -> list[str]:
+    known = {_programme(name): name for name in names}
+    return [known[c] for c in get_close_matches(_programme(wanted), list(known), n=3, cutoff=0.7)]
+
+
 def unknown_programme(wanted: str, names: Sequence[str]) -> str | None:
     """Said when no programme is called ``wanted``: the closest names there are."""
     have = fold(wanted)
     if any(have in fold(name) or _programme(name) == _programme(wanted) for name in names):
         return None
-    known = {_programme(name): name for name in names}
-    close = get_close_matches(_programme(wanted), list(known), n=3, cutoff=0.7)
-    nearest = f" En yakın resmî adlar: {', '.join(known[c] for c in close)}." if close else ""
+    close = closest_programmes(wanted, names)
+    nearest = f" En yakın resmî adlar: {', '.join(close)}." if close else ""
     return (
         f"“{short(wanted, 60)}” adlı bir program açık ilanlarda ve kod listesinde yok.{nearest} "
         "Bu bir meslek adıysa mezun olunan programın adıyla yeniden arayın."
@@ -536,13 +541,14 @@ def _code_department(view: _View, wanted: list[str]) -> Match:
     texts = {c.id: c.text for c in view.position.clauses}
     codes = [code for code in view.position.codes if education_code(code)]
     written = [fold(texts.get(f"k{code}", "")) for code in codes]
-    if any(w in text for w in wanted for text in written):
-        return "match"
-    if _same_programme(wanted, row_programmes(view)):
-        return "match"
+    level = view.position.structured.education
+    apart = bool(view.levels and level and level.value not in view.levels)
+    named = any(w in text for w in wanted for text in written)
+    if named or _same_programme(wanted, row_programmes(view)):
+        # A lise "alan" that shares a word with a degree is not that degree.
+        return "no_match" if apart and level == EducationLevel.lise else "match"
     if any("herhangi bir" in text for text in written):
-        level = view.position.structured.education
-        if view.levels and level and level.value not in view.levels:
+        if apart:
             return "no_match"
         view.note = "Bu kadro herhangi bir programdan mezunlara açık."
         return "match"
@@ -1120,6 +1126,21 @@ _OPTIONS: dict[str, Callable[[_View], Iterable[str]]] = {
 }
 
 _CLOSE_ENOUGH = 0.6
+
+
+def only_any_programme(job: Job, position: Position, wanted: Sequence[str]) -> bool:
+    """A row open to any programme that names none of ``wanted``."""
+    if not position.codes:
+        return False
+    view = _View(job, position)
+    open_to_all = any(
+        education_code(c.id.removeprefix("k")) and "herhangi bir" in fold(c.text)
+        for c in position.clauses
+    )
+    asked = [fold(w) for w in wanted]
+    names = row_programmes(view)
+    named = any(w in fold(n) for w in asked for n in names) or _same_programme(asked, names)
+    return open_to_all and not named
 
 
 def known_programmes(positions: Sequence[Position], book: CodeBook | None) -> list[str]:

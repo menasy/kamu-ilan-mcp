@@ -813,6 +813,8 @@ class SearchResult(BaseModel):
     missing_profile_counts: dict[str, int] = Field(default_factory=dict)
     unreadable_count: int = 0  # announcements skipped because reading them failed
     warnings: list[str] = Field(default_factory=list)  # Turkish, user-visible
+    # For an occupation no open row has; also among the warnings.
+    occupation_advice: list[str] = Field(default_factory=list)
     code_rows: int = 0  # positions with codes in the whole section
     full_code_rows: int = 0
     unlisted_rows: int = 0  # department in no list of the row's codes

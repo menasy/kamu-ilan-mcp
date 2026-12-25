@@ -436,3 +436,9 @@ async def test_the_list_shows_saved_answers_and_marks_the_missing_ones(ctx):
 async def test_the_list_for_an_empty_profile_has_no_marks(ctx):
     result = await setup(ctx, "legacy", None)
     assert "eksik" not in text_of(result) and "kayıtlı:" not in text_of(result)
+
+
+async def test_a_goal_from_the_form_that_finds_nothing_says_so(ctx):
+    ctx.add("a", "1. Lise mezunu olmak.")
+    result = await setup(ctx, "legacy", Person(content={"job": "röntgen teknikeri"}))
+    assert "“röntgen teknikeri” adıyla kadro yok" in text_of(result)

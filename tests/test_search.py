@@ -699,3 +699,82 @@ def test_an_unknown_programme_name_is_answered_with_the_closest_ones(store):
     assert "Tıbbi Görüntüleme Teknikleri" in line and "programın adıyla" in line
     known = search(store, [_department_goal("Tıbbi Görüntüleme")], NOW)
     assert not [w for w in known.warnings if "adlı bir program" in w]
+
+
+# --- An occupation that finds nothing ---------------------------------------------
+
+
+def _occupation_goal(*wanted: str) -> Goal:
+    return Goal(name="İş", filters=[Filter(id="o1", field="occupation", values=list(wanted))])
+
+
+def _imaging(store) -> None:
+    save(
+        store, _table_ad(_row(1, "Sağlık Teknikeri", "onlisans", ["Tıbbi Görüntüleme Teknikleri"]))
+    )
+
+
+def test_an_occupation_with_no_row_offers_the_department(store):
+    person = Profile(
+        educations=[Education(level="onlisans", department="Tıbbi Görüntüleme Teknikleri")]
+    )
+    store.save_profile(person)
+    _imaging(store)
+    result = search(store, [_occupation_goal("röntgen teknikeri")], NOW)
+    (line,) = result.occupation_advice
+    assert line.startswith(
+        "“röntgen teknikeri” adıyla kadro yok; bölümünüz Tıbbi Görüntüleme Teknikleri "
+        "ile 1 ilan çıkıyor."
+    )
+    assert line in result.warnings
+
+
+def test_without_a_department_the_advice_is_the_programme_name(store):
+    _imaging(store)
+    (line,) = search(store, [_occupation_goal("laborant")], NOW).occupation_advice
+    assert "“laborant” adıyla kadro yok" in line and "programın adıyla" in line
+
+
+def test_an_occupation_that_exists_elsewhere_gets_no_advice(store):
+    _imaging(store)
+    goal = _occupation_goal("sağlık teknikeri")
+    goal.filters.append(Filter(id="p", field="province", values=["İzmir"]))
+    assert search(store, [goal], NOW).occupation_advice == []
+    assert search(store, [_occupation_goal("x")], NOW).occupation_advice
+
+
+# --- The person's own department comes before "any programme" ---------------------
+
+
+def test_rows_that_list_the_department_come_before_any_programme_rows(store):
+    store.save_profile(_technician())
+    anyone = _anyone("herkes", "onlisans", "3001")
+    own = _anyone("bolum", "onlisans", "3014")
+    text = "Nitelik kodu 3014: Bilgisayar Programcılığı önlisans programından mezun olmak."
+    extra = Clause(id="k6225", text="Nitelik kodu 6225: Güvenlik kartı sahibi olmak.")
+    own.positions[0] = own.positions[0].model_copy(
+        update={"codes": ["3014", "6225"], "clauses": [Clause(id="k3014", text=text), extra]}
+    )
+    anyone = anyone.model_copy(update={"closes_at": _end(date(2026, 12, 28))})
+    save(store, anyone, own)
+    assert keys(search(store, [_department_goal("Bilgisayar Programcılığı")], NOW)) == [
+        "bolum",
+        "herkes",
+    ]
+
+
+def test_a_lise_row_matching_by_a_word_is_counted_for_an_associate_degree(store):
+    store.save_profile(Profile(educations=[Education(level="onlisans", department="Elektrik")]))
+    job = _anyone("lise", "lise", "2053")
+    text = "Nitelik kodu 2053: Ortaöğretim Kurumlarının Elektrik Alanından mezun olmak."
+    job.positions[0] = job.positions[0].model_copy(
+        update={"clauses": [Clause(id="k2053", text=text)]}
+    )
+    save(store, job)
+    result = search(store, [_department_goal("Elektrik")], NOW)
+    assert keys(result) == []
+    assert [w for w in result.warnings if w.startswith("1 kadro başka öğrenim düzeyin")]
+
+
+def test_no_advice_before_any_job_is_read(store):
+    assert search(store, [_occupation_goal("laborant")], NOW).occupation_advice == []

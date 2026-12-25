@@ -2060,3 +2060,16 @@ async def test_a_word_no_open_job_has_can_still_be_saved(ctx):
     message = result.structured_content["message"]
     assert "bu kelime yok" in message and "kaydedilebilir" in message
     assert "Sayı" not in message
+
+
+async def test_a_goal_saved_with_an_unknown_occupation_says_what_to_do(ctx):
+    ctx.add("a", "1. Lise mezunu olmak.")
+    async with Client(ctx.server) as client:
+        result = await call(
+            client,
+            "kamu_save_goal",
+            name="Laborant",
+            add_filters=[{"field": "occupation", "values": ["laborant"]}],
+        )
+    assert "“laborant” adıyla kadro yok" in text_of(result)
+    assert "adıyla kadro yok" in result.structured_content["description"]

@@ -1274,6 +1274,11 @@ def create_server(
                     f"Hedef bulunamadı: {short(goal_id, 20)}. kamu_get_profile'a bakın."
                 ) from None
         description = describe_goal(goal, book=store.code_book())
+        if any(f.active and f.field == "occupation" and f.effect == "must" for f in goal.filters):
+            now = clock()
+            exclude = {s.name for s in sync.status(now) if not s.enabled}
+            found = search(store, [goal], now, exclude=exclude)
+            description = "\n".join([description, *found.occupation_advice])
         return _result(
             f"Kaydedildi:\n{description}", GoalOut(goal_id=goal.id, description=description)
         )

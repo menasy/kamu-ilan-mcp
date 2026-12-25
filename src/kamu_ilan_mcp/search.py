@@ -23,7 +23,14 @@ from .eligibility import (
     unlisted_department,
 )
 from .explain import position_fit
-from .filters import apply_filters, filter_notes, known_programmes, unknown_programme
+from .filters import (
+    apply_filters,
+    closest_programmes,
+    filter_notes,
+    known_programmes,
+    only_any_programme,
+    unknown_programme,
+)
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
     ISTANBUL,
@@ -534,8 +541,55 @@ def _other_level(
     found = {j.candidate.position.structured.education for j in left}
     levels = ", ".join(sorted(level.value for level in found if level))
     return (
-        f"{len(left)} kadro başka öğrenim düzeyinin “herhangi bir program” kadrosu olduğu için "
-        f"listelenmedi; istenirse education filtresiyle gösterilir (values: {levels})."
+        f"{len(left)} kadro başka öğrenim düzeyinde olduğu için listelenmedi (“herhangi bir "
+        "program” kadrosu ya da adı yalnız kelime olarak benzeyen bölüm); istenirse education "
+        f"filtresiyle gösterilir (values: {levels})."
+    )
+
+
+def _occupation_advice(
+    goal: Goal,
+    profile: Profile,
+    candidates: list[Candidate],
+    judged: dict[str, _Judged],
+    book: CodeBook | None,
+) -> str | None:
+    """Said instead of a bare zero when no open row has the occupation asked for."""
+    asked = [f for f in goal.filters if f.active and f.field == "occupation" and f.effect == "must"]
+    if not asked or not candidates:
+        return None
+    if _passed(apply_filters(goal.model_copy(update={"filters": asked}), candidates, book)):
+        return None
+    said = short(", ".join(v for f in asked for v in f.values), 80)
+    start = f"“{said}” adıyla kadro yok"
+    levels = _choice(goal, profile)
+    departments = [
+        e.department
+        for n, e in enumerate(profile.educations)
+        if e.department and (levels is None or n in levels)
+    ]
+    if not departments:
+        names = known_programmes([c.position for c in candidates], book)
+        near = closest_programmes(asked[0].values[0], names)
+        nearest = f" En yakın resmî program adları: {', '.join(near)}." if near else ""
+        return (
+            f"{start}.{nearest} Bu bir meslek adıysa mezun olunan programın adıyla "
+            "(department filtresi) yeniden arayın."
+        )
+    others = [f for f in goal.filters if f not in asked and f.field != "department"]
+    instead = Filter(id="-", field="department", values=departments)
+    by_department = goal.model_copy(update={"filters": [*others, instead]})
+    found = {
+        judged[c.position.id].job.merged.id
+        for c in apply_filters(by_department, candidates, book).kept
+        if not _hidden(goal, judged[c.position.id])
+    }
+    name = ", ".join(departments)
+    if not found:
+        return f"{start}; bölümünüz {name} ile de bu ölçütlerde ilan çıkmıyor."
+    return (
+        f"{start}; bölümünüz {name} ile {len(found)} ilan çıkıyor. İsterseniz meslek yerine "
+        "department filtresiyle arayın ya da hedefi öyle değiştirin."
     )
 
 
@@ -712,6 +766,18 @@ def _restrictive(
     return best
 
 
+def _any_programme(judged: _Judged, goal: Goal) -> bool:
+    """In a department search: the row is there only because anyone may apply."""
+    wanted = [
+        v
+        for f in goal.filters
+        if f.active and f.field == "department" and f.effect == "must"
+        for v in f.values
+    ]
+    job, position = judged.candidate.job, judged.candidate.position
+    return bool(wanted) and only_any_programme(job, position, wanted)
+
+
 def _sort_key(entry: _Entry, order: str, profile: Profile) -> tuple[Any, ...]:
     closes = closing_moment(entry.job.view.job) or _FAR
     if order == "newest":
@@ -725,7 +791,11 @@ def _sort_key(entry: _Entry, order: str, profile: Profile) -> tuple[Any, ...]:
     levels = {e.level for e in profile.educations}
     above = all(_above(entry.best[p][0], levels) for p in entry.positions)
     unlisted = all(entry.best[p][0].unlisted for p in entry.positions)
+    # Rows of the person's own programme come first, unless they are closed to them.
+    anyone = all(_any_programme(*entry.best[p]) for p in entry.positions)
     return (
+        rank == _STATUS_RANK[Status.not_eligible],
+        anyone,
         rank,
         unlisted,
         above,
@@ -964,10 +1034,14 @@ def search(
         ordered = _take_turns(ordered, active)
 
     def position_order(entry: _Entry) -> list[str]:
-        def key(p: str) -> tuple[int, bool, tuple[bool, bool, bool], bool, int, str]:
+        def key(p: str) -> tuple[bool, bool, int, bool, tuple[bool, bool, bool], bool, int, str]:
             item, goal = entry.best[p]
             fit = _fit(item, goal, profile)
-            return (entry.rank(p), item.unlisted, fit, not item.full, -entry.positions[p], p)
+            rank = entry.rank(p)
+            closed = rank == _STATUS_RANK[Status.not_eligible]
+            anyone = _any_programme(item, goal)
+            hits = -entry.positions[p]
+            return (closed, anyone, rank, item.unlisted, fit, not item.full, hits, p)
 
         return sorted(entry.positions, key=key)
 
@@ -1064,6 +1138,11 @@ def search(
     for _, name, count, _ in warnings:
         unknown[name] = max(count, unknown.get(name, 0))
     syncing = any(s.enabled and s.refreshing and s.last_success is None for s in sources)
+    advice: list[str] = []
+    for goal in active:
+        judged, candidates = by_choice[_choice(goal, profile)]
+        if line := _occupation_advice(goal, profile, candidates, judged, book):
+            advice.append(f"{goal.name}: {line}" if len(active) > 1 else line)
     message = None
     if syncing:
         read = sum(s.total for s in sources)
@@ -1105,7 +1184,9 @@ def search(
         unreadable_count=len(broken),
         unlisted_rows=sum(j.unlisted for j in coded),
         missing_profile_counts=dict(sorted(counts.items(), key=lambda x: (-x[1], x[0]))),
-        warnings=list(dict.fromkeys(unusable))
+        occupation_advice=advice,
+        warnings=advice
+        + list(dict.fromkeys(unusable))
         + _programme_warnings(active, next(iter(by_choice.values()))[1], book)
         + other_levels
         + _filter_warnings(warnings, len(active) > 1),
