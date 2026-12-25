@@ -8,6 +8,7 @@ from datetime import datetime
 
 from .conditions import (
     INFORMATION,
+    LEVEL_NAMES,
     MAX_SENTENCE,
     UNCLEAR,
     UNIVERSAL_KINDS,
@@ -29,6 +30,7 @@ from .models import (
     CodeBook,
     Condition,
     ConditionKind,
+    EducationLevel,
     Eligibility,
     Job,
     Position,
@@ -566,6 +568,29 @@ def _quoted(texts: dict[str, str], clause_id: str | None, reason: str) -> str:
     return reason if text is None else f"{reason} İlandaki cümle: “{text}”"
 
 
+_FACULTY = re.compile(r"\bogretim uye|\bogr\.? ?uye|\bdocent|\bprofesor|\bprof\.")
+# A title that also names other posts, or people who assist one, is not only a faculty post.
+_NOT_FACULTY = re.compile(r"gorevli|disinda|personel|memur|isci|sekreter")
+
+
+def _faculty_post(position: Position, profile: Profile, indexes: list[int] | None) -> str | None:
+    """A faculty post needs a doctorate or a specialty by law, whatever the ad says."""
+    title = fold(position.title)
+    if not _FACULTY.search(title) or _NOT_FACULTY.search(title):
+        return None
+    order = list(EducationLevel)
+    own = [e.level for n, e in enumerate(profile.educations) if indexes is None or n in indexes]
+    if (
+        not own
+        or (top := max(own, key=order.index)) not in order[: order.index(EducationLevel.lisans)]
+    ):
+        return None
+    return (
+        "Öğretim üyeliği kadrosu doktora veya uzmanlık ister; kayıtlı en yüksek öğreniminiz "
+        f"{LEVEL_NAMES[top]}."
+    )
+
+
 def _other_rows(
     position: Position, texts: dict[str, str], answers: dict[str, ClauseReview]
 ) -> set[str]:
@@ -626,6 +651,8 @@ def final_status(
         for c in checks
         if c.verdict == Verdict.not_met
     ]
+    if short_of := _faculty_post(position, profile, education_indexes):
+        rejected.insert(0, short_of)
     if rejected:
         return result(Status.not_eligible, "server", rejected)
 

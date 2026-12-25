@@ -1237,3 +1237,43 @@ def test_an_unknown_answer_gives_the_only_reason_for_its_sentence(store):
     assert not _education_lines(result.eligibility)
     assert not [r for r in reasons if "KPSS şartı olabilecek" in r]
     assert [r for r in reasons if _BOTH in r] == [f"gerekçe İlandaki cümle: “{_BOTH}”"]
+
+
+# --- Faculty posts ---------------------------------------------------------------
+
+_FACULTY = ["39 ÖĞRETİM ÜYESİ ALACAK", "Doçent", "Profesör", "Dr. Öğr. Üyesi", "Prof. Dr."]
+
+
+def _post(store, title, level):
+    job = make("x", parent="Başvurular şahsen yapılır.", source=SourceName.sbb)
+    job = job.model_copy(
+        update={"positions": [job.positions[0].model_copy(update={"title": title})]}
+    )
+    profile = Profile(educations=[Education(level=level)])
+    return status_of(store, job, profile)
+
+
+@pytest.mark.parametrize("title", _FACULTY)
+@pytest.mark.parametrize("level", [EducationLevel.lise, EducationLevel.onlisans])
+def test_a_faculty_post_is_not_for_an_associate_degree_or_less(store, title, level):
+    found = _post(store, title, level)
+    assert found.status == Status.not_eligible
+    assert "doktora" in found.reasons[0]
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Öğretim Görevlisi",
+        "Öğretim Üyesi Dışındaki Öğretim Elemanı",
+        "Profesör Sekreteri",
+        "Büro Personeli",
+    ],
+)
+def test_other_academic_wording_is_no_faculty_post(store, title):
+    assert _post(store, title, EducationLevel.onlisans).status != Status.not_eligible
+
+
+@pytest.mark.parametrize("title", _FACULTY)
+def test_a_faculty_post_stays_open_from_a_bachelors_degree(store, title):
+    assert _post(store, title, EducationLevel.lisans).status != Status.not_eligible
