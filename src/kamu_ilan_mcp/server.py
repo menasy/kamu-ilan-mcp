@@ -640,9 +640,26 @@ def _apply_patch(profile: Profile, patch: ProfilePatch, today: date) -> Profile:
             data[name] = empty[name]
         else:
             data[name] = patch.model_dump(include={name})[name]
+            if name == "educations":
+                _keep_faculties(value, data[name], profile.educations)
         if name == "kpss":  # an empty list says there is no score; null only forgets
             data["kpss_none"] = value == []
     return Profile.model_validate(data)
+
+
+def _keep_faculties(
+    given: list[Education], data: list[dict[str, Any]], saved: list[Education]
+) -> None:
+    """A diploma sent again without its faculty keeps the one saved for it."""
+
+    def about(e: Education) -> tuple[str, str]:
+        return e.level.value, fold(e.department or "")
+
+    for new, row in zip(given, data, strict=True):
+        if "faculty" not in new.model_fields_set:
+            held = next((e.faculty for e in saved if about(e) == about(new)), None)
+            if held:
+                row["faculty"] = held
 
 
 def _change_line(name: str, before: Any, after: Any) -> str:
@@ -1215,6 +1232,11 @@ def create_server(
             if before.get(name) != after.get(name)
         ]
         notes = []
+        if new.gender == "female" and old.gender != "female" and new.military_status:
+            notes.append(
+                "Kayıtlı askerlik durumunuz duruyor; kadın adaylarda dikkate alınmaz. "
+                "Silinsin isterseniz söyleyin."
+            )
         if changes.codes or changes.codes_not_met:
             notes += _code_warnings(new, store.code_book())
         if old.educations != new.educations:
@@ -1314,15 +1336,17 @@ def create_server(
 
     @server.tool(
         name="kamu_save_goal",
-        description="Create a job goal (no goal_id) or change one; filters not named stay as "
-        "they are. Filter fields: province, district, institution, institution_type, "
-        "occupation (e.g. temizlik), department, education, job_type (surekli_isci, "
-        "gecici_isci, sozlesmeli, memur, akademik), kpss_type (P3, P93, P94), kpss_min, "
-        "kpss_required (evet/yok), count, published, deadline, application_method, residence, "
-        "age, gender, licence, experience, language, ales, military, duration (daimi/gecici), "
-        "quota_type, status (Uygun, Uygun olabilir, Uygun değil), source, text (any word), "
-        "code (nitelik kodu), osym_code (a row's 9-digit code). Values are OR, filters AND, "
-        "group joins filters with OR; effect must/prefer/exclude. active=false pauses it.",
+        description=(
+            "Create a job goal (no goal_id) or change one; other filters stay. Filter fields: "
+            "province, district, institution, institution_type, "
+            "occupation (e.g. temizlik), department, education, job_type (surekli_isci, "
+            "gecici_isci, sozlesmeli, memur, akademik), kpss_type (P3, P93, P94), kpss_min, "
+            "kpss_required (evet/yok), count, published, deadline, application_method, residence, "
+            "age, gender, licence, experience, language, ales, military, duration (daimi/gecici), "
+            "quota_type, status (Uygun, Uygun olabilir, Uygun değil), source, text (any word), "
+            "code (nitelik kodu), osym_code (a row's 9-digit code). Values are OR, filters AND, "
+            "group joins filters with OR; effect must/prefer/exclude. active=false pauses it."
+        ),
         **_hints("İş hedefini kaydet", read=False, destructive=True, idempotent=False),
     )
     async def kamu_save_goal(
@@ -1369,7 +1393,7 @@ def create_server(
 
     @server.tool(
         name="kamu_delete_goal",
-        description="Delete one job goal. To only pause it use kamu_save_goal active=false.",
+        description="Delete one job goal; to pause it, kamu_save_goal active=false.",
         **_hints("İş hedefini sil", read=False, destructive=True, idempotent=False),
     )
     async def kamu_delete_goal(goal_id: _Id) -> Annotated[CallToolResult, GoalOut]:
@@ -1423,7 +1447,7 @@ def create_server(
 
     @server.tool(
         name="kamu_delete_my_data",
-        description="Delete everything saved about the user, in two steps: call without arguments "
+        description="Delete all saved user data in two steps: call without arguments "
         "(it only counts and returns a code), ask the user, and only after their yes "
         "call with confirm=true and that code.",
         **_hints("Verilerimi sil", read=False, destructive=True, idempotent=False),
@@ -1497,7 +1521,7 @@ def create_server(
 
     @server.tool(
         name="kamu_list_filter_options",
-        description="Values open jobs really have for a filter field, with job counts. "
+        description="Values open jobs have for a filter field, with counts. "
         "query finds close department or institution spellings.",
         **_hints("Filtre seçenekleri", read=True),
     )
@@ -1603,8 +1627,8 @@ def create_server(
         description="Search open jobs with the saved profile and active goals. filters (fields "
         "of kamu_save_goal) apply to this search only and replace a goal's filters of the same "
         "field and effect, or widen them with add_to_saved; empty values drop the field. "
-        "ignore_saved_goals=true for a one-off question. section lists the jobs counted apart. "
-        "job_id lists one announcement's positions. To continue, kamu_mark_seen what you showed, "
+        "ignore_saved_goals=true for a one-off question. section lists jobs counted apart. "
+        "job_id lists one ad's positions. To continue, kamu_mark_seen what you showed, "
         "then only_new=true; offset is for browsing. include_unknown=true keeps positions "
         "silent on a field.",
         **_hints("İlan ara", read=True),
@@ -1707,8 +1731,8 @@ def create_server(
     @server.tool(
         name="kamu_explain_codes",
         description="Official meaning of ÖSYM nitelik codes and whether the profile meets them. "
-        "positions are table rows you read from a PDF; each gets a verdict. round (2026/2) only "
-        "if the list names another round. Show the echoed codes so the user can compare.",
+        "positions: table rows read from a PDF, each gets a verdict. round (2026/2) only if the"
+        " list names another. Show the echoed codes to compare.",
         **_hints("Nitelik kodlarını açıkla", read=True),
     )
     async def kamu_explain_codes(
@@ -1903,8 +1927,8 @@ def create_server(
     @server.tool(
         name="kamu_get_job",
         description="Numbered condition sentences of 1-5 position ids from kamu_search_jobs. "
-        "answer_ids: what each position still needs in kamu_save_review. Long text comes "
-        "in pages: repeat with offset=next_offset until none, then save. include_all_text also "
+        "answer_ids: what each position still needs in kamu_save_review. Long text is paged: "
+        "repeat with offset=next_offset until none, then save. include_all_text also "
         "shows sentences that need no answer. goal_id judges with that goal's diplomas.",
         **_hints("İlanı getir", read=True, open_world=True),
     )
@@ -2120,8 +2144,10 @@ def create_server(
 
     @server.tool(
         name="kamu_list_tracked",
-        description="Tracked jobs by deadline, with moved deadlines and cancellations. Each "
-        "change is reported once, so tell the user.",
+        description=(
+            "Tracked jobs by deadline, with moved deadlines and cancellations. Changes are reported"
+            " once; tell the user."
+        ),
         **_hints("Takip listesi", read=False, idempotent=False),
     )
     async def kamu_list_tracked() -> Annotated[CallToolResult, TrackedOut]:
@@ -2155,8 +2181,10 @@ def create_server(
 
     @server.tool(
         name="kamu_mark_seen",
-        description="Mark jobs as seen (position or job ids) so that only_new leaves them out. "
-        "Pass only ids that appear in your reply to the user.",
+        description=(
+            "Mark position or job ids as seen, for only_new. Pass only ids that appear in your "
+            "reply."
+        ),
         **_hints("Görüldü say", read=False),
     )
     async def kamu_mark_seen(
@@ -2188,7 +2216,7 @@ def create_server(
 
     @server.tool(
         name="kamu_source_status",
-        description="Last successful update, errors and unread count of each source.",
+        description="Each source's last update, errors and unread count.",
         **_hints("Kaynak durumu", read=True),
     )
     async def kamu_source_status() -> Annotated[CallToolResult, SourcesOut]:
@@ -2246,8 +2274,10 @@ def create_server(
 
     @server.tool(
         name="kamu_setup",
-        description="First-use form (saved on submit) or the questions to ask in chat. For an "
-        "empty profile unless the user already told about themselves, or to redo it.",
+        description=(
+            "First-use form (saved on submit) or chat questions. For an empty profile unless the "
+            "user already told about themselves, or to redo it."
+        ),
         **_hints("İlk kurulum", read=False, destructive=True, idempotent=False),
     )
     async def kamu_setup(ctx: Context) -> Annotated[CallToolResult, SetupOut] | InputRequiredResult:

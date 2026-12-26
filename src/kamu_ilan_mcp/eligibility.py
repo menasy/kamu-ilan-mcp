@@ -255,7 +255,9 @@ def _post_named(heading: str) -> str:
     return re.sub(r"^[0-9ivx]+\s*[-.)]\s*", "", bare_sentence(heading))
 
 
-def clauses_to_review(job: Job, position: Position, checks: list[Check]) -> ReviewClauses:
+def clauses_to_review(
+    job: Job, position: Position, checks: list[Check], *, female: bool = False
+) -> ReviewClauses:
     # An open server check needs its clause answered, wherever the sentence is.
     open_ids = {c.condition.clause_id for c in checks if c.verdict == Verdict.unknown}
     elsewhere = _reviewed_elsewhere(job, position) - open_ids
@@ -277,6 +279,10 @@ def clauses_to_review(job: Job, position: Position, checks: list[Check]) -> Revi
         else:
             continue
         shared.elsewhere.remove(clause)
+    if female:  # military duty asks nothing of them: nothing of it is left to read
+        for found in (shared, own):
+            found.procedural += [c for c in found.review if _military_only(c.text)]
+            found.review = [c for c in found.review if not _military_only(c.text)]
     return ReviewClauses(
         review=shared.review + own.review,
         procedural=shared.procedural + own.procedural,
@@ -284,6 +290,17 @@ def clauses_to_review(job: Job, position: Position, checks: list[Check]) -> Revi
         elsewhere=shared.elsewhere,
         required_actions=shared.required_actions + own.required_actions,
     )
+
+
+_ALSO_ASKS = re.compile(
+    r"mezun|diploma|yasini|yasindan|kpss|tecrube|deneyim|sertifika|ehliyet|surucu|saglik"
+    r"|sabika|mahkum|ikamet|boy\b|kilo|yabanci dil"
+)
+
+
+def _military_only(text: str) -> bool:
+    sentences = sentences_of(text)
+    return bool(sentences) and all("asker" in s and not _ALSO_ASKS.search(s) for s in sentences)
 
 
 def _sorted_clauses(
@@ -444,7 +461,8 @@ def save_review(
     if text_version != text_version_of(job, position):
         raise ValueError("İlan metni değişmiş; ilanı yeniden okuyup değerlendirin.")
     checks = check(extract(job, position), profile, now, education_indexes)
-    needed = clauses_to_review(job, position, checks)
+    female = profile.gender == "female"
+    needed = clauses_to_review(job, position, checks, female=female)
     required = [c.id for c in needed.review]
     allowed = {c.id for c in job.clauses + position.clauses}  # real ids; the rest are invented
     given = Counter(a.clause_id for a in answers)
@@ -773,7 +791,8 @@ def final_status(
     if open_row:
         open_reasons.append("Şart cümleleri henüz değerlendirilmedi.")
     elif current or placement:
-        needed = clauses_to_review(job, position, checks).review
+        female = profile.gender == "female"
+        needed = clauses_to_review(job, position, checks, female=female).review
         unread = [c for c in needed if c.id not in answers]
     if not current and not open_row:
         # A table row the server has judged in full has no sentence left to read.

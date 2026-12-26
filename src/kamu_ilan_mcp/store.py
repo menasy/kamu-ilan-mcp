@@ -27,6 +27,7 @@ from .models import (
     ISTANBUL,
     STORED,
     CodeBook,
+    Education,
     Goal,
     Job,
     Position,
@@ -197,6 +198,37 @@ class Deleted(dict[str, int]):
     """
 
     complete: bool = True
+
+
+def _faculty_keys(educations: list[Education]) -> list[str]:
+    """The fact that holds each diploma's faculty: an older version reads and keeps facts,
+    but refuses a key it does not know inside a diploma."""
+    keys: list[str] = []
+    for e in educations:
+        about = f"{e.level.value}: {e.department}" if e.department else e.level.value
+        key = f"Fakülte ({about})"
+        twins = sum(k == key or k.startswith(f"{key} #") for k in keys)
+        keys.append(f"{key} #{twins + 1}" if twins else key)
+    return keys
+
+
+def _faculties_as_facts(p: Profile) -> Profile:
+    facts = dict(p.facts)
+    educations = []
+    for key, e in zip(_faculty_keys(p.educations), p.educations, strict=True):
+        if e.faculty:
+            facts[key] = e.faculty
+        educations.append(e.model_copy(update={"faculty": None}))
+    return p.model_copy(update={"educations": educations, "facts": facts})
+
+
+def _with_faculties(p: Profile) -> Profile:
+    facts = dict(p.facts)
+    educations = [
+        e.model_copy(update={"faculty": facts.pop(key, None) or e.faculty})
+        for key, e in zip(_faculty_keys(p.educations), p.educations, strict=True)
+    ]
+    return p.model_copy(update={"educations": educations, "facts": facts})
 
 
 class Store:
@@ -558,14 +590,15 @@ class Store:
         rows = self._rows("SELECT data FROM profile WHERE id=1")
         if not rows:
             return Profile()
-        return Profile.model_validate_json(str(rows[0][0]), context=STORED)
+        return _with_faculties(Profile.model_validate_json(str(rows[0][0]), context=STORED))
 
     def save_profile(self, p: Profile) -> None:
         with self._write():
             self._put_profile(p)
 
     def _put_profile(self, p: Profile) -> None:
-        self._db.execute("INSERT OR REPLACE INTO profile VALUES (1, ?)", (p.model_dump_json(),))
+        data = _faculties_as_facts(p).model_dump_json()
+        self._db.execute("INSERT OR REPLACE INTO profile VALUES (1, ?)", (data,))
 
     def update_profile(self, change: Callable[[Profile], Profile]) -> tuple[Profile, Profile]:
         """Read, change and save in one transaction; returns (old, new).

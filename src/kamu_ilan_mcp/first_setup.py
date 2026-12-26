@@ -28,6 +28,7 @@ from mcp_types import (
 )
 from pydantic import BaseModel
 
+from .faculty import normalise
 from .models import CodeBook, Goal, Profile, refuse_national_id
 from .render import describe_filter, describe_profile
 from .sanitize import short, undelimited
@@ -88,10 +89,12 @@ _MESSAGE = (
 _QUESTIONS = [
     "Öğrenim düzeyiniz",
     "Mezun olduğunuz bölüm",
+    "Fakülteniz (isteğe bağlı; aynı bölüm farklı fakültelerde olabilir, ör. Uygulamalı "
+    "Bilimler, İktisadi ve İdari Bilimler)",
     "KPSS puan türünüz (lisans P3, ön lisans P93, lise P94 veya KPSS puanım yok)",
     "KPSS puanınız",
     "Doğum tarihiniz",
-    "Cinsiyet ve askerlik durumu",
+    "Cinsiyetiniz; erkekseniz askerlik durumunuz",
     "Çalışmak istediğiniz iller",
     "Aradığınız iş (boşsa bölümünüze göre aranır)",
     f"Şu genel şartların hepsini sağlıyor musunuz: {'; '.join(GENERAL_CONDITIONS)}?",
@@ -117,7 +120,7 @@ def _reply(text: str, out: SetupOut) -> CallToolResult:
 
 
 def _saved_answers(profile: Profile, goals: Sequence[Goal]) -> list[str]:
-    """What is already known for each of the ten questions; "" where nothing is."""
+    """What is already known for each of the eleven questions; "" where nothing is."""
     filters = [f for goal in goals for f in goal.filters if f.active]
 
     def wanted(name: str) -> list[str]:
@@ -161,6 +164,7 @@ def _saved_answers(profile: Profile, goals: Sequence[Goal]) -> list[str]:
     return [
         joined([_LEVELS.get(e.level.value, e.level.value) for e in profile.educations]),
         joined(departments or [facts.get(_FACT_DEPARTMENT, "")]),
+        joined([e.faculty for e in profile.educations if e.faculty]),
         _KPSS_TYPES[_NO_SCORE] if profile.kpss_none else joined(kpss_type),
         "puanı yok" if profile.kpss_none else joined(score),
         f"{born:%d.%m.%Y}" if born else "",
@@ -173,12 +177,16 @@ def _saved_answers(profile: Profile, goals: Sequence[Goal]) -> list[str]:
 
 
 def _chat(lead: str = "", saved: Sequence[str] = ()) -> CallToolResult:
-    """The ten questions; with ``saved`` answers, each says what is known or missing."""
+    """The eleven questions; with ``saved`` answers, each says what is known or missing."""
     questions = list(_QUESTIONS)
     ask = "Kurulum için şu soruları tek mesajda, numaralı liste olarak sorun."
     if any(saved):
         questions = [
-            f"{q} — kayıtlı: {answer}" if answer else f"{q} (eksik)"
+            f"{q} — kayıtlı: {answer}"
+            if answer
+            else f"{q} — boş; yeniden sormayın"
+            if q == _QUESTIONS[2]  # optional: a blank one is an answer
+            else f"{q} (eksik)"
             for q, answer in zip(questions, saved, strict=True)
         ]
         ask = (
@@ -239,19 +247,20 @@ def _schema(profile: Profile) -> dict[str, Any]:
     properties = {
         "education_level": field_(_QUESTIONS[0], top and top.level.value, oneOf=choices(_LEVELS)),
         "department": field_(_QUESTIONS[1], top and top.department),
+        "faculty": field_(_QUESTIONS[2], top and top.faculty),
         "kpss_type": field_(
             "KPSS puan türünüz",
             _NO_SCORE if profile.kpss_none else kpss and kpss.type,
             oneOf=choices(_KPSS_TYPES),
         ),
-        "kpss_score": field_(_QUESTIONS[3], kpss and kpss.score)
+        "kpss_score": field_(_QUESTIONS[4], kpss and kpss.score)
         | {"type": "number", "minimum": 0, "maximum": 100},
-        "birth_date": field_(_QUESTIONS[4], born and born.isoformat(), format="date"),
+        "birth_date": field_(_QUESTIONS[5], born and born.isoformat(), format="date"),
         "gender_military": field_(
-            _QUESTIONS[5], person, oneOf=choices({k: v[0] for k, v in _PERSONS.items()})
+            _QUESTIONS[6], person, oneOf=choices({k: v[0] for k, v in _PERSONS.items()})
         ),
-        "provinces": field_(_QUESTIONS[6], description="Birden çok ili virgülle ayırın."),
-        "job": field_(_QUESTIONS[7]),
+        "provinces": field_(_QUESTIONS[7], description="Birden çok ili virgülle ayırın."),
+        "job": field_(_QUESTIONS[8]),
         "general_conditions": {
             "type": "boolean",
             "title": "Genel şartların hepsini sağlıyorum",
@@ -344,10 +353,31 @@ class _Answers:
                 )
                 self.save("Bölüm", {"facts": {_FACT_DEPARTMENT: department}})
                 return department
+        self.faculty(own, level, department)
         if own != [e.model_dump(mode="json") for e in self.profile.educations]:
             done = {"facts": {_FACT_DEPARTMENT: ""}} if department else {}
             self.save("Öğrenim", {"educations": own} | done)
         return department
+
+    def faculty(self, own: list[dict[str, Any]], level: str, department: str) -> None:
+        """Puts the faculty on the diploma the form speaks of."""
+        written = self.checked("Fakülte", self.text("faculty"))
+        if not written:
+            return
+        name = normalise(written)
+        if name is None:
+            self.rejected.append("Fakülte: hangi fakülte olduğu anlaşılamadı; tam adını sorun.")
+            return
+        found = [
+            e
+            for e in own
+            if (not level or e["level"] == level)
+            and (not department or fold(e["department"] or "") == fold(department))
+        ]
+        if len(found) != 1:
+            self.notes.append("Fakültenin hangi diplomaya ait olduğu belli değil; sorun.")
+            return
+        found[0]["faculty"] = name
 
     def kpss(self) -> None:
         kind, written = self.text("kpss_type"), self.text("kpss_score")

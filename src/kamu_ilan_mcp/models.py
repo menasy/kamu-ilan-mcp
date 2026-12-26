@@ -270,6 +270,22 @@ class Education(_UserModel):
     level: EducationLevel
     department: str | None = None
     graduated_on: date | None = None
+    # The faculty of this diploma, never a university. Left out while empty; the store
+    # keeps it apart so that older versions can still read the profile.
+    faculty: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("faculty")
+    @classmethod
+    def _faculty(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is None or _is_stored(info) or not value.strip():
+            return value or None
+        from .faculty import normalise  # text imports this module
+
+        if name := normalise(value):
+            return name
+        raise ValueError(
+            "Fakülte adı anlaşılamadı; tam adını yazın (ör. İktisadi ve İdari Bilimler Fakültesi)."
+        )
 
 
 class Kpss(_UserModel):

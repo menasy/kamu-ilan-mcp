@@ -236,7 +236,7 @@ def review_state(
 ) -> ReviewState:
     """What is left for the AI; with no profile nothing can be answered."""
     checks = check(extract(job, position), profile, now, education_indexes)
-    clauses = clauses_to_review(job, position, checks)
+    clauses = clauses_to_review(job, position, checks, female=profile.gender == "female")
     if profile == Profile():
         return ReviewState(clauses, clauses.review, None, False)
     review = load_review(store, job, position, profile, education_indexes)

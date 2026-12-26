@@ -1175,7 +1175,7 @@ def _code_condition(code: str, text: str | None, placement: bool = False) -> Con
         return made(K.qualification, INFORMATION)
     if _CODE_GUARD_CARD.fullmatch(meaning):
         return made(K.qualification, "guard_card")
-    return made(K.qualification, "other")
+    return made(K.qualification, "military" if "asker" in meaning else "other")
 
 
 def _code_conditions(job: Job, position: Position) -> list[Condition]:
@@ -1412,10 +1412,10 @@ def _check_age(value: ConditionValue, profile: Profile, structured: bool) -> Res
 
 def _check_military(value: ConditionValue, profile: Profile, structured: bool) -> Result:
     status = profile.military_status
-    if structured:
-        return _UNKNOWN, "Askerlikle ilgili bir şart var."
     if profile.gender == "female":
         return _MET, "Askerlik şartı erkek adaylar içindir."
+    if structured:
+        return _UNKNOWN, "Askerlikle ilgili bir şart var."
     if status in value.options:
         return _MET, "Askerlik durumunuz şartı sağlıyor."
     if profile.gender is None or status is None:
@@ -1533,6 +1533,8 @@ def _check_code_fact(
         held = (" ".join(fold(c).split()).rstrip(".") for c in profile.certificates)
         if any(_GUARD_CARD.fullmatch(c) for c in held):
             return _MET, f"Nitelik kodu {code}: belgelerinizde özel güvenlik kimlik kartı var."
+    if tag == "military" and profile.gender == "female":
+        return _MET, "Askerlik şartı erkek adaylar içindir."
     if tag not in ("education", "placement"):
         return _UNKNOWN, open_reason
     level, *programs = rest

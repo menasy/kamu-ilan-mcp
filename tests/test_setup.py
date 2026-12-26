@@ -32,6 +32,7 @@ PROTOCOLS = ["legacy", "2026-07-28"]
 FIELDS = [
     "education_level",
     "department",
+    "faculty",
     "kpss_type",
     "kpss_score",
     "birth_date",
@@ -432,11 +433,12 @@ async def test_the_list_shows_saved_answers_and_marks_the_missing_ones(ctx):
         )
         result = await call(client, "kamu_setup")
     lines = {x.split(".")[0]: x for x in text_of(result).split("\n") if x[:1].isdigit()}
-    for number, saved in [("1", "Ön lisans"), ("2", "Harita"), ("3", "P93"), ("4", "78")]:
+    for number, saved in [("1", "Ön lisans"), ("2", "Harita"), ("4", "P93"), ("5", "78")]:
         assert f"kayıtlı: {saved}" in lines[number]
-    assert "kayıtlı: Konya" in lines["7"]
-    assert "Ehliyet: B" in lines["10"]
-    for number in "5689":
+    assert "kayıtlı: Konya" in lines["8"]
+    assert "Ehliyet: B" in lines["11"]
+    assert lines["3"].endswith("yeniden sormayın")
+    for number in ("6", "7", "9", "10"):
         assert lines[number].endswith("(eksik)")
     assert "Yalnız eksik" in text_of(result)
 
