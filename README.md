@@ -17,12 +17,12 @@ ilanları bilgilerinizle karşılaştırsın, size uyanları nedenleriyle göste
 
 İki yoldan birini seçin; ikisi de aynı programı kurar.
 
-| Yol | Hangi uygulamalar | Gerekenler | Yeni sürüm |
-|---|---|---|---|
-| [Dosyayla](#dosyayla-kurulum) | Claude Desktop | Yok | Yeni dosyayı kurarsınız |
-| [Komutla](#komutla-kurulum) | Claude Desktop, Claude Code, Codex, Antigravity ve diğerleri | Git ve uv | Kendiliğinden gelir |
+| Yol | Hangi uygulamalar | Gerekenler |
+|---|---|---|
+| [Dosyayla](#dosyayla-kurulum) | Claude Desktop | Yok |
+| [Komutla](#komutla-kurulum) | Claude Desktop, Claude Code, Codex, Antigravity ve diğerleri | Git ve uv |
 
-Telefonda ve tarayıcıda çalışmaz.
+İki yolda da yeni sürümler kendiliğinden gelir. Telefonda ve tarayıcıda çalışmaz.
 
 ### Dosyayla kurulum
 
@@ -35,6 +35,9 @@ Telefonda ve tarayıcıda çalışmaz.
 **Settings** menüsünde **Extensions** yoksa **Desktop app** bölümündeki **Extensions → Manage** yolunu
 izleyin.
 
+Program açılırken yeni sürüm olup olmadığına bakar, varsa arka planda indirir ve sonraki açılışta kullanır.
+İstemezseniz eklentinin ayarlarından **Otomatik güncelleme** seçeneğini kapatın.
+
 ### Komutla kurulum
 
 Önce iki ücretsiz programı kurun: [Git](https://git-scm.com/downloads) ve
@@ -44,13 +47,13 @@ indirir. Sonra uygulamanıza uygun adımı uygulayın.
 **Claude Code**
 
 ```bash
-claude mcp add --scope user kamu-ilan -- uvx --from git+https://github.com/menasy/kamu-ilan-mcp kamu-ilan-mcp
+claude mcp add --scope user kamu-ilan -- uvx --from git+https://github.com/menasy/kamu-ilan-mcp@stable kamu-ilan-mcp
 ```
 
 **Codex ve ChatGPT masaüstü uygulaması**
 
 ```bash
-codex mcp add kamu-ilan -- uvx --from git+https://github.com/menasy/kamu-ilan-mcp kamu-ilan-mcp
+codex mcp add kamu-ilan -- uvx --from git+https://github.com/menasy/kamu-ilan-mcp@stable kamu-ilan-mcp
 ```
 
 **Claude Desktop, Antigravity ve diğerleri**
@@ -64,7 +67,7 @@ Desktop'ta dosyayı **Settings → Developer → Edit Config** açar. Antigravit
   "mcpServers": {
     "kamu-ilan": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/menasy/kamu-ilan-mcp", "kamu-ilan-mcp"]
+      "args": ["--from", "git+https://github.com/menasy/kamu-ilan-mcp@stable", "kamu-ilan-mcp"]
     }
   }
 }
@@ -89,7 +92,7 @@ Belge: https://github.com/menasy/kamu-ilan-mcp
 3. Yapacağın değişikliği göster ve bir kez onay al. Sonra sunucuyu ekle:
    ad: kamu-ilan
    komut: uvx (uygulama bulamazsa tam yolu)
-   argümanlar: --from git+https://github.com/menasy/kamu-ilan-mcp kamu-ilan-mcp
+   argümanlar: --from git+https://github.com/menasy/kamu-ilan-mcp@stable kamu-ilan-mcp
    Uygulamanın kendi ekleme komutu varsa onu kullan. Ayar dosyasını düzenlemen gerekirse önce
    yedeğini al, yalnız bu kaydı ekle ve dosyanın geçerli JSON kaldığını denetle.
 4. Sunucuyu bir kez başlatıp 15 araç geldiğini kontrol et.
@@ -172,6 +175,7 @@ ilanlar cevapta belirtilir.
 ## Gizlilik
 
 - Bilgileriniz bilgisayarınızda, şifrelenmeden saklanır; ilan sitelerine gönderilmez.
+- Yeni sürümler GitHub'dan indirilir; bu sırada kişisel bilgileriniz gönderilmez.
 - Kullandığınız yapay zekâ uygulaması sohbeti ve programın cevaplarını görür.
 - T.C. kimlik numaranızı ve şifrelerinizi yazmayın; gerekmez.
 - Kayıtlarınızı silmek için "Bilgilerimi sil" yazın.
