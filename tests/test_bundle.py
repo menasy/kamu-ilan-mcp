@@ -41,7 +41,7 @@ def test_only_what_the_server_needs_is_inside(bundle):
     assert bundle.name == f"kamu-ilan-mcp-{VERSION}.mcpb"
     with zipfile.ZipFile(bundle) as archive:
         names = set(archive.namelist())
-    top = {"manifest.json", "pyproject.toml", "uv.lock", ".python-version", "README.md"}
+    top = {"manifest.json", "pyproject.toml", "uv.lock", ".python-version", "README.md", "LICENSE"}
     top.add("icon.png")
     sources = {
         p.relative_to(ROOT).as_posix()
@@ -62,12 +62,14 @@ def test_the_manifest_keeps_to_the_0_4_schema(bundle):
     assert set(manifest) <= {
         "manifest_version", "name", "display_name", "version", "description",
         "long_description", "author", "icon", "server", "tools", "keywords", "compatibility",
+        "license",
     }  # fmt: skip
     assert manifest["manifest_version"] == "0.4"
     for key in ("name", "display_name", "description", "long_description", "icon"):
         assert isinstance(manifest[key], str) and manifest[key]
     assert manifest["version"] == VERSION
     assert set(manifest["author"]) == {"name"}
+    assert manifest["license"] == "MIT"
     server = manifest["server"]
     assert set(server) == {"type", "entry_point", "mcp_config"} and server["type"] == "uv"
     assert set(server["mcp_config"]) == {"command", "args"}

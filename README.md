@@ -190,3 +190,7 @@ uv run mypy src
 ```
 
 Hata ve öneriler için [GitHub Issues](https://github.com/menasy/kamu-ilan-mcp/issues) sayfasını kullanın.
+
+## Lisans
+
+[MIT](LICENSE)

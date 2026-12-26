@@ -15,7 +15,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = "src/run_server.py"
 ICON_SIZE = 512
-_FILES = ("pyproject.toml", "uv.lock", ".python-version", "README.md")
+_FILES = ("pyproject.toml", "uv.lock", ".python-version", "README.md", "LICENSE")
 # Without this a host that runs the entry point itself would also install the test tools.
 # uv records it in the lock as well; a lock without the line is rewritten at first start.
 _NO_DEV_GROUP = {
@@ -67,6 +67,7 @@ def manifest(version: str) -> dict[str, Any]:
         "description": "Açık kamu personel ilanlarını size göre bulur.",
         "long_description": LONG_DESCRIPTION,
         "author": {"name": "Kamu İlan MCP"},
+        "license": "MIT",
         "icon": "icon.png",
         "server": {
             "type": "uv",

@@ -3,6 +3,8 @@ name = "kamu-ilan-mcp"
 version = "0.1.0"
 description = "Local MCP server for open Turkish public-sector job announcements"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 # Upper bounds, because `uvx --from git+...` resolves afresh without uv.lock.
 dependencies = [
     # Comes through mcp. 49 stopped publishing Intel macOS wheels and would need a compiler.
