@@ -443,3 +443,9 @@ async def test_the_review_view_shows_the_saved_faculty(ctx, faculty):
     async with Client(ctx.server) as client:
         text = text_of(await call(client, "kamu_get_job", position_ids=[job.positions[0].id]))
     assert ("Kayıtlı fakülte: Uygulamalı Bilimler Fakültesi" in text) == bool(faculty)
+
+
+@pytest.mark.parametrize("end", [",", ";", ", 1.3"])
+def test_the_end_of_a_listed_sentence_does_not_matter(end):
+    text = FACULTIES.rstrip(".") + end
+    assert faculty_verdict(text, diploma("Uygulamalı Bilimler")) == Verdict.not_met
