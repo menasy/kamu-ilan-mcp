@@ -14,6 +14,7 @@ import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from functools import partial
+from importlib import metadata
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -1117,7 +1118,7 @@ def create_server(
         "kamu-ilan-mcp",
         title="Kamu İlan",
         instructions=INSTRUCTIONS,
-        version="0.1.0",
+        version=metadata.version("kamu-ilan-mcp"),
         log_level="WARNING",
     )
 
@@ -2306,13 +2307,15 @@ async def serve(store: Store, sources: Sequence[Source]) -> None:
         await sync.stop()
 
 
-async def _run() -> None:
+async def _run(self_test: bool = False) -> None:
     store = Store(default_db_path())
     try:
         async with PoliteClient() as client:
             sources: list[Source] = [KariyerKapisi(client), SBB(client), OSYM(client, store)]
             if os.environ.get("KAMU_ILAN_DISABLE_KAMU_IK") != "1":
                 sources.append(KamuIK(client))
+            if self_test:  # an update is being tried out: no announcement site is asked
+                sources = []
             await serve(store, sources)
     finally:
         store.close()
@@ -2323,7 +2326,7 @@ def main() -> None:
         level=logging.WARNING, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s"
     )
     try:
-        asyncio.run(_run())
+        asyncio.run(_run(self_test="--self-test" in sys.argv[1:]))
     except KeyboardInterrupt:
         pass
     except Exception as error:

@@ -62,6 +62,7 @@ def test_the_manifest_keeps_to_the_0_4_schema(bundle):
     assert set(manifest) <= {
         "manifest_version", "name", "display_name", "version", "description",
         "long_description", "author", "icon", "server", "tools", "keywords", "compatibility",
+        "user_config",
         "license",
     }  # fmt: skip
     assert manifest["manifest_version"] == "0.4"
@@ -72,7 +73,8 @@ def test_the_manifest_keeps_to_the_0_4_schema(bundle):
     assert manifest["license"] == "MIT"
     server = manifest["server"]
     assert set(server) == {"type", "entry_point", "mcp_config"} and server["type"] == "uv"
-    assert set(server["mcp_config"]) == {"command", "args"}
+    assert set(server["mcp_config"]) == {"command", "args", "env"}
+    assert all(isinstance(v, str) for v in server["mcp_config"]["env"].values())
     assert all(isinstance(a, str) for a in server["mcp_config"]["args"])
     assert all(set(t) == {"name", "description"} for t in manifest["tools"])
     assert set(manifest["compatibility"]) == {"platforms", "runtimes"}
@@ -192,3 +194,13 @@ def test_intel_macs_are_held_to_a_cryptography_with_wheels():
     assert str(cap.specifier) == "<49"
     assert cap.marker.evaluate({"sys_platform": "darwin", "platform_machine": "x86_64"})
     assert not cap.marker.evaluate({"sys_platform": "darwin", "platform_machine": "arm64"})
+
+
+def test_updating_is_a_switch_that_starts_on(bundle):
+    manifest = _manifest(bundle)
+    switch = manifest["user_config"]["auto_update"]
+    assert switch["type"] == "boolean" and switch["default"] is True
+    assert switch["title"] == "Otomatik güncelleme" and switch["description"]
+    assert manifest["server"]["mcp_config"]["env"] == {
+        "KAMU_ILAN_AUTO_UPDATE": "${user_config.auto_update}"
+    }

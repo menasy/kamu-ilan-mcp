@@ -50,7 +50,8 @@ bilgisayarda saklanır; T.C. kimlik numarası, şifre ve ödeme bilgisi istenmez
 sitesinden okunur. Bu eklenti hiçbir kurumun resmî ürünü değildir; başvurmadan önce resmî \
 ilanı kontrol edin.
 
-İlk açılışta gerekli dosyalar internetten indirilir; bu birkaç dakika sürebilir."""
+İlk açılışta gerekli dosyalar internetten indirilir; bu birkaç dakika sürebilir. Yeni \
+sürümler GitHub'dan kendiliğinden indirilir; eklenti ayarlarından kapatabilirsiniz."""
 
 
 def _version() -> str:
@@ -75,10 +76,20 @@ def manifest(version: str) -> dict[str, Any]:
             "mcp_config": {
                 "command": "uv",
                 "args": ["run", "--directory", "${__dirname}", "--frozen", "--no-dev", ENTRY],
+                "env": {"KAMU_ILAN_AUTO_UPDATE": "${user_config.auto_update}"},
             },
         },
         "tools": [{"name": name, "description": text} for name, text in TOOLS],
         "keywords": ["kamu", "ilan", "KPSS", "iş"],
+        "user_config": {
+            "auto_update": {
+                "type": "boolean",
+                "title": "Otomatik güncelleme",
+                "description": "Yeni sürüm çıktığında arka planda indirilir ve uygulamanın "
+                "bir sonraki açılışında kullanılır.",
+                "default": True,
+            }
+        },
         "compatibility": {
             "platforms": ["darwin", "win32", "linux"],
             "runtimes": {"python": ">=3.11"},

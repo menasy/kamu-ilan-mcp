@@ -7,6 +7,7 @@ data. Nested models are stored as JSON; ids, source, dates and state have column
 import logging
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import threading
@@ -197,6 +198,8 @@ class Deleted(dict[str, int]):
 class Store:
     def __init__(self, path: Path) -> None:
         _prepare_file(path)
+        # Copies the bundle's updater makes of this database (see run_server.backup).
+        self._copies = path.parent / "app" / "backup"
         self._lock = threading.RLock()
         self._skipped: dict[str, SourceName] = {}  # stored records that cannot be read
         self._db = sqlite3.connect(
@@ -789,7 +792,8 @@ class Store:
         with self._write() as db:
             for table in _USER_TABLES:
                 counts[table] = db.execute(f"DELETE FROM {table}").rowcount  # noqa: S608
-        counts.complete = self._empty_log()
+        shutil.rmtree(self._copies, ignore_errors=True)
+        counts.complete = self._empty_log() and not self._copies.exists()
         return counts
 
     def _empty_log(self) -> bool:

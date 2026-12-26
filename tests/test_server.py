@@ -4,16 +4,19 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import tomllib
 import uuid
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from mcp import Client
 
 from kamu_ilan_mcp import models
+from kamu_ilan_mcp import server as server_module
 from kamu_ilan_mcp.eligibility import with_codes
 from kamu_ilan_mcp.explain import fit_line, fit_of
 from kamu_ilan_mcp.merge import job_view
@@ -2148,3 +2151,20 @@ async def test_a_new_state_keeps_the_note_and_a_new_note_names_the_old_one(ctx):
     assert "not: belgeleri hazırla" in kept
     assert "Eski not" not in text_of(applied)
     assert "Eski not: belgeleri hazırla" in text_of(renamed)
+
+
+def test_the_server_names_the_version_of_the_project(ctx):
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    assert ctx.server.version == project["project"]["version"]
+
+
+async def test_a_self_test_start_reads_no_source(tmp_path, monkeypatch):
+    seen = []
+
+    async def serve(store, sources):
+        seen.append(list(sources))
+
+    monkeypatch.setenv("KAMU_ILAN_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(server_module, "serve", serve)
+    await server_module._run(self_test=True)
+    assert seen == [[]]
