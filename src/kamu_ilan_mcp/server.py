@@ -2304,8 +2304,8 @@ async def serve(store: Store, sources: Sequence[Source]) -> None:
     sync = SyncService(store, sources, clock=clock)
     server = create_server(store, sync, clock)
     sync.start()
+    global serving
     try:
-        global serving
         serving = True  # from here on the client's messages are read
         await server.run_stdio_async()
     finally:
@@ -2335,7 +2335,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     except NewerDatabaseError as error:
-        log.error("Sunucu başlatılamadı. %s", error)
+        log.error("Sunucu başlatılamadı. %s Veri dosyası: %s", error, default_db_path())
         sys.exit(1)
     except Exception as error:
         # Our own refusals are written for the user; other messages may quote stored data.

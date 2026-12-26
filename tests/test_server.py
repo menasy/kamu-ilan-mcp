@@ -1171,7 +1171,8 @@ def test_a_database_that_cannot_open_is_named_in_the_error(tmp_path, newer):
     assert done.returncode == 1
     assert done.stdout == ""
     assert str(path) in done.stderr
-    assert ("daha yeni bir programla" in done.stderr) == newer
+    assert ("daha yeni bir sürüm" in done.stderr) == newer
+    assert ("taşıyın" in done.stderr) != newer
 
 
 @pytest.mark.parametrize(
