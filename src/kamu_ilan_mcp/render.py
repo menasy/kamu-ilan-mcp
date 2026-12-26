@@ -801,12 +801,20 @@ def _footer(result: SearchResult, now: datetime, job_rows: bool) -> list[str]:
             f"Şartlarınıza uymayan {result.not_eligible_hidden} ilan gösterilmedi "
             "(istenirse gösterilir)."
         )
-    if result.faculty_apart:
+    if result.faculty_apart or result.faculty_apart_rows:
         named = " / ".join(f"{name} Fakültesi" for name in result.faculties)
-        lines.append(
-            f"{result.faculty_apart} ilanda fakülteniz ({named}) sayılmıyor; listelenmedi. "
-            "Denkliğiniz varsa kuruma sorun (istenirse gösterilir)."
-        )
+        said = []
+        if result.faculty_apart:
+            said.append(
+                f"{result.faculty_apart} ilanda fakülteniz ({named}) sayılmıyor; listelenmedi."
+            )
+        if result.faculty_apart_rows:
+            said.append(
+                f"Listelenen ilanlardaki {result.faculty_apart_rows} kadro fakülteniz "
+                "sayılmadığı için gösterilmedi."
+            )
+        said.append("Denkliğiniz varsa kuruma sorun (görmek için faculty filtresi, effect=prefer).")
+        lines.append(" ".join(said))
     if result.full_code_rows or (result.code_rows > 1 and result.missing_profile_fields):
         others = (
             "; diğerlerinde açık veya uymayan kod var"

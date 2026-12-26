@@ -543,3 +543,29 @@ def test_an_attached_row_refused_for_another_reason_stays_refused():
     assert final_status(view.job, view.positions[0], profile, checks, None).status == (
         Status.not_eligible
     )
+
+
+HUKUK_ROW = "Müfettiş (Hukuk Fakültesi)"
+
+
+async def test_a_row_left_out_of_a_listed_ad_is_said(ctx):
+    job = ctx.add("iki", "1. Lise mezunu olmak.")
+    first, second = job.positions[0], job.positions[0].model_copy(deep=True)
+    second.id = f"{job.id}#2"
+    second.title = HUKUK_ROW
+    second.clauses = split_clauses(EQUIVALENT, prefix="p2c")
+    ctx.store.upsert_jobs(
+        job.source,
+        [job.model_copy(update={"positions": [first, second], "fingerprint": "iki2"})],
+        False,
+        NOW,
+    )
+    ctx.store.save_profile(Profile(educations=[diploma("Uygulamalı Bilimler")]))
+    async with Client(ctx.server) as client:
+        text = await search_text(client)
+        assert "1 kadro gösterilmedi: fakülteniz sayılmıyor" in text
+        assert "Listelenen ilanlardaki 1 kadro" in text
+        assert "iki#2" not in text
+        wanted = [{"field": "faculty", "values": ["İİBF"], "effect": "prefer"}]
+        text = await search_text(client, filters=wanted)
+        assert "gösterilmedi: fakülteniz" not in text

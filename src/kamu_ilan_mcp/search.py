@@ -678,6 +678,12 @@ def _passed(found: Any) -> set[str]:
     return {c.position.id for c in [*found.kept, *found.nationwide, *found.unknown_place]}
 
 
+FACULTY_ROWS_NOTE = (
+    "{} kadro gösterilmedi: fakülteniz sayılmıyor; denkliğiniz varsa kuruma sorun "
+    "(görmek için faculty filtresi, effect=prefer)."
+)
+
+
 def _hidden(goal: Goal, judged: _Judged) -> bool:
     asked = {f.field for f in goal.filters if f.active}
     if goal.show_not_eligible or "status" in asked:
@@ -955,7 +961,7 @@ def search(
     }
     buckets["unknown_deadline"] = {}
     hidden: set[str] = set()
-    apart_ads: set[str] = set()  # left out because the faculty is not listed
+    apart_rows: dict[str, set[str]] = {}  # rows left out: the faculty is not listed
     other_levels: list[str] = []
     # goal, field, positions left out, sections other than the main one they would be in
     warnings: list[tuple[str, str, int, tuple[str, ...]]] = []
@@ -964,8 +970,11 @@ def search(
         item = by_choice[_choice(goal, profile)][0][candidate.position.id]
         verdicts.setdefault(candidate.position.id, set()).add(item.candidate.status)
         if _hidden(goal, item):
-            refused = item.candidate.status == Status.not_eligible
-            (hidden if refused else apart_ads).add(item.job.merged.id)
+            if item.candidate.status == Status.not_eligible:
+                hidden.add(item.job.merged.id)
+            else:
+                rows = apart_rows.setdefault(item.job.merged.id, set())
+                rows.add(candidate.position.id)
             return
         key = item.job.merged.id
         target = bucket if item.job.view.job.closes_at else "unknown_deadline"
@@ -1073,6 +1082,12 @@ def search(
     for f in [f for g in active for f in g.filters if f.active]:
         if f.field in ("code", "osym_code") or f.op in ("all", "only"):
             unusable += filter_notes(f, probe, Position(id="-", title="-"), book)
+    # A row another goal does show is not left out.
+    left_out = {
+        key: len(rows - set(buckets[section][key].positions))
+        for key, rows in apart_rows.items()
+        if key in buckets[section]
+    }
     missing: set[str] = set()
     for entry, goal_id, positions in page:
         for p in positions:
@@ -1098,9 +1113,18 @@ def search(
                 is_new=not entry.job.ids & seen,
                 tracking=state_of(entry.job),
                 notes=[
-                    note
-                    for note in _notes(entry, positions[0], profile, verdicts, listed, by_id, book)
-                    if note not in unusable
+                    *(
+                        [FACULTY_ROWS_NOTE.format(n)]
+                        if (n := left_out.get(entry.job.merged.id))
+                        else []
+                    ),
+                    *(
+                        note
+                        for note in _notes(
+                            entry, positions[0], profile, verdicts, listed, by_id, book
+                        )
+                        if note not in unusable
+                    ),
                 ],
                 common_reasons=list(entry.best[positions[0]][0].missing),
                 details_from=entry.job.view.details_from,
@@ -1184,8 +1208,9 @@ def search(
         message=message,
         section=section,
         offset=offset,
-        not_eligible_hidden=len(hidden - set(buckets[section])),
-        faculty_apart=len(apart_ads - set(buckets[section]) - hidden),
+        not_eligible_hidden=len(hidden - set(buckets[section]) - set(apart_rows)),
+        faculty_apart=len(set(apart_rows) - set(buckets[section])),
+        faculty_apart_rows=sum(left_out.values()),
         faculties=list(dict.fromkeys(e.faculty for e in profile.educations if e.faculty)),
         tracked_change_count=len(tracked_changes(store, now, acknowledge=False, jobs=jobs)),
         missing_profile_fields=sorted(missing),
