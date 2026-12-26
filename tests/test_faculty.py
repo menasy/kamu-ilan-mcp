@@ -449,3 +449,15 @@ async def test_the_review_view_shows_the_saved_faculty(ctx, faculty):
 def test_the_end_of_a_listed_sentence_does_not_matter(end):
     text = FACULTIES.rstrip(".") + end
     assert faculty_verdict(text, diploma("Uygulamalı Bilimler")) == Verdict.not_met
+
+
+def test_a_listing_title_alone_never_refuses_a_faculty():
+    # Kamu İK's row carries no ad text: we cannot know whether equivalents are accepted.
+    job, position = make()
+    job.source = SourceName.kamu_ik
+    position.title = "Vergi Müfettiş Yardımcısı (hukuk, iktisat, işletme fakülteleri mezunları)"
+    profile = Profile(educations=[diploma("Uygulamalı Bilimler")])
+    found = [
+        c for c in check(extract(job, position), profile, NOW) if c.condition.kind == "faculty"
+    ]
+    assert [c.verdict for c in found] == [Verdict.unknown]

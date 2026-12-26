@@ -1301,8 +1301,10 @@ def extract(job: Job, position: Position) -> list[Condition]:
         x.kind == K.faculty and x.value.options == named for x in found
     ):
         found.append(_condition(K.faculty, options=named))
-    if any(x.kind == K.faculty for x in found) and any(
-        _EQUIVALENT.search(fold(c.text)) for c in job.clauses + position.clauses
+    # With no ad text (a Kamu İK listing) it is not known whether equivalents are accepted.
+    unread = job.source == SourceName.kamu_ik or job.text_status != "ok"
+    if any(x.kind == K.faculty for x in found) and (
+        unread or any(_EQUIVALENT.search(fold(c.text)) for c in job.clauses + position.clauses)
     ):
         found = [
             x.model_copy(update={"value": x.value.model_copy(update={"or_equivalent": True})})
