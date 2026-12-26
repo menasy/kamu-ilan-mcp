@@ -185,6 +185,10 @@ def _iso(value: datetime | None) -> str | None:
     return None if value is None else value.isoformat()
 
 
+class NewerDatabaseError(RuntimeError):
+    """Written by a newer version, for example by the other way of installing."""
+
+
 class Deleted(dict[str, int]):
     """How many records were deleted, by kind.
 
@@ -233,7 +237,10 @@ class Store:
         with self._write() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
-                raise RuntimeError("Veritabanı bu sürümden daha yeni bir programla oluşturulmuş.")
+                raise NewerDatabaseError(
+                    "Kayıtlarınız programın daha yeni bir sürümüyle yazılmış. Kayıtlar duruyor, "
+                    "silinmedi. Bu kurulumu güncelleyin."
+                )
             if version == SCHEMA_VERSION:
                 return
             for statements in _MIGRATIONS[version:]:

@@ -14,6 +14,7 @@ import pytest
 
 import run_server
 import updater
+from kamu_ilan_mcp import store as store_module
 from kamu_ilan_mcp.models import Profile
 from kamu_ilan_mcp.store import Store
 from tests.test_updater import Releases, fake_uv, script
@@ -63,7 +64,9 @@ run_server.BUNDLED_COMMAND = [sys.executable, str(here / "fake.py"), "bundled", 
 run_server.HANG_SECONDS = 1.0
 def serve():
     raise SystemExit(subprocess.call(run_server.BUNDLED_COMMAND))
-run_server.serve_bundled = serve
+if not sys.argv_real:
+    run_server.serve_bundled = serve
+run_server.RESCUE_SECONDS = 15.0
 source = updater.Source(sys.argv_source, scheme="http", hosts=("127.0.0.1",), timeout=1)
 run_server.main(source=source, delay=0)
 """
@@ -78,10 +81,16 @@ class World:
         (root / "bundle" / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n')
         (root / "fake.py").write_text(FAKE)
         self.source = "http://127.0.0.1:9"  # nothing listens there
+        self.real = False  # True: the bundled version is the real server
         self.env = os.environ | {"KAMU_ILAN_DATA_DIR": str(self.data), "UV": fake_uv(root / "uv")}
 
-    def install(self, version: str, does: str = "ok", served: bool = False) -> Path:
+    def install(
+        self, version: str, does: str = "ok", served: bool = False, schema: int = 99
+    ) -> Path:
         folder = self.app / version
+        code = folder / "src" / "kamu_ilan_mcp" / "store.py"
+        code.parent.mkdir(parents=True)
+        code.write_text(f"SCHEMA_VERSION = {schema}\n")
         script(
             folder / ".venv" / "bin" / "python",
             f'exec "{sys.executable}" "{self.root}/fake.py" {version} {does}',
@@ -93,7 +102,8 @@ class World:
 
     def start(self) -> subprocess.Popen[str]:
         driver = self.root / "driver.py"
-        driver.write_text(DRIVER.replace("sys.argv_source", repr(self.source)))
+        code = DRIVER.replace("sys.argv_source", repr(self.source))
+        driver.write_text(code.replace("sys.argv_real", repr(self.real)))
         return subprocess.Popen(  # noqa: S603
             [sys.executable, str(driver)],
             env=self.env,
@@ -221,7 +231,7 @@ def test_a_migration_cut_short_keeps_the_first_backup(world):
     with closing(sqlite3.connect(world.db)) as db:
         db.execute("PRAGMA user_version=99")
     run_server.backup(world.db, world.app, "0.2.0")
-    run_server.restore(world.db, world.app, "0.2.0")
+    run_server.restore(world.db, world.app, "0.2.0", understands=99)
     assert world.schema() == before
 
 
@@ -327,3 +337,114 @@ def test_deleting_my_data_removes_the_copies_and_keeps_the_program(world):
     store.delete_user_data()
     store.close()
     assert folder.exists() and not (world.app / "backup").exists()
+
+
+def newer_database(world: World, version: int = 99) -> None:
+    """As the other install path leaves it after updating first."""
+    with closing(sqlite3.connect(world.db)) as db:
+        db.execute(f"PRAGMA user_version={version}")
+
+
+@pytest.mark.parametrize("understands, written", [(5, False), (99, True)])
+def test_what_another_installation_wrote_is_never_restored_over(world, understands, written):
+    world.profile_saved()
+    run_server.backup(world.db, world.app, "0.2.0")
+    if written:  # same schema, but something was saved after the copy
+        store = Store(world.db)
+        store.save_profile(Profile(residence_province="Ankara"))
+        store.close()
+    else:
+        with closing(sqlite3.connect(world.db)) as db, db:
+            db.execute("UPDATE profile SET data = replace(data, 'Konya', 'Ankara')")
+    newer_database(world)
+    run_server.restore(world.db, world.app, "0.2.0", understands=understands)
+    assert world.schema() == 99
+    with closing(sqlite3.connect(world.db)) as db:
+        assert "Ankara" in db.execute("SELECT data FROM profile").fetchone()[0]
+
+
+def test_a_version_refusing_a_newer_database_is_not_condemned(world):
+    world.profile_saved()
+    run_server.backup(world.db, world.app, "0.2.0")  # left by a start that was cut short
+    newer_database(world)
+    world.install("0.2.0", "crash", schema=5)
+    world.talk()
+    assert not updater.is_bad(world.app, "0.2.0")
+    assert world.schema() == 99
+
+
+def test_a_start_that_cannot_serve_updates_itself_and_serves(world, releases):
+    world.real = True
+    world.profile_saved()
+    newer_database(world)
+    releases.publish("0.2.0")
+    started = time.monotonic()
+    answers, errors, code = world.talk()
+    assert answers[0]["result"]["serverInfo"]["version"] == "0.2.0" and code == 0
+    assert time.monotonic() - started < 20
+    assert "daha yeni bir sürüm" in errors and "taşıyın" not in errors
+    assert world.schema() == 99
+
+
+def test_broken_updates_and_bundle_are_replaced_in_the_same_session(world, releases):
+    world.env["KAMU_ILAN_DATA_DIR"] = str(world.data)
+    world.install("0.2.0", "crash", served=True)
+    broken = 'name == "bundled" or does in ("crash"'
+    (world.root / "fake.py").write_text(FAKE.replace('does in ("crash"', broken))
+    releases.publish("0.3.0")
+    answers, _, code = world.talk()
+    assert answers[0]["result"]["serverInfo"]["version"] == "0.3.0" and code == 0
+
+
+def test_a_running_update_is_waited_for_not_doubled(world, releases):
+    world.real = True
+    world.profile_saved()
+    newer_database(world)
+    releases.publish("0.2.0")
+    lock = world.app / "update.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(str(os.getpid()))  # another window is updating
+    process = world.start()
+    with process:
+        process.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n')
+        process.stdin.flush()
+        time.sleep(1.5)
+        assert process.poll() is None and not (world.app / "0.2.0").exists()
+        lock.unlink()
+        answer = json.loads(process.stdout.readline())
+        process.stdin.close()
+    assert answer["result"]["serverInfo"]["version"] == "0.2.0"
+
+
+def test_a_client_that_left_still_gets_the_update_next_time(world, releases):
+    world.real = True
+    world.profile_saved()
+    newer_database(world)
+    releases.publish("0.2.0")
+    process = world.start()
+    with process:
+        process.stdin.close()
+        process.wait(timeout=30)
+    assert (world.app / "0.2.0" / "ready").exists()
+
+
+@pytest.mark.parametrize("why", ["off", "no uv"])
+def test_nothing_is_fetched_for_a_broken_start_when_it_may_not(world, releases, why):
+    world.real = True
+    world.profile_saved()
+    newer_database(world)
+    releases.publish("0.2.0")
+    if why == "off":
+        world.env["KAMU_ILAN_AUTO_UPDATE"] = "false"
+    else:
+        del world.env["UV"]
+        world.env["PATH"] = str(world.root / "empty")
+    process = world.start()
+    with process:
+        assert process.wait(timeout=30) == 1
+        process.stdin.close()
+    assert not (world.app / "0.2.0").exists()
+
+
+def test_the_launcher_compares_every_table_of_the_user():
+    assert run_server.USER_TABLES == store_module._USER_TABLES

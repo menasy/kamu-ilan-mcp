@@ -122,7 +122,7 @@ from .sources.kamu_ik import KamuIK
 from .sources.kariyer_kapisi import KariyerKapisi
 from .sources.osym import OSYM
 from .sources.sbb import SBB
-from .store import Store, default_db_path
+from .store import NewerDatabaseError, Store, default_db_path
 from .sync import STALE_AFTER, SyncService
 from .text import fold
 
@@ -2295,6 +2295,9 @@ def _expand_range(given: str, order: list[str], reviewable: set[str]) -> list[st
     return [i for i in within if i in reviewable] or within or [given.strip()]
 
 
+serving = False  # the launcher asks whether a failed start can still be handed over
+
+
 async def serve(store: Store, sources: Sequence[Source]) -> None:
     """Sync in the background and answer over stdio until the client closes."""
     clock = lambda: datetime.now(ISTANBUL)  # noqa: E731
@@ -2302,6 +2305,8 @@ async def serve(store: Store, sources: Sequence[Source]) -> None:
     server = create_server(store, sync, clock)
     sync.start()
     try:
+        global serving
+        serving = True  # from here on the client's messages are read
         await server.run_stdio_async()
     finally:
         await sync.stop()
@@ -2329,6 +2334,9 @@ def main() -> None:
         asyncio.run(_run(self_test="--self-test" in sys.argv[1:]))
     except KeyboardInterrupt:
         pass
+    except NewerDatabaseError as error:
+        log.error("Sunucu başlatılamadı. %s", error)
+        sys.exit(1)
     except Exception as error:
         # Our own refusals are written for the user; other messages may quote stored data.
         reason = str(error) if type(error) is RuntimeError else type(error).__name__

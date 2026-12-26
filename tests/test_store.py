@@ -5,12 +5,14 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+from kamu_ilan_mcp import server
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     ClauseReview,
@@ -557,3 +559,15 @@ def test_a_broken_code_book_is_not_returned(store: Store, path: Path) -> None:
         db.execute("UPDATE code_books SET data='{'")
     db.close()
     assert store.code_book() is None
+
+
+def test_a_newer_database_is_refused_without_advice_to_move_it(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "kamu.sqlite3"
+    Store(path).close()
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA user_version=99")
+    monkeypatch.setenv("KAMU_ILAN_DATA_DIR", str(tmp_path))
+    with pytest.raises(SystemExit):
+        server.main()
+    assert "daha yeni bir sürüm" in caplog.text and "güncelleyin" in caplog.text
+    assert "taşıyın" not in caplog.text

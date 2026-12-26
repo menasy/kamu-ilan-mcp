@@ -338,10 +338,23 @@ def clean_up(app: Path) -> None:
 
 
 @contextmanager
-def locked(app: Path) -> Iterator[bool]:
+def locked(app: Path, wait: float = 0) -> Iterator[bool]:
     """One updater at a time; a lock left by a killed one expires."""
     app.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = app / "update.lock"
+    deadline = time.monotonic() + wait
+    while not (mine := _take(lock)) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if not mine:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _take(lock: Path) -> bool:
     with suppress(OSError):
         old = time.time() - lock.stat().st_mtime > _STALE_SECONDS
         holder = lock.read_text()  # empty only while its owner is writing it
@@ -355,17 +368,16 @@ def locked(app: Path) -> Iterator[bool]:
         os.write(handle, str(os.getpid()).encode())
         os.close(handle)
     except OSError:
-        yield False
-        return
-    try:
-        yield True
-    finally:
-        lock.unlink(missing_ok=True)
+        return False
+    return True
 
 
-def update(source: Source, app: Path, current: str, uv: str) -> str | None:
-    """Install the latest release if it is newer than ``current`` and everything installed."""
-    with locked(app) as mine:
+def update(source: Source, app: Path, current: str, uv: str, wait: float = 0) -> str | None:
+    """Install the latest release if it is newer than ``current`` and everything installed.
+
+    ``wait``: how long to wait for another process that is updating.
+    """
+    with locked(app, wait) as mine:
         if not mine:
             return None
         clean_up(app)

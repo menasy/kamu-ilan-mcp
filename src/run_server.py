@@ -8,13 +8,14 @@ only, apart from asking platformdirs where the data folder is, as the server doe
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import threading
-import time
+from collections.abc import Callable
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,9 @@ BUNDLED_COMMAND = [sys.executable, "-I", "-m", "kamu_ilan_mcp.server"]
 AUTO_UPDATE = "KAMU_ILAN_AUTO_UPDATE"
 HANG_SECONDS = 45.0  # a version that never answered and is silent this long is broken
 _START_DELAY = 3.0  # the update check stays out of the way of the start
+RESCUE_SECONDS = 300.0  # the longest wait for an update when nothing can serve
+# store._USER_TABLES; a test keeps the two the same.
+USER_TABLES = ("profile", "goals", "tracking", "seen", "reviews")
 _STOPPED = {-signal.SIGINT, -signal.SIGTERM, *([-signal.SIGKILL] if os.name == "posix" else [])}
 
 
@@ -84,16 +88,44 @@ def backup(db: Path, app: Path, version: str) -> None:
     part.replace(target)
 
 
-def restore(db: Path, app: Path, version: str) -> None:
-    """Undo a migration of a version that never answered; nothing else is touched.
+def _same_user_data(saved: Path, db: Path) -> bool:
+    """Nothing the person saved has changed since the copy was made."""
+    try:
+        with (
+            closing(sqlite3.connect(saved, timeout=10)) as before,
+            closing(sqlite3.connect(db, timeout=10)) as now,
+        ):
+            for table in USER_TABLES:
+                columns = [row[1] for row in before.execute(f"PRAGMA table_info({table})")]
+                if not columns:
+                    if now.execute(f"SELECT 1 FROM {table}").fetchone():  # noqa: S608
+                        return False
+                    continue
+                wanted = f"SELECT {', '.join(columns)} FROM {table}"  # noqa: S608
+                if sorted(map(repr, before.execute(wanted))) != sorted(
+                    map(repr, now.execute(wanted))
+                ):
+                    return False
+    except sqlite3.Error:
+        return False
+    return True
 
-    Without a migration the older program can read the database, and whatever another
-    window saved meanwhile stays. The migrated file is kept too.
+
+def restore(db: Path, app: Path, version: str, understands: int | None) -> None:
+    """Undo the migration of a version that never answered, when that loses nothing.
+
+    The other install path (uvx) shares this database. A schema newer than the failed
+    version knows, or anything saved since the copy, was written by someone else and
+    stays; the copy is then kept too. Without a migration there is nothing to undo.
     """
     saved = app / "backup" / f"{version}.sqlite3"
     if not saved.exists():
         return
-    if _schema(db) > _schema(saved):
+    found = _schema(db)
+    if found > _schema(saved):
+        if understands is None or found > understands or not _same_user_data(saved, db):
+            log.warning("veritabanı geri alınmadı: başka bir kurulum yazmış olabilir")
+            return
         _copy(db, saved.with_name(f"failed-{version}.sqlite3"))
         _copy(saved, db)
         log.warning("veritabanı %s öncesindeki haline döndürüldü", version)
@@ -108,6 +140,17 @@ class Candidate:
     name: str
     command: list[str]
     folder: Path | None = None  # None for the bundled version
+
+    @property
+    def understands(self) -> int | None:
+        """The newest database schema this installed version can read."""
+        if self.folder is None:
+            return None
+        with suppress(OSError):
+            code = (self.folder / "src/kamu_ilan_mcp/store.py").read_text(encoding="utf-8")
+            if found := re.search(r"^SCHEMA_VERSION = (\d+)$", code, re.M):
+                return int(found[1])
+        return None
 
     @property
     def unproven(self) -> bool:
@@ -246,49 +289,103 @@ class _Relay:
                 saved.unlink(missing_ok=True)
 
 
-def supervise(found: list[Candidate], app: Path) -> int:
+def _try(relay: _Relay, candidate: Candidate, app: Path) -> int | None:
+    """Run one version; None when it broke before serving."""
     db = app.parent / "kamu.sqlite3"
-    relay = _Relay()
-    for candidate in found:
-        unproven = candidate.unproven
-        mark = None
-        try:
-            if unproven:
-                backup(db, app, candidate.name)
-            if candidate.folder:
-                mark = updater.in_use(candidate.folder)
-        except (OSError, sqlite3.Error, RuntimeError) as error:
-            log.warning("%s başlatılmadı (%s)", candidate.name, type(error).__name__)
-            continue
-        try:
-            code = relay.run(candidate)
-        finally:
-            if mark:
-                mark.unlink(missing_ok=True)
-        if code is not None:
-            return code
-        if candidate.folder is None:
-            break
-        log.warning("%s sürümü başlamadı", candidate.name)
+    unproven = candidate.unproven
+    mark = None
+    try:
         if unproven:
-            updater.mark_bad(app, candidate.name)
-            try:
-                restore(db, app, candidate.name)
-            except (OSError, sqlite3.Error) as error:
-                log.warning("veritabanı geri yüklenemedi (%s)", type(error).__name__)
+            backup(db, app, candidate.name)
+        if candidate.folder:
+            mark = updater.in_use(candidate.folder)
+    except (OSError, sqlite3.Error, RuntimeError) as error:
+        log.warning("%s başlatılmadı (%s)", candidate.name, type(error).__name__)
+        return None
+    try:
+        code = relay.run(candidate)
+    finally:
+        if mark:
+            mark.unlink(missing_ok=True)
+    if code is not None:
+        return code
+    log.warning("%s sürümü başlamadı", candidate.name)
+    if unproven:
+        understands = candidate.understands
+        try:
+            # A newer database is not this version's fault and is left alone.
+            if understands is None or _schema(db) <= understands:
+                updater.mark_bad(app, candidate.name)
+                restore(db, app, candidate.name, understands)
+        except (OSError, sqlite3.Error) as error:
+            log.warning("veritabanı geri yüklenemedi (%s)", type(error).__name__)
+    return None
+
+
+def supervise(found: list[Candidate], app: Path, again: Callable[[], list[Candidate]]) -> int:
+    """Serve from the first version that can; when none can, from what ``again`` brings."""
+    relay = _Relay()
+    tried: set[str] = set()
+    for round_ in (0, 1):
+        if round_:
+            found = [c for c in again() if c.folder and c.name not in tried]
+            if relay.closed:
+                break
+        for candidate in found:
+            tried.add(candidate.name)
+            code = _try(relay, candidate, app)
+            if code is None:
+                continue
+            if code and not relay.answered and code not in _STOPPED:
+                again()  # the client left a start that was failing: still repair it
+            return code
     return 1
 
 
 # --- updating -----------------------------------------------------------------------
 
 
-def _update_quietly(source: updater.Source, app: Path, current: str, uv: str, delay: float) -> None:
-    time.sleep(delay)
+class _Update:
+    """The one update check of this start, behind the running version."""
+
+    def __init__(
+        self, source: updater.Source, app: Path, current: str, uv: str, delay: float
+    ) -> None:
+        self._now = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, args=(source, app, current, uv, delay), daemon=True
+        )
+        self._thread.start()
+
+    def _run(self, source: updater.Source, app: Path, current: str, uv: str, delay: float) -> None:
+        self._now.wait(delay)
+        try:
+            if found := updater.update(source, app, current, uv, wait=RESCUE_SECONDS):
+                log.warning("%s sürümü kuruldu; bir sonraki açılışta kullanılacak", found)
+        except Exception as error:  # the running session must never notice
+            log.warning("güncelleme yapılamadı: %s", str(error)[:500] or type(error).__name__)
+
+    def finish(self) -> None:
+        """Start now, if it has not, and wait for the end."""
+        self._now.set()
+        self._thread.join(RESCUE_SECONDS)
+
+
+def _serve_alone() -> int:
+    """Run the bundled version in this process; its exit code."""
     try:
-        if found := updater.update(source, app, current, uv):
-            log.warning("%s sürümü kuruldu; bir sonraki açılışta kullanılacak", found)
-    except Exception as error:  # the running session must never notice
-        log.warning("güncelleme yapılamadı: %s", str(error)[:500] or type(error).__name__)
+        serve_bundled()
+    except SystemExit as error:
+        return error.code if isinstance(error.code, int) else int(error.code is not None)
+    except Exception as error:
+        log.error("paketteki sürüm çalışmadı (%s)", type(error).__name__)
+        return 1
+    return 0
+
+
+def _had_started() -> bool:
+    """The in-process server had begun to read the client's messages."""
+    return bool(getattr(sys.modules.get("kamu_ilan_mcp.server"), "serving", False))
 
 
 def main(source: updater.Source = updater.GITHUB, delay: float = _START_DELAY) -> None:
@@ -300,18 +397,29 @@ def main(source: updater.Source = updater.GITHUB, delay: float = _START_DELAY) -
         app = data_dir() / "app"
         found = candidates(app, bundled)
         uv = os.environ.get("UV") or shutil.which("uv")
+        update = None
         if uv and wants_updates(dict(os.environ)):
-            arguments = (source, app, found[0].name, uv, delay)
-            threading.Thread(target=_update_quietly, args=arguments, daemon=True).start()
+            update = _Update(source, app, found[0].name, uv, delay)
     except Exception as error:  # nothing about updating may keep the program from starting
         log.warning("güncellemeler kullanılamıyor (%s)", type(error).__name__)
         serve_bundled()
         return
-    if len(found) == 1:
-        serve_bundled()
-        return
+
+    def again() -> list[Candidate]:
+        if update is None:
+            return []
+        log.warning("hiçbir sürüm açılamadı; güncelleme bekleniyor")
+        update.finish()
+        return candidates(app, bundled)
+
     try:
-        code = supervise(found, app)
+        if len(found) > 1:
+            code = supervise(found, app, again)
+        elif (code := _serve_alone()) and update:
+            if _had_started():  # its messages are gone: the next start will be the good one
+                update.finish()
+            else:  # they still wait in stdin, so an update can answer them
+                code = supervise([], app, again)
     except KeyboardInterrupt:
         code = 0
     sys.exit(code)
