@@ -945,6 +945,8 @@ def _official_view(job: Job, rows: list[Position]) -> JobView:
     if not rows:
         return JobView(job=job, positions=job.positions)
     if _placeholder(job):
+        if len({_bare_title(row) for row in rows}) == 1:
+            rows = [row.model_copy(update={"sole_post": True}) for row in rows]
         return JobView(
             job=job, positions=rows, details_from={row.id: SourceName.kamu_ik for row in rows}
         )

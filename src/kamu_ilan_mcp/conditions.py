@@ -204,6 +204,13 @@ def title_faculties(title: str) -> list[str]:
     return _faculties(found["list"]) if found else []
 
 
+# Announcements that list the positions one by one head each block like this.
+BLOCK_HEADING = re.compile(
+    r"(?:pozisyonu|pozisyonlari|kadrosu|pozisyonunda istihdam edilebilmek) icin[\s:;]*$"
+)
+# A faculty requirement in words the list of names may not cover.
+_ANY_FACULTY = re.compile(r"fakulte(?:si|leri)(?:nden|nin)\b.*(?:mezun|bitirmis)")
+
 _WORD_NUMBERS = {
     "on sekiz": 18,
     "yirmi bes": 25,
@@ -1273,6 +1280,33 @@ def _code_conditions(job: Job, position: Position) -> list[Condition]:
     return found
 
 
+def _announced_faculty(job: Job) -> tuple[list[str], str] | None:
+    """The one faculty list that limits the whole announcement, and its clause.
+
+    None unless every sentence that asks for a faculty was read in full and names
+    the same list, with no departments beside it and no blocks by position.
+    """
+    reads = _read_cached(tuple((c.id, c.text) for c in job.clauses), True)
+    found: dict[frozenset[str], tuple[list[str], str]] = {}
+    for read in reads:
+        if BLOCK_HEADING.search(fold(read.clause.text)):
+            return None
+        if read.preferred:
+            continue
+        for sentence in sentences_of(read.clause.text):
+            folded = _strip_marker(fold(sentence)).rstrip(" .,;:")
+            conditions = _analyse_sentence(folded).conditions
+            named = [c.value for c in conditions if c.kind == K.faculty]
+            unnamed = _ANY_FACULTY.search(folded) and not _NOT_A_LIMIT.search(folded)
+            if not named and (unnamed or _demands(K.faculty, sentence)):
+                return None
+            for value in named:
+                if value.other_ways:
+                    return None
+                found[frozenset(value.options)] = (value.options, read.clause.id)
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
 def extract(job: Job, position: Position) -> list[Condition]:
     """Conditions that may decide eligibility; anything doubtful is left out."""
     # A row without the job's own id was attached from Kamu İK.
@@ -1301,8 +1335,16 @@ def extract(job: Job, position: Position) -> list[Condition]:
         x.kind == K.faculty and x.value.options == named for x in found
     ):
         found.append(_condition(K.faculty, options=named))
-    # With no ad text (a Kamu İK listing) it is not known whether equivalents are accepted.
-    unread = job.source == SourceName.kamu_ik or job.text_status != "ok"
+    # A listing row that is the announcement's one post takes its faculty limit,
+    # which the rule for attached rows would otherwise leave unread.
+    readable = any(x.kind == K.faculty and x.value.options != [UNCLEAR] for x in found)
+    official = job.source != SourceName.kamu_ik and job.text_status == "ok"
+    sole = attached and position.sole_post and official and not readable
+    if sole and (limit := _announced_faculty(job)):
+        options, clause_id = limit
+        taken = _condition(K.faculty, options=options, borrowed=True, or_equivalent=True)
+        found = [x for x in found if x.kind != K.faculty]
+        found.append(taken.model_copy(update={"clause_id": clause_id}))
     if any(x.kind == K.faculty for x in found) and (
         unread or any(_EQUIVALENT.search(fold(c.text)) for c in job.clauses + position.clauses)
     ):
@@ -1506,7 +1548,7 @@ FACULTY_APART = "ilanda sayılmıyor; denkliğiniz varsa kuruma sorun."
 def _check_faculty(value: ConditionValue, own: Education | None) -> Result:
     degree = own is not None and _ORDER.index(own.level) >= _ORDER.index(EducationLevel.lisans)
     if own is not None and not degree:
-        return _NOT_MET, "İlan fakülte mezunu (lisans) istiyor."
+        return _UNKNOWN if value.borrowed else _NOT_MET, "İlan fakülte mezunu (lisans) istiyor."
     if own is None or own.faculty is None:
         return _UNKNOWN, (
             "İlan fakülte şartı koyuyor; fakülteniz kayıtlı değil. Sonucu bu tek cevap belirler."

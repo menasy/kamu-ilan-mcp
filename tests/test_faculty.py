@@ -11,18 +11,21 @@ from pydantic import ValidationError
 from kamu_ilan_mcp.conditions import check, extract
 from kamu_ilan_mcp.eligibility import (
     clauses_to_review,
+    faculty_apart,
     final_status,
     profile_hash,
     text_version_of,
 )
 from kamu_ilan_mcp.faculty import normalise
 from kamu_ilan_mcp.filters import Candidate, apply_filters
+from kamu_ilan_mcp.merge import job_view
 from kamu_ilan_mcp.models import (
     ClauseReview,
     Education,
     EducationLevel,
     Filter,
     Goal,
+    MergedJob,
     PositionDetails,
     Profile,
     Review,
@@ -31,6 +34,7 @@ from kamu_ilan_mcp.models import (
     Verdict,
 )
 from kamu_ilan_mcp.store import Store
+from kamu_ilan_mcp.text import split_clauses
 
 from .test_conditions import NOW, make
 from .test_server import call, ctx, error, text_of  # noqa: F401
@@ -461,3 +465,81 @@ def test_a_listing_title_alone_never_refuses_a_faculty():
         c for c in check(extract(job, position), profile, NOW) if c.condition.kind == "faculty"
     ]
     assert [c.verdict for c in found] == [Verdict.unknown]
+
+
+# --- a listing row attached to the announcement ---------------------------------
+
+SOLE = "Müfettiş Yardımcısı"
+TWO_LISTS = f"{FACULTIES}\nMühendislik fakültelerinden mezun olmak."
+
+
+def attached(text, *titles, faculty="Uygulamalı Bilimler", position_texts=()):
+    """An SBB announcement with Kamu İK rows attached, as a search judges them."""
+    official, _ = make(job_text=text, source=SourceName.sbb)
+    official.text_status = "ok"
+    extras = []
+    for n, title in enumerate(titles or (SOLE,)):
+        extra, row = make(source=SourceName.kamu_ik)
+        row.id = f"kamu_ik:{n}#1"
+        row.title = title
+        extras.append(extra.model_copy(update={"id": f"kamu_ik:{n}", "positions": [row]}))
+    merged = MergedJob(id=official.id, primary=official, sources=[official, *extras])
+    view = job_view(merged)
+    profile = Profile(educations=[diploma(faculty)])
+    found = []
+    for row in view.positions:
+        checks = check(extract(view.job, row), profile, NOW)
+        verdicts = [c.verdict for c in checks if c.condition.kind.value == "faculty"]
+        status = final_status(view.job, row, profile, checks, None)
+        found.append((verdicts, faculty_apart(checks), status.status))
+    return found
+
+
+@pytest.mark.parametrize("text", [FACULTIES, EQUIVALENT])
+def test_the_one_post_of_an_announcement_takes_its_faculty_limit(text):
+    ((verdicts, apart, status),) = attached(text)
+    assert verdicts == [Verdict.unknown] and apart and status == Status.maybe
+    ((verdicts, apart, _),) = attached(text, faculty="İİBF")
+    assert verdicts == [Verdict.met] and not apart
+    ((verdicts, apart, _),) = attached(text, faculty=None)
+    assert verdicts == [Verdict.unknown] and not apart
+
+
+def test_rows_of_one_post_all_take_the_limit():
+    found = attached(EQUIVALENT, SOLE, SOLE)
+    assert [apart for _, apart, _ in found] == [True, True]
+
+
+@pytest.mark.parametrize(
+    ("text", "titles"),
+    [
+        (FACULTIES, (SOLE, "Mühendis")),  # two posts
+        (TWO_LISTS, (SOLE,)),
+        (
+            "Hukuk fakülteleri ile endüstri mühendisliği bölümlerinden mezun olmak.",
+            (SOLE,),
+        ),
+        (f"{FACULTIES}\nİslami İlimler Fakültesinden mezun olmak.", (SOLE,)),
+        ("1) Avukat pozisyonu için:\na) Hukuk fakültesinden mezun olmak.", (SOLE,)),
+    ],
+)
+def test_otherwise_the_announcement_limits_no_attached_row(text, titles):
+    for _, apart, status in attached(text, *titles):
+        assert not apart and status != Status.not_eligible
+
+
+def test_an_attached_row_refused_for_another_reason_stays_refused():
+    text = f"{FACULTIES}\nYalnız erkek adaylar alınacaktır."
+    official, _ = make(job_text=text, source=SourceName.sbb)
+    official.text_status = "ok"
+    extra, row = make(source=SourceName.kamu_ik)
+    row.id = "kamu_ik:1#1"
+    row.title = f"{SOLE} (Erkek)"
+    extra = extra.model_copy(update={"id": "kamu_ik:1", "positions": [row]})
+    view = job_view(MergedJob(id=official.id, primary=official, sources=[official, extra]))
+    profile = Profile(gender="female", educations=[diploma("Uygulamalı Bilimler")])
+    checks = check(extract(view.job, view.positions[0]), profile, NOW)
+    assert not faculty_apart(checks)
+    assert final_status(view.job, view.positions[0], profile, checks, None).status == (
+        Status.not_eligible
+    )

@@ -183,6 +183,8 @@ class Position(BaseModel):
     # What Kamu İK states where the official record states no job type. Only the
     # job-type filter reads it, so that no verdict rests on it.
     borrowed_job_type: JobType | None = None
+    # An attached row of an announcement whose listed rows all name this one post.
+    sole_post: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class Job(BaseModel):
@@ -574,6 +576,8 @@ class ConditionValue(BaseModel):
     # A faculty limit: equivalents are accepted, or departments are accepted beside it.
     or_equivalent: bool = Field(default=False, exclude_if=lambda value: not value)
     other_ways: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Taken from the announcement for a listing row attached to it: never refuses.
+    borrowed: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class Condition(BaseModel):
@@ -829,6 +833,7 @@ class SearchResult(BaseModel):
     not_eligible_hidden: int = 0
     faculty_apart: int = 0  # ads left out: the faculty is not listed, equivalents accepted
     faculties: list[str] = Field(default_factory=list)  # the saved ones
+    faculty_apart_rows: int = 0  # rows left out of the ads that are listed
     tracked_change_count: int = 0
     missing_profile_fields: list[str] = Field(default_factory=list)
     # Profile field -> undecided jobs of this section that ask for it.

@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 
 from .conditions import (
+    BLOCK_HEADING,
     CHECK_NAME,
     FACULTY_APART,
     INFORMATION,
@@ -90,10 +91,6 @@ _REQUIRED_ACTION = re.compile(
 )
 _PURE_TITLE = re.compile(r"(?:sartlar|sartlari|kosullar|kosullari|nitelikler)[\W]*$")
 
-# Announcements that list the positions one by one head each block like this.
-_BLOCK_HEADING = re.compile(
-    r"(?:pozisyonu|pozisyonlari|kadrosu|pozisyonunda istihdam edilebilmek) icin[\s:;]*$"
-)
 _LETTER_ITEM = re.compile(r"\s*(?:[-•]\s*)?[a-zçğıöşü]\s*[).]")
 _NUMBER_ITEM = re.compile(r"\s*\d{1,2}\.\s")  # sub-items of a lettered item
 
@@ -241,7 +238,7 @@ def _reviewed_elsewhere(job: Job, position: Position) -> set[str]:
     block: list[str] | None = None
     listing = False  # the block has an item that opens a numbered list
     for clause in job.clauses:
-        if _BLOCK_HEADING.search(fold(clause.text)):
+        if BLOCK_HEADING.search(fold(clause.text)):
             block, listing = [clause.id], False
             blocks.append(block)
         elif block is not None and _LETTER_ITEM.match(clause.text):
@@ -254,7 +251,7 @@ def _reviewed_elsewhere(job: Job, position: Position) -> set[str]:
     if not any(len(b) > 1 and repeated.issuperset(b[1:]) for b in blocks):
         return repeated
     headings = {c.id: _post_named(c.text) for c in job.clauses}
-    own = {_post_named(c.text) for c in position.clauses if _BLOCK_HEADING.search(fold(c.text))}
+    own = {_post_named(c.text) for c in position.clauses if BLOCK_HEADING.search(fold(c.text))}
     for heading, *items in blocks:
         # A block the position shares half of may be its own, reworded.
         if headings[heading] not in own and 2 * len(repeated & set(items)) < len(items):
