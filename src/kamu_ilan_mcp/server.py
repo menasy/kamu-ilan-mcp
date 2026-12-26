@@ -150,8 +150,9 @@ _Value = Annotated[str, Field(max_length=_MAX_INPUT)]
 INSTRUCTIONS = """\
 Kamu İlan finds open Turkish public-sector job announcements. Answer the user in Turkish.
 Workflow:
-1. Call kamu_get_profile first. If the profile is empty, call kamu_setup; if the user \
-already told about themselves, save that instead (after a yes) without opening the form.
+1. Call kamu_get_profile first; if the user asks to set up, call kamu_setup at once \
+instead. An empty profile also means kamu_setup. If the user already told about \
+themselves, save that (after a yes) without opening the form.
 2. Ask the general conditions once, as one list. List the exact profile values and every \
 filter of each goal to be saved, then get a yes before saving. If the user has no \
 certificate, experience or the like, save that in facts.
@@ -163,8 +164,9 @@ empty (answers=[]). Pass any goal_id given there to both.
 5. Show briefly: status, main reason, deadline, official source. State a status only when a \
 tool returned it for that exact position; otherwise say it was not evaluated. Status words \
 are exactly Uygun, Uygun olabilir, Uygun değil; never upgrade one.
-6. Call kamu_mark_seen with only ids that appear in your reply to the user. For more jobs, \
-search with only_new=true (not offset, which can shift).
+6. When the user asks for more or for new jobs, and in a daily summary: call \
+kamu_mark_seen with only ids that appear in your reply, then search with only_new=true \
+(not offset, which can shift).
 "Bu sefer" means a temporary search filter; "artık" means a saved goal change. "İzmir'e de \
 bak" adds (add_to_saved=true); "yalnız İzmir" replaces.
 Qualification codes (nitelik kodu): if the user gives codes or attaches an ÖSYM PDF, read it \
@@ -2043,8 +2045,10 @@ def create_server(
         key = old.job_id if old else job.merged.id
         # The store keys a job; the row asked about is kept as the note's first line.
         rows = [p for p in job.view.job.positions if p.id == ident]
-        row = _row_line(rows[0]) if rows else _split_note(old.note if old else "")[0]
-        kept = "\n".join(x for x in (row, clean(note)) if x)
+        old_row, old_said = _split_note(old.note if old else "")
+        row = _row_line(rows[0]) if rows else old_row
+        said = clean(note) or old_said  # a change of state alone keeps the person's note
+        kept = "\n".join(x for x in (row, said) if x)
         try:
             store.set_tracking(key, state, kept, now)
         except KeyError:
@@ -2059,6 +2063,8 @@ def create_server(
         message = f"{TRACK_LABELS[state]}: {short(job.view.job.institution, 70)}"
         if row:
             message += f"\n{row}"
+        if old_said and said != old_said:
+            message += f"\nEski not: {old_said}"
         return _result(message, TrackOut(job_id=key, message=message))
 
     @server.tool(
@@ -2253,8 +2259,8 @@ def create_server(
     )
     def ilk_kurulum() -> str:
         return (
-            "Kamu ilanları için kurulum yapalım. Önce kayıtlı profilime bak. Boşsa kamu_setup "
-            "çağır; kendimi zaten anlattıysam formu açma, anladıklarını onayımla kaydet. Eksik "
+            "Kamu ilanları için kurulum yapalım: kamu_setup çağır. Kendimi zaten anlattıysam "
+            "formu açma, anladıklarını onayımla kaydet. Eksik "
             "kalan genel şartları tek listede bir kez sor, sonra ilk aramayı yap."
         )
 

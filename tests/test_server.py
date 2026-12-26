@@ -7,6 +7,7 @@ import threading
 import uuid
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -2134,3 +2135,16 @@ def test_a_possible_duplicate_is_named_by_an_id_that_opens(ctx):
         )
         assert said in notes
         assert not any(n.endswith(other.id) for n in notes)
+
+
+async def test_a_new_state_keeps_the_note_and_a_new_note_names_the_old_one(ctx):
+    job = ctx.add("a")
+    async with Client(ctx.server) as client:
+        track = partial(call, client, "kamu_track_job", job_id=job.id)
+        await track(state="saved", note="belgeleri hazırla")
+        applied = await track(state="applied")
+        kept = text_of(await call(client, "kamu_list_tracked"))
+        renamed = await track(state="applied", note="dilekçe verildi")
+    assert "not: belgeleri hazırla" in kept
+    assert "Eski not" not in text_of(applied)
+    assert "Eski not: belgeleri hazırla" in text_of(renamed)
