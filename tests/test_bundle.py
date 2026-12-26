@@ -2,12 +2,14 @@
 
 import importlib.util
 import json
+import re
 import struct
 import tomllib
 import zipfile
 from pathlib import Path
 
 import pytest
+from packaging.markers import Marker
 
 from tests.test_server import TOOLS
 
@@ -92,6 +94,11 @@ def test_development_tools_are_not_installed_however_it_is_started(bundle):
     project = tomllib.loads(_read(bundle, "pyproject.toml").decode())
     assert project["tool"]["uv"]["default-groups"] == []
     assert "required-version" not in project["tool"]["uv"]
+    assert project["tool"]["uv"]["constraint-dependencies"]  # the repository's own stay
+    # uv writes the setting into the lock too; a lock without it is rewritten at first start.
+    locked = tomllib.loads(_read(bundle, "uv.lock").decode())["package"]
+    (own,) = [p for p in locked if p["name"] == "kamu-ilan-mcp"]
+    assert own["default-groups"] == []
     assert _read(bundle, ".python-version").strip() == b"3.13"
 
 
@@ -100,3 +107,63 @@ def test_the_icon_is_a_512_pixel_png_with_transparency(bundle):
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     width, height, depth, colour = struct.unpack(">IIBB", data[16:26])
     assert (width, height, depth, colour) == (512, 512, 8, 6)
+
+
+# A package without a ready wheel is compiled on the person's computer, which has no compiler.
+_TARGETS = {
+    "Windows x64": ("win32", "AMD64", r"win_amd64"),
+    "Windows ARM64": ("win32", "ARM64", r"win_arm64"),
+    "macOS Intel": ("darwin", "x86_64", r"macosx_\d+_\d+_(x86_64|universal2)"),
+    "macOS ARM": ("darwin", "arm64", r"macosx_\d+_\d+_(arm64|universal2)"),
+    "Linux x64": ("linux", "x86_64", r"manylinux[^-]*x86_64"),
+}
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_every_locked_package_has_a_ready_wheel(target):
+    system, machine, tag = _TARGETS[target]
+    python = (ROOT / ".python-version").read_text().strip()
+    environment = {
+        "sys_platform": system,
+        "platform_machine": machine,
+        "platform_system": {"win32": "Windows", "darwin": "Darwin", "linux": "Linux"}[system],
+        "platform_python_implementation": "CPython",
+        "python_version": python,
+        "python_full_version": f"{python}.0",
+    }
+
+    def applies(entry: dict) -> bool:
+        markers = entry.get("resolution-markers") or filter(None, [entry.get("marker")])
+        found = [Marker(m).evaluate(environment) for m in markers]
+        return not found or any(found)
+
+    locked = tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+    cp = "cp" + python.replace(".", "")
+    ready = re.compile(rf"-(py3-none|py2\.py3-none|{cp}-{cp}|cp3\d+-abi3)-[^-]*({tag}|any)\.whl$")
+    seen: set[str] = set()
+    missing = []
+    todo: list[tuple[dict, str]] = [({"name": "kamu-ilan-mcp"}, "")]
+    while todo:
+        wanted, extra = todo.pop()
+        (package,) = [
+            p
+            for p in locked
+            if p["name"] == wanted["name"]
+            and wanted.get("version", p.get("version")) == p.get("version")
+            and applies(p)
+        ]
+        if (key := f"{package['name']}[{extra}]") in seen:
+            continue
+        seen.add(key)
+        if package["name"] != "kamu-ilan-mcp" and not any(
+            ready.search(w["url"]) for w in package.get("wheels", [])
+        ):
+            missing.append(f"{package['name']} {package.get('version')}")
+        depends = (
+            package.get("optional-dependencies", {}).get(extra, [])
+            if extra
+            else package.get("dependencies", [])
+        )
+        for dependency in filter(applies, depends):
+            todo += [(dependency, e) for e in ["", *dependency.get("extra", [])]]
+    assert len(seen) > 20 and not missing

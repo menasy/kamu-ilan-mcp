@@ -17,7 +17,11 @@ ENTRY = "src/run_server.py"
 ICON_SIZE = 512
 _FILES = ("pyproject.toml", "uv.lock", ".python-version", "README.md")
 # Without this a host that runs the entry point itself would also install the test tools.
-_NO_DEV_GROUP = "\n[tool.uv]\ndefault-groups = []\n"
+# uv records it in the lock as well; a lock without the line is rewritten at first start.
+_NO_DEV_GROUP = {
+    "pyproject.toml": "[tool.uv]\n",
+    "uv.lock": 'source = { editable = "." }\n',
+}
 
 TOOLS = [
     ("kamu_get_profile", "Kayıtlı profilinizi ve iş hedeflerinizi gösterir."),
@@ -127,10 +131,11 @@ def _text(path: Path) -> bytes:
 def contents() -> dict[str, bytes]:
     version = _version()
     found = {name: _text(ROOT / name) for name in _FILES}
-    project = found["pyproject.toml"].decode()
-    if "[tool.uv]" in project:
-        raise SystemExit("pyproject.toml already has [tool.uv]; add default-groups = [] there.")
-    found["pyproject.toml"] = (project + _NO_DEV_GROUP).encode()
+    for name, after in _NO_DEV_GROUP.items():
+        text = found[name].decode()
+        if text.count(after) != 1 or "default-groups" in text:
+            raise SystemExit(f"{name}: cannot add default-groups = [] after {after!r}.")
+        found[name] = text.replace(after, f"{after}default-groups = []\n").encode()
     # Named kinds only: a data file or note left beside the sources never gets in.
     for pattern in ("*.py", "data/*.json"):
         for path in (ROOT / "src").rglob(pattern):
