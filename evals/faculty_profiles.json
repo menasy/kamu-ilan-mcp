@@ -1,0 +1,127 @@
+{
+ "f_uyg": {
+  "profile": {
+   "educations": [
+    {
+     "level": "lisans",
+     "department": "Yönetim Bilişim Sistemleri",
+     "graduated_on": "2023-06-30",
+     "faculty": "Uygulamalı Bilimler"
+    }
+   ],
+   "kpss": [
+    {
+     "year": 2026,
+     "type": "P3",
+     "score": 90
+    },
+    {
+     "year": 2026,
+     "type": "P4",
+     "score": 90
+    },
+    {
+     "year": 2026,
+     "type": "P17",
+     "score": 90
+    },
+    {
+     "year": 2026,
+     "type": "P48",
+     "score": 90
+    }
+   ],
+   "birth_date": "2000-06-15",
+   "residence_province": "Ankara",
+   "gender": "male",
+   "military_status": "completed",
+   "disability": false,
+   "former_convict": false,
+   "general_conditions_confirmed_on": "2026-12-24",
+   "driving_licences": []
+  }
+ },
+ "f_iibf": {
+  "profile": {
+   "educations": [
+    {
+     "level": "lisans",
+     "department": "Yönetim Bilişim Sistemleri",
+     "graduated_on": "2023-06-30",
+     "faculty": "İktisadi ve İdari Bilimler"
+    }
+   ],
+   "kpss": [
+    {
+     "year": 2026,
+     "type": "P3",
+     "score": 90
+    },
+    {
+     "year": 2026,
+     "type": "P4",
+     "score": 90
+    },
+    {
+     "year": 2026,
+     "type": "P17",
+     "score": 90
+    },
+    {
+     "year": 2026,
+     "type": "P48",
+     "score": 90
+    }
+   ],
+   "birth_date": "2000-06-15",
+   "residence_province": "Ankara",
+   "gender": "male",
+   "military_status": "completed",
+   "disability": false,
+   "former_convict": false,
+   "general_conditions_confirmed_on": "2026-12-24",
+   "driving_licences": []
+  }
+ },
+ "f_none": {
+  "profile": {
+   "educations": [
+    {
+     "level": "lisans",
+     "department": "Yönetim Bilişim Sistemleri",
+     "graduated_on": "2023-06-30"
+    }
+   ],
+   "kpss": [
+    {
+     "year": 2026,
+     "type": "P3",
+     "score": 90
+    },
+    {
+     "year": 2026,
+     "type": "P4",
+     "score": 90
+    },
+    {
+     "year": 2026,
+     "type": "P17",
+     "score": 90
+    },
+    {
+     "year": 2026,
+     "type": "P48",
+     "score": 90
+    }
+   ],
+   "birth_date": "2000-06-15",
+   "residence_province": "Ankara",
+   "gender": "male",
+   "military_status": "completed",
+   "disability": false,
+   "former_convict": false,
+   "general_conditions_confirmed_on": "2026-12-24",
+   "driving_licences": []
+  }
+ }
+}
