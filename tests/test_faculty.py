@@ -16,10 +16,13 @@ from kamu_ilan_mcp.eligibility import (
     text_version_of,
 )
 from kamu_ilan_mcp.faculty import normalise
+from kamu_ilan_mcp.filters import Candidate, apply_filters
 from kamu_ilan_mcp.models import (
     ClauseReview,
     Education,
     EducationLevel,
+    Filter,
+    Goal,
     PositionDetails,
     Profile,
     Review,
@@ -375,3 +378,55 @@ async def test_search_lists_a_listed_or_unsaid_faculty(ctx):
         for faculty in ("İİBF", None):
             ctx.store.save_profile(Profile(educations=[diploma(faculty)]))
             assert "fakulte Belediyesi" in await search_text(client)
+
+
+# --- the filter ---------------------------------------------------------------
+
+
+def filtered(text, value, *, effect="must", title=None, **filter_fields):
+    job, position = make(text)
+    if title:
+        position.title = title
+    f = Filter(field="faculty", values=[value], effect=effect, **filter_fields)
+    found = apply_filters(
+        Goal(name="g", filters=[f]), [Candidate(job=job, position=position, status=Status.maybe)]
+    )
+    return bool(found.kept)
+
+
+HUKUK = "Müfettiş Yardımcılığı (Hukuk Fakültesi - 15 Kontenjan)"
+
+
+def test_filter_by_the_faculty_an_ad_asks_for():
+    assert filtered(FACULTIES, "İİBF")
+    assert not filtered(FACULTIES, "Uygulamalı Bilimler")
+    assert not filtered(FACULTIES, "iktisadi idari", effect="exclude")
+    assert filtered(FACULTIES, "Uygulamalı Bilimler", effect="exclude")
+    # A row named for one faculty asks only for that one.
+    assert not filtered(EQUIVALENT, "İİBF", title=HUKUK)
+    assert filtered(EQUIVALENT, "Hukuk", title=HUKUK)
+
+
+def test_a_row_without_a_faculty_limit_is_never_hidden_and_never_named():
+    text = "Lisans mezunu olmak."
+    assert filtered(text, "İİBF", effect="exclude")
+    assert not filtered(text, "İİBF")
+    assert not filtered(text, "İİBF", include_unknown=True)
+
+
+def test_an_unreadable_limit_is_unknown_to_the_filter():
+    text = (
+        "Mühendislik fakültelerinin makine bölümlerinden veya teknik eğitim veren okulların "
+        "ilgili bölümlerinden mezun olmak."
+    )
+    assert not filtered(text, "Mühendislik")
+    assert filtered(text, "Mühendislik", include_unknown=True)
+    assert filtered(text, "Mühendislik", effect="exclude")
+
+
+async def test_asking_for_a_faculty_shows_the_ads_set_apart(ctx):
+    ctx.add("fakulte", EQUIVALENT)
+    ctx.store.save_profile(Profile(educations=[diploma("Uygulamalı Bilimler")]))
+    async with Client(ctx.server) as client:
+        wanted = [{"field": "faculty", "values": ["İİBF"]}]
+        assert "fakulte Belediyesi" in await search_text(client, filters=wanted)

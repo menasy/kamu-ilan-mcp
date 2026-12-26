@@ -1339,7 +1339,7 @@ def create_server(
         description=(
             "Create a job goal (no goal_id) or change one; other filters stay. Filter fields: "
             "province, district, institution, institution_type, "
-            "occupation (e.g. temizlik), department, education, job_type (surekli_isci, "
+            "occupation (e.g. temizlik), department, faculty, education, job_type (surekli_isci, "
             "gecici_isci, sozlesmeli, memur, akademik), kpss_type (P3, P93, P94), kpss_min, "
             "kpss_required (evet/yok), count, published, deadline, application_method, residence, "
             "age, gender, licence, experience, language, ales, military, duration (daimi/gecici), "

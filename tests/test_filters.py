@@ -158,7 +158,11 @@ CASES = {
 
 
 def test_every_field_is_covered():
-    assert set(FIELDS) == set(CASES) | {"code", "osym_code"}  # codes: see below
+    assert set(FIELDS) == set(CASES) | {
+        "code",
+        "osym_code",
+        "faculty",
+    }  # see below and test_faculty
 
 
 def _kept(c, f):

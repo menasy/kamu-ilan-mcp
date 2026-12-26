@@ -26,6 +26,7 @@ from difflib import SequenceMatcher, get_close_matches
 from functools import cached_property, lru_cache
 from typing import Literal
 
+from . import faculty
 from .conditions import (
     INFORMATION,
     UNCLEAR,
@@ -274,6 +275,9 @@ def _named(view: _View, f: Filter, topic: str, have: list[str], hit: bool) -> Ma
     if view.silent(topic):
         return _decide(True, bool(wanted & _NO))
     return "unknown"
+
+
+_FACULTY = ConditionKind.faculty
 
 
 # --- Fields ------------------------------------------------------------------
@@ -718,6 +722,19 @@ def _military(view: _View, f: Filter) -> Match:
     return _yes_no(required, f)
 
 
+def _faculty(view: _View, f: Filter) -> Match:
+    """The faculty an ad limits its degree to. A row with no limit names none."""
+    wanted = {faculty.key(name) for v in f.values if (name := faculty.normalise(v))}
+    if not wanted:
+        return "unknown"
+    stated = [c.value.options for c in extract(view.job, view.position) if c.kind == _FACULTY]
+    named = [{faculty.key(x) for x in options} for options in stated if options != [UNCLEAR]]
+    if named:  # a row's own title narrows the list of the whole ad
+        return _decide(True, bool(wanted & set.intersection(*named)))
+    read = view.job.text_status == "ok" or view.position.codes or view.is_row
+    return "no_match" if read and not stated else "unknown"
+
+
 def _durations(view: _View) -> list[str]:
     stated = view.position.structured.duration
     if stated:
@@ -885,6 +902,7 @@ FIELDS: dict[str, Callable[[_View, Filter], Match]] = {
     "institution_type": _institution_type,
     "occupation": _occupation,
     "department": _department,
+    "faculty": _faculty,
     "education": _education,
     "job_type": _job_type,
     "kpss_type": _kpss_type,

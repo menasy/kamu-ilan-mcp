@@ -679,9 +679,11 @@ def _passed(found: Any) -> set[str]:
 
 
 def _hidden(goal: Goal, judged: _Judged) -> bool:
-    asked = any(f.active and f.field == "status" for f in goal.filters)
+    asked = {f.field for f in goal.filters if f.active}
+    if goal.show_not_eligible or "status" in asked:
+        return False
     refused = judged.candidate.status == Status.not_eligible
-    return (refused or judged.apart) and not goal.show_not_eligible and not asked
+    return refused or (judged.apart and "faculty" not in asked)
 
 
 def goal_for_position(

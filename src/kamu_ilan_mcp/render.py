@@ -76,6 +76,7 @@ FIELD_LABELS = {
     "language": "Yabancı dil",
     "ales": "ALES",
     "military": "Askerlik",
+    "faculty": "Fakülte şartı",
     "duration": "Çalışma süresi",
     "quota_type": "Özel kontenjan",
     "status": "Uygunluk sonucu",
