@@ -430,3 +430,16 @@ async def test_asking_for_a_faculty_shows_the_ads_set_apart(ctx):
     async with Client(ctx.server) as client:
         wanted = [{"field": "faculty", "values": ["İİBF"]}]
         assert "fakulte Belediyesi" in await search_text(client, filters=wanted)
+
+
+@pytest.mark.parametrize("faculty", ["Uygulamalı Bilimler", None])
+async def test_the_review_view_shows_the_saved_faculty(ctx, faculty):
+    job = ctx.add(
+        "fakulte",
+        "Mühendislik fakültelerinin makine bölümlerinden veya teknik eğitim veren okulların "
+        "ilgili bölümlerinden mezun olmak.",
+    )
+    ctx.store.save_profile(Profile(educations=[diploma(faculty)]))
+    async with Client(ctx.server) as client:
+        text = text_of(await call(client, "kamu_get_job", position_ids=[job.positions[0].id]))
+    assert ("Kayıtlı fakülte: Uygulamalı Bilimler Fakültesi" in text) == bool(faculty)

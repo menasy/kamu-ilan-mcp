@@ -1908,6 +1908,9 @@ def create_server(
                 profile_notes.append(f"Kayıtlı ek bilgiler (tekrar sormayın): {facts_text}")
             if profile.general_conditions_confirmed_on:
                 profile_notes.append("Kullanıcı genel şartları sağladığını onayladı.")
+            if faculties := [f"{e.faculty} Fakültesi" for e in profile.educations if e.faculty]:
+                if any("akülte" in r for job in jobs for p in job.positions for r in p.reasons):
+                    profile_notes.append(f"Kayıtlı fakülte: {', '.join(faculties)}.")
         if procedural:
             profile_notes.append(
                 f"Cevap gerekmeyen {procedural} usul cümlesi gizlendi (include_all_text=true)."
