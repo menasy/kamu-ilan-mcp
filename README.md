@@ -15,28 +15,27 @@ ilanları bilgilerinizle karşılaştırsın, size uyanları nedenleriyle göste
 
 ## Kurulum
 
-### Claude Desktop
+İki yoldan birini seçin; ikisi de aynı programı kurar.
 
-1. [Son sürüm sayfasından](https://github.com/menasy/kamu-ilan-mcp/releases/latest) `.mcpb` uzantılı
-   dosyayı indirin.
+| Yol | Hangi uygulamalar | Gerekenler | Yeni sürüm |
+|---|---|---|---|
+| [Dosyayla](#dosyayla-kurulum) | Claude Desktop | Yok | Yeni dosyayı kurarsınız |
+| [Komutla](#komutla-kurulum) | Claude Desktop, Claude Code, Codex, Antigravity ve diğerleri | Git ve uv | Kendiliğinden gelir |
+
+Telefonda ve tarayıcıda çalışmaz.
+
+### Dosyayla kurulum
+
+1. [kamu-ilan-mcp.mcpb](https://github.com/menasy/kamu-ilan-mcp/releases/latest/download/kamu-ilan-mcp.mcpb)
+   dosyasını indirin.
 2. Claude Desktop'ta **Settings → Extensions** sayfasını açın, dosyayı sayfaya sürükleyin ve
    **Install** düğmesine basın.
 3. Yeni bir sohbete "Bana uygun kamu ilanı var mı?" yazın.
 
-Başka bir program kurmanız gerekmez. İlk açılışta gerekli dosyalar ve ilanlar indirildiği için birkaç
-dakika bekleyebilirsiniz.
-
 **Settings** menüsünde **Extensions** yoksa **Desktop app** bölümündeki **Extensions → Manage** yolunu
-izleyin. Yeni sürüme geçmek için yeni dosyayı aynı şekilde kurun.
+izleyin.
 
-> [!TIP]
-> Claude bir aracı ilk kez kullanırken izin isteyebilir. **Always allow** seçerseniz aynı araç için
-> yeniden sormaz.
-
-### Diğer uygulamalar
-
-Claude Code, Codex, Antigravity ve yerel MCP sunucusu destekleyen diğer uygulamalara da eklenebilir.
-Telefonda ve tarayıcıda çalışmaz.
+### Komutla kurulum
 
 Önce iki ücretsiz programı kurun: [Git](https://git-scm.com/downloads) ve
 [uv](https://docs.astral.sh/uv/getting-started/installation/). uv, Python'u ve gerekli paketleri kendisi
@@ -54,9 +53,10 @@ claude mcp add --scope user kamu-ilan -- uvx --from git+https://github.com/menas
 codex mcp add kamu-ilan -- uvx --from git+https://github.com/menasy/kamu-ilan-mcp kamu-ilan-mcp
 ```
 
-**Antigravity ve diğerleri**
+**Claude Desktop, Antigravity ve diğerleri**
 
-Uygulamanın MCP ayar dosyasına şu kaydı ekleyin. Antigravity'de bu dosya
+Uygulamanın MCP ayar dosyasına şu kaydı ekleyin, sonra uygulamayı tamamen kapatıp açın. Claude
+Desktop'ta dosyayı **Settings → Developer → Edit Config** açar. Antigravity'de dosya
 `~/.gemini/config/mcp_config.json` yolundadır.
 
 ```json
@@ -73,8 +73,6 @@ Uygulamanın MCP ayar dosyasına şu kaydı ekleyin. Antigravity'de bu dosya
 Uygulama `uvx` komutunu bulamazsa `command` değerine tam yolunu yazın. Yolu Linux ve macOS'ta
 `command -v uvx`, Windows PowerShell'de `(Get-Command uvx).Source` komutu gösterir.
 
-Bu yolla kurduğunuzda program her açılışta son sürümü kendisi alır.
-
 <details>
 <summary><b>Kurulumu yapay zekâya yaptırma</b></summary>
 
@@ -84,8 +82,8 @@ Komut çalıştırabilen asistanınıza şu metni gönderin:
 "Kamu İlan MCP" sunucusunu bu bilgisayarda kullandığım yapay zekâ uygulamasına ekle.
 Belge: https://github.com/menasy/kamu-ilan-mcp
 
-1. Hangi uygulamaya ekleyeceğini bilmiyorsan sor. Claude Desktop ise belgedeki .mcpb dosyasını
-   nasıl kuracağımı anlat ve dur; başka işlem gerekmez.
+1. Hangi uygulamaya ekleyeceğini bilmiyorsan sor. Claude Desktop ise önce belgedeki "Dosyayla
+   kurulum" yolunu öner; onu seçersem adımları anlat ve dur.
 2. `git` ve `uv` kurulu mu bak. Eksikse ne işe yaradığını bir cümleyle anlat ve onayımla resmî
    sitesinden kur.
 3. Yapacağın değişikliği göster ve bir kez onay al. Sonra sunucuyu ekle:
@@ -101,6 +99,14 @@ T.C. kimlik numarası, şifre veya API anahtarı isteme. Hata olursa gerçek hat
 ```
 
 </details>
+
+### İlk açılış
+
+Gerekli dosyalar ve ilanlar indirildiği için birkaç dakika bekleyebilirsiniz.
+
+> [!TIP]
+> Claude bir aracı ilk kez kullanırken izin isteyebilir. **Always allow** seçerseniz aynı araç için
+> yeniden sormaz.
 
 ## Kullanım
 
