@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from packaging.markers import Marker
+from packaging.requirements import Requirement
 
 from tests.test_server import TOOLS
 
@@ -94,7 +95,6 @@ def test_development_tools_are_not_installed_however_it_is_started(bundle):
     project = tomllib.loads(_read(bundle, "pyproject.toml").decode())
     assert project["tool"]["uv"]["default-groups"] == []
     assert "required-version" not in project["tool"]["uv"]
-    assert project["tool"]["uv"]["constraint-dependencies"]  # the repository's own stay
     # uv writes the setting into the lock too; a lock without it is rewritten at first start.
     locked = tomllib.loads(_read(bundle, "uv.lock").decode())["package"]
     (own,) = [p for p in locked if p["name"] == "kamu-ilan-mcp"]
@@ -167,3 +167,26 @@ def test_every_locked_package_has_a_ready_wheel(target):
         for dependency in filter(applies, depends):
             todo += [(dependency, e) for e in ["", *dependency.get("extra", [])]]
     assert len(seen) > 20 and not missing
+
+
+# `uvx --from git+...` reads neither uv.lock nor [tool.uv]: only this list protects it.
+def _declared() -> list[Requirement]:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    return [Requirement(d) for d in project["dependencies"]]
+
+
+def test_a_new_major_version_cannot_arrive_by_itself():
+    # tzdata is numbered by year and carries new time zone rules; it stays open.
+    uncapped = [
+        r.name
+        for r in _declared()
+        if r.name != "tzdata" and not any(s.operator == "<" for s in r.specifier)
+    ]
+    assert not uncapped
+
+
+def test_intel_macs_are_held_to_a_cryptography_with_wheels():
+    (cap,) = [r for r in _declared() if r.name == "cryptography"]
+    assert str(cap.specifier) == "<49"
+    assert cap.marker.evaluate({"sys_platform": "darwin", "platform_machine": "x86_64"})
+    assert not cap.marker.evaluate({"sys_platform": "darwin", "platform_machine": "arm64"})

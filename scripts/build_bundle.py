@@ -19,7 +19,7 @@ _FILES = ("pyproject.toml", "uv.lock", ".python-version", "README.md")
 # Without this a host that runs the entry point itself would also install the test tools.
 # uv records it in the lock as well; a lock without the line is rewritten at first start.
 _NO_DEV_GROUP = {
-    "pyproject.toml": "[tool.uv]\n",
+    "pyproject.toml": "[build-system]\n",
     "uv.lock": 'source = { editable = "." }\n',
 }
 
@@ -131,11 +131,13 @@ def _text(path: Path) -> bytes:
 def contents() -> dict[str, bytes]:
     version = _version()
     found = {name: _text(ROOT / name) for name in _FILES}
-    for name, after in _NO_DEV_GROUP.items():
+    for name, anchor in _NO_DEV_GROUP.items():
         text = found[name].decode()
-        if text.count(after) != 1 or "default-groups" in text:
-            raise SystemExit(f"{name}: cannot add default-groups = [] after {after!r}.")
-        found[name] = text.replace(after, f"{after}default-groups = []\n").encode()
+        if text.count(anchor) != 1 or "default-groups" in text or "[tool.uv]" in text:
+            raise SystemExit(f"{name}: cannot add default-groups = [] at {anchor!r}.")
+        setting = "default-groups = []\n"
+        added = f"[tool.uv]\n{setting}\n{anchor}" if anchor.startswith("[") else anchor + setting
+        found[name] = text.replace(anchor, added).encode()
     # Named kinds only: a data file or note left beside the sources never gets in.
     for pattern in ("*.py", "data/*.json"):
         for path in (ROOT / "src").rglob(pattern):
