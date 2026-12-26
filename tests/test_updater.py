@@ -272,7 +272,7 @@ def test_a_lock_left_behind_expires(releases, app, uv):
 def test_a_lock_of_a_process_that_is_gone_does_not_block(releases, app, uv):
     releases.publish("0.2.0")
     app.mkdir(parents=True)
-    gone = subprocess.Popen(["/bin/true"])  # noqa: S603
+    gone = subprocess.Popen(["/bin/true"])
     gone.wait()
     (app / "update.lock").write_text(str(gone.pid))
     assert update(releases, app, uv) == "0.2.0"
