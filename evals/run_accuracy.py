@@ -421,11 +421,11 @@ def main() -> int:
     _report("Fakülte şartı, incelemesiz", faculty["plain"])
     _report("Fakülte şartı, incelemeyle", faculty["reviewed"])
     profiles_f = load_profiles(EVALS / "faculty_profiles.json")
-    for name, (wanted, seen) in shown_though_apart(jobs, profiles_f, NOW).items():
-        wrong = len(seen) if wanted else 0
+    for name, (expected, seen) in shown_though_apart(jobs, profiles_f, NOW).items():
+        wrong = len(seen) if expected else 0
         print(
             f"ayrı tutulması gereken ama listelenen, {name}: {wrong} (hedef 0; "
-            f"beklenen ayrı {wanted}, bu profilin listelediği izlenen ilan {len(seen)})"
+            f"beklenen ayrı {expected}, bu profilin listelediği izlenen ilan {len(seen)})"
         )
     print()
     for now in (NOW, LATER):
