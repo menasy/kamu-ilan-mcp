@@ -124,12 +124,15 @@ def candidates(app: Path, bundled: str) -> list[Candidate]:
     return [*found, Candidate(bundled, BUNDLED_COMMAND)]
 
 
-def _is_answer(line: bytes) -> bool:
+def _response(line: bytes) -> str | None:
+    """ "result" or "error" when the line answers a request."""
     try:
         message = json.loads(line)
     except ValueError:
-        return False
-    return isinstance(message, dict) and "id" in message and "result" in message
+        return None
+    if not isinstance(message, dict) or "id" not in message:
+        return None
+    return next((kind for kind in ("result", "error") if kind in message), None)
 
 
 class _Relay:
@@ -145,6 +148,7 @@ class _Relay:
         self._child: subprocess.Popen[bytes] | None = None
         self._timer: threading.Timer | None = None
         self.answered = False
+        self.alive = False  # it has responded, so a long silence is not a hang
         self.closed = False  # the client has ended the conversation
         self.hung = False
         threading.Thread(target=self._read, daemon=True).start()
@@ -173,14 +177,14 @@ class _Relay:
         with suppress(OSError, ValueError):  # it has died; the reader of its output sees that
             child.stdin.write(data)
             child.stdin.flush()
-        if not self.answered and self._timer is None:
+        if not self.alive and self._timer is None:
             self._timer = threading.Timer(HANG_SECONDS, self._give_up, [child])
             self._timer.daemon = True
             self._timer.start()
 
     def _give_up(self, child: subprocess.Popen[bytes]) -> None:
         with self._lock:
-            if not self.answered and not self.closed and child is self._child:
+            if not self.alive and not self.closed and child is self._child:
                 self.hung = True
                 child.kill()
 
@@ -193,7 +197,7 @@ class _Relay:
         except OSError:
             return None
         with self._lock:
-            self._child, self._timer, self.hung = child, None, False
+            self._child, self._timer, self.hung, self.alive = child, None, False, False
             self._write(bytes(self._sent))
             if self.closed and child.stdin:
                 with suppress(OSError):
@@ -205,8 +209,8 @@ class _Relay:
                     if not line.lstrip().startswith(b"{"):
                         sys.stderr.buffer.write(line)  # not protocol
                         continue
-                    if _is_answer(line):
-                        self._answered(candidate)
+                    if kind := _response(line):
+                        self._responded(candidate, kind)
                 try:
                     sys.stdout.buffer.write(line)
                     sys.stdout.buffer.flush()
@@ -225,12 +229,16 @@ class _Relay:
                 return code
         return None
 
-    def _answered(self, candidate: Candidate) -> None:
+    def _responded(self, candidate: Candidate, kind: str) -> None:
+        """An error shows it runs; only a result shows that it works."""
         with self._lock:
-            self.answered = True
-            self._sent.clear()
+            self.alive = True
             if self._timer:
                 self._timer.cancel()
+            if kind == "error":
+                return
+            self.answered = True
+            self._sent.clear()
         if candidate.folder and candidate.unproven:
             with suppress(OSError):
                 (candidate.folder / "served").touch()

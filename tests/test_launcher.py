@@ -42,6 +42,9 @@ for line in sys.stdin:
         time.sleep(60)
     if "id" not in message:
         continue
+    if does == "refuses-first" and message["id"] == 1:
+        print(json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601}}), flush=True)
+        continue
     if does == "write":
         run("CREATE TABLE IF NOT EXISTS added (x)")
         run("INSERT INTO added VALUES (1)")
@@ -177,6 +180,22 @@ def test_a_broken_version_is_marked_bad_and_the_same_session_goes_on(world, does
     assert updater.is_bad(world.app, "0.2.0")
     assert "0.2.0" in errors
     assert world.who() == "bundled"
+
+
+def test_a_version_that_refused_a_request_is_alive_and_left_running(world):
+    folder = world.install("0.2.0", "refuses-first")
+    process = world.start()
+    with process:
+        process.stdin.write('{"jsonrpc":"2.0","id":1,"method":"server/discover"}\n')
+        process.stdin.flush()
+        assert "error" in json.loads(process.stdout.readline())
+        time.sleep(1.5)  # longer than the silence that counts as hung
+        process.stdin.write('{"jsonrpc":"2.0","id":2,"method":"initialize"}\n')
+        process.stdin.flush()
+        answer = json.loads(process.stdout.readline())
+        process.stdin.close()
+    assert answer["result"]["serverInfo"]["name"] == "0.2.0"
+    assert (folder / "served").exists()
 
 
 def test_a_broken_version_falls_back_to_the_previous_update(world):
