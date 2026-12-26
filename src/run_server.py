@@ -361,7 +361,7 @@ class _Update:
         self._now.wait(delay)
         try:
             if found := updater.update(source, app, current, uv, wait=RESCUE_SECONDS):
-                log.warning("%s sürümü kuruldu; bir sonraki açılışta kullanılacak", found)
+                log.warning("%s sürümü kuruldu", found)
         except Exception as error:  # the running session must never notice
             log.warning("güncelleme yapılamadı: %s", str(error)[:500] or type(error).__name__)
 
