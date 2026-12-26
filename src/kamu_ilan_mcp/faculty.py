@@ -25,7 +25,7 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "Mimarlık": (),
     "Teknoloji": (),
     "Bilgisayar ve Bilişim Bilimleri": (),
-    "Fen Edebiyat": ("fen ve edebiyat",),
+    "Fen Edebiyat": ("fen ve edebiyat", "fen-edebiyat"),
     "Fen": (),
     "Edebiyat": (),
     "Eğitim": (),
@@ -52,6 +52,11 @@ WRITTEN = tuple(sorted(_NAMES, key=len, reverse=True))
 _SUFFIX = re.compile(r"\s*\bfak(?:ulte(?:si|leri)?)?\b\s*$")
 # Words that name no faculty on their own.
 _GENERIC = frozenset({"bilimler", "bilimleri", "uygulamali", "ve", "fakulte", "fakultesi"})
+
+
+def name_of(written: str) -> str:
+    """The name of a spelling in ``WRITTEN``."""
+    return _NAMES[written]
 
 
 def key(name: str) -> str:

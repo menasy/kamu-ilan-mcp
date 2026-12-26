@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from functools import lru_cache
 
+from . import faculty
 from .models import (
     ISTANBUL,
     Check,
@@ -138,6 +139,70 @@ _DEPARTMENT = re.compile(
     r"(?:bolumunden|programindan|bolumlerinden birinden|bolumlerinin birinden"
     r"|programlarinin birinden) mezun olmak"
 )
+
+# --- Faculty limits -----------------------------------------------------------
+
+_FACULTY_NAME = "(?:" + "|".join(map(re.escape, faculty.WRITTEN)) + ")"
+_FACULTY_LIST = rf"{_FACULTY_NAME}(?:(?:, ?| ve | veya | ya da |-){_FACULTY_NAME})*"
+_NAMED = rf"(?<![a-z])(?P<list>{_FACULTY_LIST}) fakulte"
+_GRADUATED = r"(?:mezun (?:olmak|olmasi|olmalari)|(?:birini |birisini )?bitirmis (?:olmak|olmasi))"
+_PREAMBLE = (
+    r"(?:(?:universitelerin|yuksekogretim kurumlarinin) )?(?:en az (?:dort|4) yillik )?"
+    r"(?:yuksekogretim veren |(?:lisans )?(?:duzeyinde )?egitimi? veren[;,]? )?"
+)
+# These faculties, and perhaps their equivalents. The degree it also asks for is left
+# unread: the sentence stays for the education check and the review.
+_FACULTIES = re.compile(
+    _PREAMBLE + rf"(?P<list>{_FACULTY_LIST}) fakulte(?:leri|si)(?:nden|nin lisans programlarindan)"
+    r"(?: (?:veya|ya da) (?:bunlara|buna) denkligi .{0,200}?)? "
+    + _GRADUATED
+    + r"(?:, \d+(?:\.\d+)*)?"  # the number of the next item of a run-on list
+)
+# A named faculty with departments: beside them ("ile"), or needed with them ("-nin").
+_WITH_DEPARTMENTS = re.compile(
+    rf"{_PREAMBLE}(?P<list>{_FACULTY_LIST}) fakulteleri ile [a-z ,-]+? bolumlerinden .*"
+    + _GRADUATED
+)
+_OF_DEPARTMENTS = re.compile(
+    r"(?:(?!fakulte).)*?" + _NAMED + r"lerinin (?:asagida isimlerine yer verilen |belirtilen )?"
+    r"bolumlerinden mezun (?:olmak|adaylar arasindan secilecektir)"
+)
+_PLACES_FOR = re.compile(r"(?:(?!fakulte).)*?" + _NAMED + r"leri mezunlari arasindan secilecektir")
+_TITLE_FACULTIES = re.compile(
+    rf"\((?P<list>{_FACULTY_LIST}) fakulte(?:si|leri)(?: mezunlari)?(?: - \d+ kontenjan)?\)"
+)
+# Does a sentence limit the faculty? Too wide only means "unknown".
+_FACULTY_DEMAND = re.compile(
+    _NAMED + r"(?:si|leri)(?:nden|nin lisans programlarin|(?: lisans)? mezun| ile "
+    r"|nin [a-z ,]{0,80}?bolum|den )"
+)
+_NOT_A_LIMIT = re.compile(r"sinav konu|yazili|sozlu|oturum|puan|kpss")
+_EQUIVALENT = re.compile(r"(?:bunlara|buna|bunlarin) denkligi")
+
+
+def _faculties(listed: str) -> list[str]:
+    return [faculty.name_of(x) for x in re.findall(_FACULTY_NAME, listed)]
+
+
+def _faculty_part(sentence: str) -> Condition | None:
+    """A faculty limit inside a sentence that asks for more than the faculty."""
+    for pattern, other_ways in (
+        (_FACULTIES, False),
+        (_WITH_DEPARTMENTS, True),
+        (_OF_DEPARTMENTS, False),
+        (_PLACES_FOR, False),
+    ):
+        if found := pattern.fullmatch(sentence):
+            value = {"options": _faculties(found["list"]), "other_ways": other_ways}
+            return _condition(K.faculty, **value)
+    return None
+
+
+def title_faculties(title: str) -> list[str]:
+    """The faculties a row's title limits it to, e.g. "… (Hukuk Fakültesi - 15 Kontenjan)"."""
+    found = _TITLE_FACULTIES.search(" ".join(fold(title).split()))
+    return _faculties(found["list"]) if found else []
+
 
 _WORD_NUMBERS = {
     "on sekiz": 18,
@@ -515,6 +580,8 @@ def _analyse_sentence(sentence: str) -> Analysis:
         return Analysis(whole, not (percent and percent["percent"]))
     if _KPSS_NOT_MANDATORY.search(sentence):
         return Analysis([_condition(K.kpss, not_mandatory=True)], False)
+    if found := _faculty_part(sentence):
+        return Analysis([found], False)
     if partial := _partial(sentence):
         return Analysis(partial, False)
     if _ALTERNATIVE_VERBS.search(sentence):
@@ -706,6 +773,7 @@ _MENTIONS: dict[ConditionKind, re.Pattern[str]] = {
         K.age: r"\byas(?:i|in|ini|inda|indan)?\b|dogumlu|\bdogan|dogmus",
         K.gender: r"\b(?:erkek|kadin|bayan|cinsiyet)",
         K.military: r"asker",
+        K.faculty: _FACULTY_DEMAND.pattern,
         K.licence: r"ehliyet|surucu",
         K.residence: r"ikamet",
         K.ales: r"\bales\b",
@@ -737,9 +805,9 @@ def _mentioned_elsewhere(kind: ConditionKind, reads: tuple[_Read, ...], shared: 
 
 
 # Kinds an AI answer may never settle: wording of one that was not read stays unknown.
-_DECIDED_BY_SERVER = (K.education, K.kpss, K.age, K.gender, K.military)
+_DECIDED_BY_SERVER = (K.education, K.kpss, K.age, K.gender, K.military, K.faculty)
 # Kinds that may be read from whole-announcement text when every row shares them.
-_SHARED_BY_ROWS = frozenset({K.education, K.kpss, K.age, K.military})
+_SHARED_BY_ROWS = frozenset({K.education, K.kpss, K.age, K.military, K.faculty})
 
 _NOT_A_DEGREE = re.compile(
     r"mezuniyet (?:belge|tarih|bilgi|durum)[a-z]*|mezun belgesi"
@@ -801,6 +869,9 @@ def _demands(kind: ConditionKind, sentence: str) -> bool:
         return bool(_KPSS_WORD.search(folded) and _KPSS_DEMAND.search(folded))
     if kind == K.age:
         return bool(_AGE_DEMAND.search(folded))
+    if kind == K.faculty:
+        limit = _FACULTY_DEMAND.search(folded) and not _NOT_A_LIMIT.search(folded)
+        return bool(limit and re.search(r"mezun|bitirmis|arasindan", folded))
     military = "asker" in folded
     if kind == K.military:
         return military and bool(_MILITARY_DEMAND.search(folded))
@@ -1080,6 +1151,9 @@ def _conditions(source: _Source) -> tuple[Condition, ...]:
     own = _read_cached(source.own, source.own_strict)
     reads = shared + own
     found = _from_text(reads, source.closes_at, source.promote)
+    # Another post's block ("Avukat için: Hukuk fakültesinden …") limits no faculty here.
+    skipped = _other_rows(shared, own)
+    found = [c for c in found if c.kind != K.faculty or c.clause_id not in skipped]
     if source.structured is not None:
         details = PositionDetails.model_validate_json(source.structured)
         closes = source.closes_at
@@ -1223,6 +1297,19 @@ def extract(job: Job, position: Position) -> list[Condition]:
     )
     if position.codes:
         found += _code_conditions(job, position)
+    if (named := title_faculties(position.title)) and not any(
+        x.kind == K.faculty and x.value.options == named for x in found
+    ):
+        found.append(_condition(K.faculty, options=named))
+    if any(x.kind == K.faculty for x in found) and any(
+        _EQUIVALENT.search(fold(c.text)) for c in job.clauses + position.clauses
+    ):
+        found = [
+            x.model_copy(update={"value": x.value.model_copy(update={"or_equivalent": True})})
+            if x.kind == K.faculty
+            else x
+            for x in found
+        ]
     genders = title_genders(position.title)
     if len(genders) == 1 and not any(
         x.kind == K.gender and x.value.options == genders for x in found
@@ -1261,6 +1348,7 @@ _UNCLEAR_NAMES = {
     K.age: "yaş",
     K.gender: "cinsiyet",
     K.military: "askerlik",
+    K.faculty: "fakülte",
 }
 
 
@@ -1408,6 +1496,30 @@ def _check_age(value: ConditionValue, profile: Profile, structured: bool) -> Res
         verdict = _MET if day < reference else _UNKNOWN if day == reference else _NOT_MET
         results.append((verdict, f"En az {age} yaşında olmak gerekiyor."))
     return min(results, key=lambda result: _RANK[result[0]])
+
+
+FACULTY_APART = "ilanda sayılmıyor; denkliğiniz varsa kuruma sorun."
+
+
+def _check_faculty(value: ConditionValue, own: Education | None) -> Result:
+    degree = own is not None and _ORDER.index(own.level) >= _ORDER.index(EducationLevel.lisans)
+    if own is not None and not degree:
+        return _NOT_MET, "İlan fakülte mezunu (lisans) istiyor."
+    if own is None or own.faculty is None:
+        return _UNKNOWN, (
+            "İlan fakülte şartı koyuyor; fakülteniz kayıtlı değil. Sonucu bu tek cevap belirler."
+        )
+    mine = f"{own.faculty} Fakültesi"
+    if faculty.key(own.faculty) in {faculty.key(x) for x in value.options}:
+        return _MET, f"Fakülteniz ({mine}) ilanda sayılıyor."
+    if value.other_ways:
+        return _UNKNOWN, (
+            f"Fakülteniz ({mine}) sayılmıyor; ilan bölüm de sayıyor, bölümünüz okunmalı."
+        )
+    if value.or_equivalent:
+        return _UNKNOWN, f"Fakülteniz ({mine}) {FACULTY_APART}"
+    wanted = ", ".join(value.options)
+    return _NOT_MET, f"İlanda sayılan fakülteler: {wanted}. Sizinki: {mine}."
 
 
 def _check_military(value: ConditionValue, profile: Profile, structured: bool) -> Result:
@@ -1613,6 +1725,8 @@ def _check_one(
             return _check_department(value, own)
         case K.kpss:
             return _check_kpss(value, profile, now, own)
+        case K.faculty:
+            return _check_faculty(value, own)
         case K.age:
             return _check_age(value, profile, structured)
         case K.gender:
@@ -1648,7 +1762,7 @@ def _check_one(
 
 
 # Each diploma is one alternative, judged together with its department and KPSS type.
-_PER_DIPLOMA = frozenset({K.education, K.department, K.kpss})
+_PER_DIPLOMA = frozenset({K.education, K.department, K.kpss, K.faculty})
 
 
 def check(

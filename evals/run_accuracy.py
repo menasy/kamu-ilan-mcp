@@ -370,7 +370,11 @@ def main() -> int:
         return 2
     labels = load_labels()
     profiles = load_profiles()
-    wanted = [e["source_key"] for e in labels if e["source"] == "sbb"]
+    wanted = [
+        e["source_key"]
+        for e in [*labels, *load_labels(EVALS / "faculty_labels.jsonl")]
+        if e["source"] == "sbb"
+    ]
     jobs = asyncio.run(load_jobs(SAMPLES, wanted))
     print(f"{len(jobs)} ilan yüklendi, {len(labels)} pozisyon x {len(profiles)} profil, saat {NOW}")
     runs = evaluate(jobs, labels, profiles)
@@ -379,6 +383,15 @@ def main() -> int:
     _report("İncelemesiz", runs["plain"])
     _report("Etiketten üretilen incelemeyle", runs["reviewed"])
     _report("Kaynaklar birleştirildikten sonra, incelemeyle", runs["merged"])
+    faculty = evaluate(
+        jobs,
+        load_labels(EVALS / "faculty_labels.jsonl"),
+        load_profiles(EVALS / "faculty_profiles.json"),
+    )
+    if faculty["absent"]:
+        print(f"\nBULUNAMAYAN fakülte kaydı: {[r.ident for r in faculty['absent']]}")
+    _report("Fakülte şartı, incelemesiz", faculty["plain"])
+    _report("Fakülte şartı, incelemeyle", faculty["reviewed"])
     print()
     for now in (NOW, LATER):
         for name, profile in profiles.items():

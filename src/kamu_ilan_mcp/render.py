@@ -165,6 +165,7 @@ CONDITION_LABELS = {
     ConditionKind.kpss: "KPSS",
     ConditionKind.age: "yaş",
     ConditionKind.gender: "cinsiyet",
+    ConditionKind.faculty: "fakülte",
     ConditionKind.military: "askerlik",
     ConditionKind.licence: "ehliyet",
     ConditionKind.residence: "ikamet",
@@ -736,6 +737,7 @@ _ADD_PROFILE = {
     "birth_date": "Doğum tarihinizi eklerseniz",
     "gender": "Cinsiyetinizi eklerseniz",
     "military_status": "Askerlik durumunuzu eklerseniz",
+    "faculty": "Fakültenizi eklerseniz",
     "driving_licences": "Ehliyet bilginizi eklerseniz",
     "residence_province": "İkamet ilinizi eklerseniz",
     "ales": "ALES sonucunuzu eklerseniz",
@@ -797,6 +799,12 @@ def _footer(result: SearchResult, now: datetime, job_rows: bool) -> list[str]:
         lines.append(
             f"Şartlarınıza uymayan {result.not_eligible_hidden} ilan gösterilmedi "
             "(istenirse gösterilir)."
+        )
+    if result.faculty_apart:
+        named = " / ".join(f"{name} Fakültesi" for name in result.faculties)
+        lines.append(
+            f"{result.faculty_apart} ilanda fakülteniz ({named}) sayılmıyor; listelenmedi. "
+            "Denkliğiniz varsa kuruma sorun (istenirse gösterilir)."
         )
     if result.full_code_rows or (result.code_rows > 1 and result.missing_profile_fields):
         others = (

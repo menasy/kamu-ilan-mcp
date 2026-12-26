@@ -9,14 +9,22 @@ from mcp import Client
 from pydantic import ValidationError
 
 from kamu_ilan_mcp.conditions import check, extract
-from kamu_ilan_mcp.eligibility import clauses_to_review
+from kamu_ilan_mcp.eligibility import (
+    clauses_to_review,
+    final_status,
+    profile_hash,
+    text_version_of,
+)
 from kamu_ilan_mcp.faculty import normalise
 from kamu_ilan_mcp.models import (
+    ClauseReview,
     Education,
     EducationLevel,
     PositionDetails,
     Profile,
+    Review,
     SourceName,
+    Status,
     Verdict,
 )
 from kamu_ilan_mcp.store import Store
@@ -193,3 +201,177 @@ async def test_the_form_adds_the_faculty_to_the_saved_diploma(ctx):
         )
     (saved,) = ctx.store.get_profile().educations
     assert saved.faculty == "Siyasal Bilgiler"
+
+
+FACULTIES = (
+    "İktisat, Siyasal Bilgiler, İşletme, İktisadi ve İdari Bilimler fakültelerinden mezun olmak."
+)
+EQUIVALENT = (
+    "İktisadi ve idarî bilimler, siyasal bilgiler, iktisat, işletme, hukuk fakültelerinden ya da "
+    "bunlara denkliği yetkili makamlarca kabul edilen dört yıllık fakültelerden birini bitirmiş "
+    "olmak."
+)
+
+
+def faculty_checks(text, *educations, **kwargs):
+    job, position = make(text, **kwargs)
+    checks = check(extract(job, position), Profile(educations=list(educations)), NOW)
+    return [c for c in checks if c.condition.kind.value == "faculty"]
+
+
+def faculty_verdict(text, *educations, **kwargs):
+    found = [c.verdict for c in faculty_checks(text, *educations, **kwargs)]
+    if Verdict.not_met in found:
+        return Verdict.not_met
+    if found:
+        return Verdict.unknown if Verdict.unknown in found else Verdict.met
+    return None
+
+
+@pytest.mark.parametrize(
+    ("faculty", "expected"),
+    [
+        ("İİBF", Verdict.met),
+        ("İşletme", Verdict.met),
+        ("Uygulamalı Bilimler", Verdict.not_met),
+        # Close names are not the same faculty.
+        ("İşletme ve Yönetim Bilimleri", Verdict.not_met),
+        ("Yönetim Bilimleri", Verdict.not_met),
+        (None, Verdict.unknown),
+    ],
+)
+def test_a_list_of_faculties(faculty, expected):
+    assert faculty_verdict(FACULTIES, diploma(faculty)) == expected
+
+
+def test_the_reason_names_both_faculties():
+    (found,) = faculty_checks(FACULTIES, diploma("Uygulamalı Bilimler"))
+    assert "Uygulamalı Bilimler" in found.reason and "Siyasal Bilgiler" in found.reason
+
+
+def test_accepted_equivalents_never_refuse():
+    (found,) = faculty_checks(EQUIVALENT, diploma("Uygulamalı Bilimler"))
+    assert found.verdict == Verdict.unknown and "denkliğiniz varsa kuruma sorun" in found.reason
+    assert faculty_verdict(EQUIVALENT, diploma("İİBF")) == Verdict.met
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Fakültelerin bilgisayar mühendisliği bölümünden mezun olmak.",
+        "En az dört yıllık fakülte veya yüksekokul mezunu olmak.",
+        "Fakülte mezunu olmak.",
+        "Tıp Fakültesi Hastanesinde çalıştırılmak üzere personel alınacaktır.",
+        "Yazılı sınav İktisadi ve İdari Bilimler Fakültesi C Blok adresinde yapılacaktır.",
+        "Hukuk fakültesi mezunları 7.2.1. maddesinde belirlenen sınav konularından sorumlu "
+        "olacaktır.",
+        "Meslek yüksekokulu mezunu olmak.",
+    ],
+)
+def test_wording_that_limits_no_faculty(text):
+    assert faculty_checks(text, diploma("Uygulamalı Bilimler")) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Departments beside faculties that are not one of the accepted forms.
+        "Fen-edebiyat, eğitim ve eğitim bilimleri fakültelerinin bilgisayar üzerine eğitim veren "
+        "bölümleri ile istatistik bölümlerinden mezun olmak.",
+        "Mühendislik fakültelerinin makine bölümlerinden veya teknik eğitim veren okulların "
+        "ilgili bölümlerinden mezun olmak.",
+    ],
+)
+def test_a_limit_that_cannot_be_read_stays_open(text):
+    assert faculty_verdict(text, diploma("Uygulamalı Bilimler")) == Verdict.unknown
+
+
+@pytest.mark.parametrize(
+    ("faculty", "expected"),
+    [("Mühendislik", Verdict.unknown), ("Uygulamalı Bilimler", Verdict.not_met)],
+)
+def test_departments_of_a_faculty_need_both(faculty, expected):
+    text = "Mühendislik fakültelerinin belirtilen bölümlerinden mezun olmak."
+    (*found,) = faculty_checks(text, diploma(faculty, department="Endüstri Mühendisliği"))
+    verdicts = {c.verdict for c in found}
+    # The faculty may be right and the department is still to be read.
+    assert verdicts == ({Verdict.met} if expected == Verdict.unknown else {Verdict.not_met})
+
+
+def test_faculties_or_departments_do_not_refuse_the_other_group():
+    text = (
+        "Hukuk, iktisat fakülteleri ile endüstri mühendisliği, makine mühendisliği "
+        "bölümlerinden mezun olmak."
+    )
+    assert faculty_verdict(text, diploma("Hukuk")) == Verdict.met
+    assert faculty_verdict(text, diploma("Mühendislik")) == Verdict.unknown
+
+
+def test_a_title_limits_its_own_row():
+    job, position = make(EQUIVALENT)
+    position.title = "Müfettiş Yardımcılığı (Hukuk Fakültesi - 15 Kontenjan)"
+    checks = check(extract(job, position), Profile(educations=[diploma("İİBF")]), NOW)
+    found = [c for c in checks if c.condition.kind.value == "faculty"]
+    assert {c.verdict for c in found} == {Verdict.met, Verdict.unknown}
+
+
+def test_one_diploma_is_judged_as_a_whole():
+    degree = diploma("Uygulamalı Bilimler")
+    short = diploma("İİBF", level="onlisans", department="Büro Yönetimi")
+    # The faculty of another diploma does not count for this one.
+    assert faculty_verdict(FACULTIES, degree, short) == Verdict.not_met
+    assert faculty_verdict(FACULTIES, degree, diploma("İİBF")) == Verdict.met
+
+
+def test_a_review_cannot_refuse_an_unlisted_faculty_with_equivalents():
+    job, position = make(EQUIVALENT)
+    profile = Profile(educations=[diploma("Uygulamalı Bilimler")])
+    checks = check(extract(job, position), profile, NOW)
+    needed = clauses_to_review(job, position, checks).review
+    for verdict in (Verdict.met, Verdict.not_met):
+        answers = [ClauseReview(clause_id=c.id, verdict=verdict, reason="x") for c in needed]
+        review = Review(
+            position_id=position.id,
+            profile_hash=profile_hash(profile),
+            text_version=text_version_of(job, position),
+            answers=answers,
+            saved_at=NOW,
+        )
+        found = final_status(job, position, profile, checks, review)
+        assert found.status == Status.maybe
+        assert any("denkliğiniz varsa kuruma sorun" in r for r in found.reasons)
+
+
+def test_an_ad_that_limits_the_faculty_asks_for_it():
+    job, position = make(EQUIVALENT)
+    profile = Profile(educations=[diploma()])
+    checks = check(extract(job, position), profile, NOW)
+    found = final_status(job, position, profile, checks, None)
+    assert "faculty" in found.missing_profile_fields
+
+
+async def search_text(client, **arguments):
+    return text_of(await call(client, "kamu_search_jobs", **arguments))
+
+
+async def test_search_sets_an_unlisted_faculty_apart_and_says_why(ctx):
+    ctx.add("fakulte", EQUIVALENT)
+    ctx.add("lise", "1. Lise mezunu olmak.")
+    ctx.store.save_profile(Profile(educations=[diploma("Uygulamalı Bilimler")]))
+    async with Client(ctx.server) as client:
+        text = await search_text(client)
+        assert "fakulte Belediyesi" not in text and "lise Belediyesi" in text
+        assert (
+            "1 ilanda fakülteniz (Uygulamalı Bilimler Fakültesi) sayılmıyor" in text
+            and "Denkliğiniz varsa kuruma sorun" in text
+        )
+        await call(client, "kamu_save_goal", name="Hepsi", show_not_eligible=True)
+        assert "fakulte Belediyesi" in await search_text(client)
+
+
+async def test_search_lists_a_listed_or_unsaid_faculty(ctx):
+    ctx.add("fakulte", EQUIVALENT)
+    async with Client(ctx.server) as client:
+        for faculty in ("İİBF", None):
+            ctx.store.save_profile(Profile(educations=[diploma(faculty)]))
+            assert "fakulte Belediyesi" in await search_text(client)

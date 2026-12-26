@@ -541,6 +541,7 @@ class ConditionKind(StrEnum):
     age = "age"
     gender = "gender"
     military = "military"
+    faculty = "faculty"
     licence = "licence"
     residence = "residence"
     ales = "ales"
@@ -570,6 +571,9 @@ class ConditionValue(BaseModel):
     not_mandatory: bool = False  # "girmeyen puani sayilir"
     # A structured KPSS entry that does not clearly require a score.
     not_stated: bool = Field(default=False, exclude_if=lambda value: not value)
+    # A faculty limit: equivalents are accepted, or departments are accepted beside it.
+    or_equivalent: bool = Field(default=False, exclude_if=lambda value: not value)
+    other_ways: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class Condition(BaseModel):
@@ -823,6 +827,8 @@ class SearchResult(BaseModel):
     section: str = "main"
     offset: int = 0
     not_eligible_hidden: int = 0
+    faculty_apart: int = 0  # ads left out: the faculty is not listed, equivalents accepted
+    faculties: list[str] = Field(default_factory=list)  # the saved ones
     tracked_change_count: int = 0
     missing_profile_fields: list[str] = Field(default_factory=list)
     # Profile field -> undecided jobs of this section that ask for it.

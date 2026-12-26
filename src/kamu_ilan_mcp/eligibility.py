@@ -8,6 +8,7 @@ from datetime import datetime
 
 from .conditions import (
     CHECK_NAME,
+    FACULTY_APART,
     INFORMATION,
     LEVEL_NAMES,
     MAX_SENTENCE,
@@ -169,6 +170,16 @@ def unlisted_department(checks: list[Check], review: Review | None = None) -> bo
         if (code := code_of(c.condition)) and education_code(code)
     }
     return department_unlisted(checks) and not education & confirmed
+
+
+def faculty_apart(checks: list[Check]) -> bool:
+    """Is the person's faculty unlisted by a row that accepts equivalents?
+
+    Such a row is neither refused nor recommended; a search counts it apart.
+    """
+    return any(
+        c.verdict == Verdict.unknown and FACULTY_APART in c.reason for c in checks
+    ) and not any(c.verdict == Verdict.not_met for c in checks)
 
 
 def text_version_of(job: Job, position: Position) -> str:
@@ -553,6 +564,7 @@ def _missing_field(condition: Condition, profile: Profile) -> str | None:
             ConditionKind.age: "birth_date",
             ConditionKind.gender: "gender",
             ConditionKind.military: "military_status",
+            ConditionKind.faculty: "faculty",
             ConditionKind.licence: "driving_licences",
             ConditionKind.residence: "residence_province",
             ConditionKind.ales: "ales",
@@ -560,6 +572,11 @@ def _missing_field(condition: Condition, profile: Profile) -> str | None:
             ConditionKind.language: "languages",
             ConditionKind.quota_type: "disability",
         }[kind]
+    if name == "faculty":  # held by the diplomas, and asked only of a degree
+        lower = list(EducationLevel)[: list(EducationLevel).index(EducationLevel.lisans)]
+        degrees = [e for e in profile.educations if e.level not in lower]
+        said = degrees and all(e.faculty for e in degrees)
+        return None if said else name
     value = getattr(profile, name)
     return name if value is None or value == [] else None
 
@@ -696,6 +713,9 @@ def final_status(
     refused = {i for i, c in education.items() if c.verdict == Verdict.not_met}
     refused |= {i for i in education if i in answers and answers[i].verdict == Verdict.not_met}
     ignored = set(unreadable) | (set(education) if len(refused) < len(education) else set())
+    # A faculty the ad does not list, where equivalents are accepted: never "not eligible".
+    apart = {c.condition.clause_id or "" for c in checks if FACULTY_APART in c.reason}
+    ignored |= apart
     proven = any(
         i in answers
         and answers[i].verdict == Verdict.met
@@ -746,7 +766,7 @@ def final_status(
             settled = confirmed and supplied and sentence not in doubted
             read = answer is not None and answer.verdict != Verdict.unknown
             dismissed = read and supplied and not settled
-        if ident in unreadable:
+        if ident in unreadable or FACULTY_APART in c.reason:
             settled = False
         elif (ident in education and proven) or (
             c.condition.kind == ConditionKind.education and ident in other_rows

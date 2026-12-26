@@ -17,6 +17,7 @@ from .eligibility import (
     GUIDE_NOTES,
     clauses_to_review,
     diploma_choice,
+    faculty_apart,
     final_status,
     load_review,
     unlisted_department,
@@ -357,6 +358,7 @@ class _Judged:
     # A table filled with a KPSS score type the person does not have: which one.
     other_score: str | None = None
     unlisted: bool = False  # the department is in no list of the row's codes
+    apart: bool = False  # the faculty is not listed, equivalents are accepted
 
     @property
     def full(self) -> bool:
@@ -472,6 +474,7 @@ def _judge(
                 fit=fit,
                 other_score=_other_score(job.view.job, conditions, profile),
                 unlisted=unlisted,
+                apart=faculty_apart(check(conditions, profile, now, indexes)),
             )
     return found, broken
 
@@ -677,9 +680,8 @@ def _passed(found: Any) -> set[str]:
 
 def _hidden(goal: Goal, judged: _Judged) -> bool:
     asked = any(f.active and f.field == "status" for f in goal.filters)
-    return (
-        judged.candidate.status == Status.not_eligible and not goal.show_not_eligible and not asked
-    )
+    refused = judged.candidate.status == Status.not_eligible
+    return (refused or judged.apart) and not goal.show_not_eligible and not asked
 
 
 def goal_for_position(
@@ -951,6 +953,7 @@ def search(
     }
     buckets["unknown_deadline"] = {}
     hidden: set[str] = set()
+    apart_ads: set[str] = set()  # left out because the faculty is not listed
     other_levels: list[str] = []
     # goal, field, positions left out, sections other than the main one they would be in
     warnings: list[tuple[str, str, int, tuple[str, ...]]] = []
@@ -959,7 +962,8 @@ def search(
         item = by_choice[_choice(goal, profile)][0][candidate.position.id]
         verdicts.setdefault(candidate.position.id, set()).add(item.candidate.status)
         if _hidden(goal, item):
-            hidden.add(item.job.merged.id)
+            refused = item.candidate.status == Status.not_eligible
+            (hidden if refused else apart_ads).add(item.job.merged.id)
             return
         key = item.job.merged.id
         target = bucket if item.job.view.job.closes_at else "unknown_deadline"
@@ -1179,6 +1183,8 @@ def search(
         section=section,
         offset=offset,
         not_eligible_hidden=len(hidden - set(buckets[section])),
+        faculty_apart=len(apart_ads - set(buckets[section]) - hidden),
+        faculties=list(dict.fromkeys(e.faculty for e in profile.educations if e.faculty)),
         tracked_change_count=len(tracked_changes(store, now, acknowledge=False, jobs=jobs)),
         missing_profile_fields=sorted(missing),
         unreadable_count=len(broken),
