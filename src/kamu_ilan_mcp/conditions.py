@@ -1345,6 +1345,8 @@ def extract(job: Job, position: Position) -> list[Condition]:
         taken = _condition(K.faculty, options=options, borrowed=True, or_equivalent=True)
         found = [x for x in found if x.kind != K.faculty]
         found.append(taken.model_copy(update={"clause_id": clause_id}))
+    # With no ad text (a Kamu İK listing) it is not known whether equivalents are accepted.
+    unread = job.source == SourceName.kamu_ik or job.text_status != "ok"
     if any(x.kind == K.faculty for x in found) and (
         unread or any(_EQUIVALENT.search(fold(c.text)) for c in job.clauses + position.clauses)
     ):
