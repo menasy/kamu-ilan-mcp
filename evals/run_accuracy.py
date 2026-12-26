@@ -331,6 +331,34 @@ def expired_shown(jobs: list[Job], profile: Profile, now: datetime) -> tuple[int
     return listed, expired, sum(is_expired(j, now) for j in jobs)
 
 
+def shown_though_apart(
+    jobs: list[Job], profiles: dict[str, Profile], now: datetime
+) -> dict[str, tuple[int, list[str]]]:
+    """Per faculty profile: ads a merged search should set apart, and those it lists."""
+    expected = json.loads((EVALS / "faculty_apart.json").read_text(encoding="utf-8"))
+    every = sorted({key for name in profiles for key in expected[name]})
+    with tempfile.TemporaryDirectory() as folder:
+        store = Store(Path(folder) / "kamu.sqlite3")
+        for source in sorted({job.source for job in jobs}):
+            store.upsert_jobs(source, [j for j in jobs if j.source == source], False, now)
+        found = {}
+        for name, profile in profiles.items():
+            store.save_profile(profile)
+            listed: set[str] = set()
+            offset: int | None = 0
+            while offset is not None:
+                result = search(store, [], now, limit=30, offset=offset)
+                listed |= {
+                    source.source_key
+                    for group in result.groups
+                    for item in group.items
+                    for source in item.job.sources
+                }
+                offset = result.next_offset
+            found[name] = (len(expected[name]), [k for k in every if k in listed])
+    return found
+
+
 def _percent(value: float | None) -> str:
     return "ölçülemedi" if value is None else f"%{value * 100:.1f}"
 
@@ -392,6 +420,13 @@ def main() -> int:
         print(f"\nBULUNAMAYAN fakülte kaydı: {[r.ident for r in faculty['absent']]}")
     _report("Fakülte şartı, incelemesiz", faculty["plain"])
     _report("Fakülte şartı, incelemeyle", faculty["reviewed"])
+    profiles_f = load_profiles(EVALS / "faculty_profiles.json")
+    for name, (wanted, seen) in shown_though_apart(jobs, profiles_f, NOW).items():
+        wrong = len(seen) if wanted else 0
+        print(
+            f"ayrı tutulması gereken ama listelenen, {name}: {wrong} (hedef 0; "
+            f"beklenen ayrı {wanted}, bu profilin listelediği izlenen ilan {len(seen)})"
+        )
     print()
     for now in (NOW, LATER):
         for name, profile in profiles.items():
