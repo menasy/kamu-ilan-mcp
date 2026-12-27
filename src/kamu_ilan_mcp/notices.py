@@ -30,6 +30,18 @@ def notice_kind(title: str) -> NoticeKind | None:
     return "extension" if "sure uzat" in folded else None
 
 
+# Corrections and results speak of an announcement; none of them offers a post.
+_ABOUT_AN_AD = re.compile(
+    r"\bduzeltme (?:ilani|duyurusu|metni)\b|\bzeyilname"
+    r"|\bsonuc(?:u|lari)? (?:ilani|duyurusu|aciklan|hakkinda)|\bsinav sonuc"
+)
+
+
+def about_an_ad(title: str) -> bool:
+    """A correction or result notice."""
+    return _ABOUT_AN_AD.search(fold(title)) is not None
+
+
 def keeps_open(title: str) -> bool:
     """The title mentions a cancellation but the announcement is not cancelled."""
     return "iptal" in fold(title) and notice_kind(title) != "cancel"

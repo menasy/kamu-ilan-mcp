@@ -433,9 +433,9 @@ def other_level(
     if faculty_post(position.title):
         return highest < order.index(EducationLevel.doktora.value)
     degree = order.index(EducationLevel.lisans.value)
-    if highest < degree and not asked_levels(position, conditions):
-        if _FOUR_YEAR.search(fold(position.title)):
-            return True
+    stated = _FOUR_YEAR.search(fold(position.title))
+    if stated and highest < degree and not asked_levels(position, conditions):
+        return True
     highest = min(highest, degree)
     asked = (
         asked_levels(position, conditions) or _title_levels(position.title) or (written or set())

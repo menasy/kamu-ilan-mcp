@@ -529,3 +529,32 @@ def test_a_title_that_names_no_faculty_limit_stays(store, title):
     job = _job("g", title, "Emniyet", source=SourceName.kamu_ik, departments=[])
     store.upsert_jobs(SourceName.kamu_ik, [job], False, NOW)
     assert search(store, [], NOW).total == 1
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Kafkas Üniversitesi Düzeltme İlanı",
+        "İPTAL İLANI",
+        "1 Araştırma Görevlisi İlanı İptal Edildi",
+        "Memur Alımı Sınav Sonuç Duyurusu",
+        "Sözleşmeli Personel Alımı Sonuçları Açıklandı",
+        "Memur Alımı İlanına İlişkin Zeyilname",
+    ],
+)
+def test_a_notice_is_not_an_ad(store, title):
+    job = _job("n", title, "Kafkas Üniversitesi", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    result = search(store, [], NOW)
+    assert result.total == 0 and result.dropped == {"notice": 1}
+    assert "1 düzeltme, sonuç veya iptal duyurusu" in _shown(store)
+    assert search(store, [], NOW, section="notices").total == 1
+
+
+@pytest.mark.parametrize(
+    "title", ["Sonuç Odaklı Proje Uzmanı", "İptal Edilen Memur Kadrosu İçin Yeniden Alım"]
+)
+def test_an_ad_that_only_sounds_like_a_notice_stays(store, title):
+    job = _job("n", title, "A Kurumu", departments=["Yönetim Bilişim Sistemleri"])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    assert search(store, [], NOW).total == 1

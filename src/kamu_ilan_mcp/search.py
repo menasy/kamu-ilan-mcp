@@ -71,7 +71,7 @@ from .models import (
     TrackState,
     Verdict,
 )
-from .notices import notice_kind
+from .notices import about_an_ad, notice_kind
 from .sanitize import safe_id, safe_link, short
 from .store import Store
 from .text import fold, programme_key
@@ -87,6 +87,7 @@ Section = Literal[
     "other_field",
     "lower_level",
     "not_eligible",
+    "notices",
 ]
 
 log = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ _STATUS_RANK = {Status.eligible: 0, Status.maybe: 1, None: 1, Status.not_eligibl
 _FAR = datetime(9999, 1, 1, tzinfo=ISTANBUL)
 UNDECIDED_SHOWN = 5
 DROPPED_SECTIONS = {
+    "notice": "notices",
     "document": "missing_document",
     "field": "other_field",
     "level": "lower_level",
@@ -118,6 +120,12 @@ class OpenJob:
     @property
     def is_notice(self) -> bool:
         return self.merged.primary.id in {n.id for n in self.merged.notices}
+
+    @property
+    def not_an_ad(self) -> bool:
+        """A cancellation, correction or result notice; an open extension is an item."""
+        title = self.view.job.title
+        return about_an_ad(title) or (self.is_notice and not self.is_extension)
 
     @property
     def is_extension(self) -> bool:
@@ -556,6 +564,8 @@ def _named_work(goal: Goal) -> tuple[bool, bool]:
 
 def _keeps_out(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
     """Why a search does not list the position for this profile, or None."""
+    if judged.job.not_an_ad:
+        return "notice"
     if profile == Profile():
         return None
     if reserved_out(judged.candidate.position, judged.conditions, profile):
@@ -1096,8 +1106,7 @@ def search(
     listable = [
         j
         for j in jobs
-        if (not j.is_notice or j.is_extension)
-        and not j.merged.cancelled
+        if (j.not_an_ad or not j.merged.cancelled)
         and not is_expired(j.view.job, now)
         and state_of(j) != TrackState.ignored
         and (job_id is None or job_id in j.ids)

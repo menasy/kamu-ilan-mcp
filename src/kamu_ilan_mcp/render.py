@@ -1017,6 +1017,7 @@ def _footer(result: SearchResult, now: datetime, job_rows: bool) -> list[str]:
 
 
 _LEFT_OUT = {
+    "notice": "düzeltme, sonuç veya iptal duyurusu",
     "document": "belge/ehliyet",
     "field": "başka bölüm",
     "level": "öğrenim düzeyi",
