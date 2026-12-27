@@ -344,7 +344,7 @@ async def test_long_text_is_paged_without_gaps(ctx):
 async def test_unknown_position_is_an_actionable_error(ctx):
     async with Client(ctx.server) as client:
         message = await error(client, "kamu_get_job", position_ids=["sbb:yok#1"])
-        many = await error(client, "kamu_get_job", position_ids=["a"] * 6)
+        many = await error(client, "kamu_get_job", position_ids=["a"] * 21)
     assert "kamu_search_jobs" in message
     assert "position_ids" in many
 
@@ -2284,3 +2284,33 @@ async def test_a_missing_document_or_a_stated_lack_stays_not_met(ctx, sentence, 
             assert saved["status"] == "Uygun değil"
         else:
             assert position["status"] == "Uygun değil"
+
+
+async def test_one_review_round_covers_every_row_of_an_announcement(ctx):
+    ident = job_id(SourceName.kariyer_kapisi, "a")
+    rows = [
+        Position(id=position_id(ident, n), title=f"Memur {n}", count=1, places=PlaceSet())
+        for n in range(1, 8)
+    ]
+    job = ctx.add("a", "1. Lise mezunu olmak.\n2. Takım çalışmasına yatkın olmak.", positions=rows)
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        found = await call(client, "kamu_search_jobs")
+        needed = found.structured_content["needs_review"]
+        assert needed == [p.id for p in job.positions]
+        assert "tek inceleme turu" in text_of(found)
+        shown = await call(client, "kamu_get_job", position_ids=needed)
+        positions = [p for j in shown.structured_content["jobs"] for p in j["positions"]]
+        for position in positions:
+            answers = [
+                {"verdict": "unknown", "clause_ids": [position["answer_ids"]], "reason": "Belge."}
+            ]
+            await call(
+                client,
+                "kamu_save_review",
+                position_id=position["position_id"],
+                text_version=position["text_version"],
+                answers=answers if position["answer_ids"] else [],
+            )
+        again = await call(client, "kamu_search_jobs")
+    assert again.structured_content["needs_review"] == []
