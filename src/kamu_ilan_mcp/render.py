@@ -665,6 +665,10 @@ _NOT_WRITTEN = {
 }
 
 
+def not_written(field: str) -> str:
+    return _NOT_WRITTEN.get(field, "profilinde bir bilgi eksik")
+
+
 def _open_point(item: SearchItem) -> str:
     """The one thing still to check, said to the applicant."""
     best = item.positions[0]

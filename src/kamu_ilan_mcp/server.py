@@ -98,6 +98,7 @@ from .render import (
     describe_goal,
     describe_profile,
     describe_profile_value,
+    not_written,
     one_reason,
     render_search,
     search_output,
@@ -2032,7 +2033,7 @@ def create_server(
                 ]
                 point = ""
                 if found and (missing := found.missing_profile_fields):
-                    point = f"profilinde {PROFILE_LABELS.get(missing[0], missing[0])} eksik"
+                    point = not_written(missing[0])
                 elif needed:
                     point = "şartlar henüz okunmadı"
                 cards.append(
