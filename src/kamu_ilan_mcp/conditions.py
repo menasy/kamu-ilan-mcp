@@ -168,8 +168,12 @@ _OF_DEPARTMENTS = re.compile(
     r"bolumlerinden mezun (?:olmak|adaylar arasindan secilecektir)"
 )
 _PLACES_FOR = re.compile(r"(?:(?!fakulte).)*?" + _NAMED + r"leri mezunlari arasindan secilecektir")
+# In a title two faculties are also joined by "/".
+_TITLE_LIST = rf"{_FACULTY_NAME}(?:(?:, ?| ve | veya | ya da |-| ?/ ?){_FACULTY_NAME})*"
 _TITLE_FACULTIES = re.compile(
-    rf"\((?P<list>{_FACULTY_LIST}) fakulte(?:si|leri)(?: mezunlari)?(?: - \d+ kontenjan)?\)"
+    rf"\((?:(?P<list>{_TITLE_LIST}) fakulte(?:si|leri)(?: mezunlari)?(?: - \d+ kontenjan)?"
+    # Without the word "fakulte", only a list that names a faculty by its initials.
+    rf"|(?P<bare>(?=[^()]*(?<![a-z])(?:iibf|sbf)(?![a-z])){_TITLE_LIST}))\)"
 )
 # Does a sentence limit the faculty? Too wide only means "unknown".
 _FACULTY_DEMAND = re.compile(
@@ -201,7 +205,7 @@ def _faculty_part(sentence: str) -> Condition | None:
 def title_faculties(title: str) -> list[str]:
     """The faculties a row's title limits it to, e.g. "… (Hukuk Fakültesi - 15 Kontenjan)"."""
     found = _TITLE_FACULTIES.search(" ".join(fold(title).split()))
-    return _faculties(found["list"]) if found else []
+    return _faculties(found["list"] or found["bare"]) if found else []
 
 
 # Announcements that list the positions one by one head each block like this.

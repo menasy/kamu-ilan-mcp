@@ -33,6 +33,13 @@ FORBIDDEN = re.compile(
 )
 
 
+APPLIED = Education(
+    level=EducationLevel.lisans,
+    department="Yönetim Bilişim Sistemleri",
+    faculty="Uygulamalı Bilimler",
+)
+
+
 def _job(key, title, institution, *, source=SourceName.kariyer_kapisi, closes=None, **details):
     ident = job_id(source, key)
     closes = closes or datetime.combine(date(2027, 1, 7), time(17, 0), ISTANBUL)
@@ -497,3 +504,28 @@ def test_a_four_year_faculty_in_a_title_is_a_lisans_ad(store, title):
     store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
     result = search(store, [], NOW)
     assert result.total == 0 and result.dropped == {"level": 1}
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Komiser Yardımcısı (Siyasal Bilgiler/İktisadi ve İdari Bilimler Fakültesi)",
+        "Vergi Müfettiş Yardımcılığı Giriş Sınavı (HUKUK-İİBF)",
+        "Müfettiş Yardımcılığı (Hukuk Fakültesi - 15 Kontenjan)",
+    ],
+)
+def test_a_faculty_named_in_a_title_sets_the_ad_apart(store, title):
+    store.save_profile(store.get_profile().model_copy(update={"educations": [APPLIED]}))
+    job = _job("f", title, "Emniyet", source=SourceName.kamu_ik, departments=[])
+    store.upsert_jobs(SourceName.kamu_ik, [job], False, NOW)
+    result = search(store, [], NOW)
+    assert result.total == 0 and result.faculty_apart == 1
+    assert result.not_eligible_hidden == 0 and result.dropped == {}
+
+
+@pytest.mark.parametrize("title", ["Uzman (Diğer Fakülteler/Bölümler)", "Uzman (İktisat)"])
+def test_a_title_that_names_no_faculty_limit_stays(store, title):
+    store.save_profile(store.get_profile().model_copy(update={"educations": [APPLIED]}))
+    job = _job("g", title, "Emniyet", source=SourceName.kamu_ik, departments=[])
+    store.upsert_jobs(SourceName.kamu_ik, [job], False, NOW)
+    assert search(store, [], NOW).total == 1
