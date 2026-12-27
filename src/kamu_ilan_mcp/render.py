@@ -567,6 +567,7 @@ class SearchOut(BaseModel):
     section: str | None = None
     groups: list[GroupOut] = Field(default_factory=list)
     total: int = 0
+    offset: int = 0
     next_offset: int | None = None
     footer: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)  # under the list, for the person
@@ -685,6 +686,8 @@ def _open_point(item: SearchItem) -> str:
         return "bu kadro başka bir KPSS puanı istiyor"
     if above := next((n for n in item.notes if n.startswith("Kamu İK'ya göre")), ""):
         return above
+    if item.unread:
+        return "şartları henüz okunmadı"
     if job.source == SourceName.kamu_ik:
         if item.undecided:
             return "bölüm şartı yazmıyor, resmî ilandan bak"
@@ -926,7 +929,7 @@ def _sections_notice(result: SearchResult) -> str | None:
 def _footer(result: SearchResult, now: datetime, job_rows: bool) -> list[str]:
     lines = []
     shown = sum(len(g.items) for g in result.groups)
-    if result.total > shown:
+    if shown and result.total > shown:
         first = result.offset + 1
         last = result.offset + shown
         unit = "kadro" if job_rows else "ilan"
@@ -1014,11 +1017,13 @@ def _person_notes(result: SearchResult, shown: list[ItemOut]) -> list[str]:
     if result.tracked_change_count:
         hints.append(f"Takip ettiğin ilanlarda {result.tracked_change_count} değişiklik var.")
     more = result.total - sum(len(g.items) for g in result.groups) - result.offset
-    others = [f"{text.format(count)}" for count, text, _ in _other_sections(result)]
-    if more > 0:
+    others = [text.format(count) for count, text, _ in _other_sections(result)]
+    if more > 0 and shown:
         others.insert(0, f"{more} ilan daha var")
     if others:
-        hints.append(f"{'; '.join(others)}. İstersen gösteririm.")
+        tail = [t if t.startswith("Türkiye") else _turkish_lower(t[0]) + t[1:] for t in others[1:]]
+        said = others[0] + (f", ayrıca {', '.join(tail)}" if tail else "")
+        hints.append(f"{said}. İstersen gösteririm.")
     return lines + hints[:2]
 
 
@@ -1039,6 +1044,8 @@ def search_output(result: SearchResult, now: datetime, job_rows: bool = False) -
         groups.append(GroupOut(goal=short(group.goal_name, 80), summary=summary, items=items))
     message = result.message
     notice = _sections_notice(result)
+    if not any(g.items for g in groups) and not message and result.offset >= result.total > 0:
+        message = f"Listenin sonu: {result.total} ilandan başkası yok."
     if not any(g.items for g in groups) and not message:
         message = _unreadable(result.sources, now) or (
             None if notice else "Bu ölçütlere uyan açık ilan bulunamadı."
@@ -1049,6 +1056,7 @@ def search_output(result: SearchResult, now: datetime, job_rows: bool = False) -
         section=SECTION_LABELS.get(result.section),
         groups=groups,
         total=result.total,
+        offset=result.offset,
         next_offset=result.next_offset,
         footer=_footer(result, now, job_rows),
         notes=_person_notes(result, [i for g in groups for i in g.items]),
@@ -1155,22 +1163,12 @@ def card(
 def render_list(out: SearchOut) -> str:
     """What the person reads, in its one shape."""
     blocks = [x for x in (out.temporary_filter, out.section) if x]
-    number = 0
-    seen: set[tuple[str, str, str]] = set()
+    number = out.offset
     several = sum(bool(g.items) for g in out.groups) > 1
-    # What still has to be read is not shown until it is.
-    waiting = 0
     for group in out.groups:
         entries: list[str] = []
         unsure: list[str] = []
         for item in group.items:
-            same = (fold(item.name), fold(item.institution), item.closes)
-            if same in seen:
-                continue
-            seen.add(same)
-            if item.undecided and item.unread:
-                waiting += 1
-                continue
             number += 1
             (unsure if item.undecided else entries).append(_entry(item, number))
         if several and (entries or unsure):
@@ -1179,10 +1177,8 @@ def render_list(out: SearchOut) -> str:
         if unsure:
             blocks.append("Şartı ilandan belli olmayanlar:")
             blocks += unsure
-    if not number:
-        if waiting:
-            blocks.append(f"Kesin uyan ilan henüz yok; {waiting} ilanın şartları okunacak.")
-        elif said := (out.message or "").split("DİKKAT:")[0].strip():
+    if number == out.offset:
+        if said := (out.message or "").split("DİKKAT:")[0].strip():
             blocks.append(said)
         else:
             blocks.append("Bu ölçütlere uyan açık ilan bulunamadı.")

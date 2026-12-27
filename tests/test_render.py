@@ -274,7 +274,7 @@ def test_a_short_main_list_points_at_the_other_sections_first():
     empty = SearchResult(nationwide_count=1, unknown_deadline_count=2)
     text = render_search(search_output(empty, NOW))
     shown, _, details = text.partition(ASSISTANT_ONLY)
-    assert "Türkiye geneli 1 ilan var; Son günü okunamayan 2 ilan var. İstersen" in shown
+    assert "Türkiye geneli 1 ilan var, ayrıca son günü okunamayan 2 ilan var. İstersen" in shown
     head = details.strip().split("\n\n")[0]
     assert "Ana listede 0 ilan" in head and "mutlaka" in head
     assert "Türkiye geneli ilanlar: 1 (section=nationwide)" in head

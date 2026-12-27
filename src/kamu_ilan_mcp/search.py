@@ -1197,15 +1197,16 @@ def search(
 
     wanted = sum(any(g in e.goals for e, _ in ordered) for g in active)
     size = min(limit or max(active[0].limit, wanted), MAX_LIMIT)
-    # Fitting ads first; the unchecked ones are a short group of their own.
+    # Fitting ads first; the unchecked ones follow as a group of their own, never more
+    # than a few in one answer. One sequence, so that the offsets reach every ad.
     sure = [x for x in listing if not is_waiting(x[0])]
     unsure = [x for x in listing if is_waiting(x[0])]
     page = sure[offset : offset + size]
-    if offset == 0:
-        page += unsure[: min(size, UNDECIDED_SHOWN)]
+    first = max(0, offset - len(sure))
+    page += unsure[first : first + min(size - len(page), UNDECIDED_SHOWN)]
     to_read = []
     if offset == 0:
-        for entry, _, positions in unsure[min(size, UNDECIDED_SHOWN) :]:
+        for entry, _, positions in unsure[sum(is_waiting(x[0]) for x in page) :]:
             item, goal = entry.best[positions[0]]
             if item.unread:
                 chosen = goal.id if _choice(goal, profile) is not None else None
@@ -1323,7 +1324,7 @@ def search(
             "Sonuç eksik olabilir; birkaç dakika sonra tekrar arayın."
         )
     coded = [e.best[p][0] for e, _ in ordered for p in e.positions if e.best[p][0].fit]
-    end = offset + len(sure[offset : offset + size])
+    end = offset + len(page)
     listed_ads = {key for name, bucket in buckets.items() for key in bucket
                   if name not in DROPPED_SECTIONS.values()}  # fmt: skip
     dropped = Counter(
@@ -1343,8 +1344,8 @@ def search(
             (g for g in groups.values() if g.items or every_goal), key=lambda g: not g.items
         ),
         total=len(listing),
-        has_more=end < len(sure) or len(unsure) > UNDECIDED_SHOWN,
-        next_offset=end if end < len(sure) and not only_new else None,
+        has_more=end < len(listing),
+        next_offset=end if end < len(listing) and not only_new else None,
         dropped={r: dropped[r] for r in DROPPED_SECTIONS if dropped[r]},
         to_read=to_read[:UNDECIDED_SHOWN],
         unknown_place_count=apart("unknown_place"),

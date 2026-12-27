@@ -246,3 +246,54 @@ def test_ads_still_to_be_read_are_named_even_beyond_the_page(store):
     result = search(store, [], NOW)
     assert "oku" not in _keys(result)
     assert [ident for ident, _ in result.to_read] == [later.positions[0].id]
+
+
+def _many(store):
+    mine = ["Yönetim Bilişim Sistemleri"]
+    fitting = [_job(f"f{n}", "Uzman", f"F{n} Kurumu", departments=mine) for n in range(12)]
+    unsure = [_job(f"u{n}", "Personel", f"U{n} Kurumu") for n in range(9)]
+    for job in fitting:
+        job.source = SourceName.kamu_ik
+    store.upsert_jobs(SourceName.kamu_ik, fitting, False, NOW)
+    store.upsert_jobs(SourceName.kariyer_kapisi, unsure, False, NOW)
+
+
+def test_every_counted_ad_is_reached_by_following_the_offsets(store):
+    _many(store)
+    walked, offset = [], 0
+    while offset is not None:
+        result = search(store, [], NOW, offset=offset)
+        page = _keys(result)
+        assert 0 < len(page) <= 5 and result.total == 21
+        text = render_search(search_output(result, NOW)).split(ASSISTANT_ONLY)[0]
+        numbers = range(offset + 1, offset + len(page) + 1)
+        assert all(f"**{n}. " in text or f"| {n} |" in text for n in numbers)
+        walked += page
+        offset = result.next_offset
+    assert len(walked) == len(set(walked)) == 21
+
+
+def test_every_counted_ad_is_reached_by_marking_them_seen(store):
+    _many(store)
+    walked = []
+    while page := [i for g in search(store, [], NOW, only_new=True).groups for i in g.items]:
+        walked += [i.job.primary.source_key for i in page]
+        store.mark_seen([i.job.id for i in page], NOW)
+    assert len(walked) == len(set(walked)) == 21
+
+
+def test_past_the_end_says_there_is_no_more(store):
+    _many(store)
+    text = render_search(search_output(search(store, [], NOW, offset=25), NOW))
+    assert "arası" not in text and "açık ilan bulunamadı" not in text
+    assert "Listenin sonu" in text.split(ASSISTANT_ONLY)[0]
+
+
+def test_what_is_left_is_said_in_one_sentence(store):
+    _many(store)
+    soon = _job("t", "Uzman", "T Kurumu", departments=["Yönetim Bilişim Sistemleri"])
+    soon = soon.model_copy(update={"closes_at": None})
+    soon.source = SourceName.sbb
+    store.upsert_jobs(SourceName.sbb, [soon], False, NOW)
+    text = _shown(store)
+    assert "16 ilan daha var, ayrıca son günü okunamayan 1 ilan var. İstersen gösteririm." in text

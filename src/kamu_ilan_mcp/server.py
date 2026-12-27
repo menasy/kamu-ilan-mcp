@@ -552,8 +552,11 @@ def _compact(schema: Any, *, keep_null: bool, output: bool = False) -> Any:
     for key, value in schema.items():
         if key == "title" and isinstance(value, str):
             continue
-        if output and key in ("default", "$defs", "required"):  # nobody fills a result in
+        # nobody fills a result in
+        if output and key in ("default", "$defs", "required", "items", "additionalProperties"):
             continue
+        if key == "description" and "enum" in schema and "default" not in schema:
+            continue  # an enum's docstring is a note to the programmer
         if key == "default" and value is False:  # what a flag left out means anyway
             continue
         if key in ("properties", "$defs"):  # their keys are names, not keywords
