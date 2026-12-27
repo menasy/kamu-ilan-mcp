@@ -1993,7 +1993,10 @@ async def test_an_open_sentence_is_named_once_after_a_review(ctx):
             answers=[{"verdict": "unknown", "clause_ids": ["k7257"], "reason": "Belge sorulmalı."}],
         )
         again = await call(client, "kamu_get_job", position_ids=[ident])
-    for out in (text_of(saved), text_of(again)):
+    # Once for the assistant, and once on the card the person reads.
+    card, _, details = text_of(again).partition(ASSISTANT_ONLY)
+    assert card.count("Belge sorulmalı") == 1
+    for out in (text_of(saved), details):
         lines = [x for x in out.splitlines() if "7257 şartını" in x or "Belge sorulmalı" in x]
         assert len(lines) == 1 and "Belge sorulmalı" in lines[0], out
 
