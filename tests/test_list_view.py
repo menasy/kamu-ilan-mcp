@@ -457,3 +457,14 @@ def test_a_saved_shape_is_one_persons_own(store):
     assert (mine.list_view(), other.list_view()) == ("cards", None)
     mine.delete_user_data()
     assert other.list_view() is None
+
+
+@pytest.mark.parametrize(
+    ("written", "shown"),
+    [
+        ("İPEKYOLU KALKINMA AJANSI (İKA)", "İpekyolu Kalkınma Ajansı (İKA)"),
+        ("YURT DIŞINA GÖNDERİLECEK SPK PERSONELİ", "Yurt Dışına Gönderilecek SPK Personeli"),
+    ],
+)
+def test_abbreviations_stay_in_capitals(written, shown):
+    assert cased(written) == shown
