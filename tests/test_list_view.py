@@ -682,3 +682,65 @@ def test_only_a_plain_waiver_frees_an_academic_post_from_ales(store, text, liste
     job = _job("a", title, "Düzce Üniversitesi", departments=[], text=text)
     store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
     assert search(store, [], NOW).total == listed
+
+
+TRADES = [  # title, the programme it belongs to
+    ("İnşaat Direktörü", "İnşaat Mühendisliği"),
+    ("Araç Tamir Bakım ve Onarımcısı", "Otomotiv Teknolojisi"),
+    ("Çocuk Gelişimi ve Eğitimi Elemanı", "Çocuk Gelişimi"),
+    ("Mali Müşavir", "Muhasebe"),
+    ("BİYOLOG", "Biyoloji"),
+    ("Elektrik Ustası", "Elektrik"),
+]
+
+
+@pytest.mark.parametrize(("title", "programme"), TRADES)
+def test_another_trade_is_left_out_until_searched_or_studied(store, title, programme):
+    job = _job("t", title, "A Belediyesi", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    assert search(store, [], NOW).total == 0
+    named = [Filter(field="text", values=[title.split()[0]])]
+    found = search(store, [], NOW, temporary_filters=named)
+    if title != "Mali Müşavir":  # the licence is still asked
+        assert found.total == 1
+    studied = Education(level=EducationLevel.lisans, department=programme)
+    profile = store.get_profile().model_copy(
+        update={"educations": [studied], "certificates": ["SMMM ruhsatı"]}
+    )
+    store.save_profile(profile)
+    assert search(store, [], NOW).total == 1
+
+
+@pytest.mark.parametrize(
+    "title", ["Büro Personeli", "Mali Hizmetler Uzman Yardımcısı", "Sözleşmeli Personel"]
+)
+def test_an_office_title_stays(store, title):
+    job = _job("o", title, "A Belediyesi", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    assert search(store, [], NOW).total == 1
+
+
+@pytest.mark.parametrize("title", ["Çaycı", "Kahvaltı Hazırlama Elemanı"])
+def test_kitchen_and_tea_work_is_below_a_degree(store, title):
+    job = _job("c", title, "A Belediyesi", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    assert search(store, [], NOW).dropped == {"level": 1}
+
+
+def test_a_safety_specialist_needs_the_certificate(store):
+    job = _job("i", "A Sınıfı İş Güvenlik Uzmanı", "A Belediyesi", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    assert search(store, [], NOW).dropped == {"document": 1}
+    held = store.get_profile().model_copy(
+        update={"certificates": ["A sınıfı iş güvenliği uzmanlığı belgesi"]}
+    )
+    store.save_profile(held)
+    assert search(store, [], NOW).total == 1
+
+
+def test_a_cook_with_the_programme_keeps_a_cooks_ad(store):
+    studied = Education(level=EducationLevel.onlisans, department="Aşçılık")
+    store.save_profile(store.get_profile().model_copy(update={"educations": [studied]}))
+    job = _job("a", "Destek Personeli (Aşçı)", "Devlet Arşivleri", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    assert search(store, [], NOW).total == 1

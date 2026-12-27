@@ -170,6 +170,8 @@ _TITLE_DOCUMENTS = (
     (re.compile(r"antrenor|(?:yuzme|fitness|pilates|spor) egitmen"), "antrenor egitmen"),
     (re.compile(r"(?<!is )(?<!bilgi )(?<!siber )guvenlik (?:gorevli|personel)"), "guvenlik"),
     (re.compile(r"koruma ve guvenlik"), "guvenlik"),
+    (re.compile(r"is guvenlig\w* uzman|is guvenlik uzman"), "is guvenligi"),
+    (re.compile(r"\bmali musavir"), "smmm mali musavir"),
     (re.compile(r"gemi adami|gemici|\bkaptan\b|carkci"), "gemi adami gemici kaptan carkci"),
 )
 
@@ -223,6 +225,24 @@ _PROFESSIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (r"\bpeyzaj mimari?\b", ("peyzaj mimarligi",)),
     (r"\bsehir plancisi\b", ("sehir ve bolge planlama",)),
     (r"\b(?:imam|muezzin|vaiz)\b|kur.?an kursu ogreticisi", ("ilahiyat",)),
+    (r"\bbiyolog\b", ("biyoloji",)),
+    (r"cocuk gelisimi", ("cocuk gelisimi",)),
+    (r"\bmali musavir", ("muhasebe", "isletme", "maliye", "iktisat")),
+    (
+        r"\binsaat (?:direktoru|sefi|muduru|teknikeri|teknisyeni|ustasi|formeni)\b",
+        ("insaat muhendisligi", "insaat teknolojisi", "mimarlik"),
+    ),
+    # Skilled trades: a programme of the same craft keeps them.
+    (
+        r"\b(?:arac|oto|otomotiv) (?:tamir|bakim)|motor ustasi|\bkaportaci\b",
+        ("otomotiv teknolojisi", "otomotiv muhendisligi", "makine", "motorlu araclar"),
+    ),
+    (r"\belektrik(?:ci\b| ustasi)", ("elektrik",)),
+    (r"\b(?:kaynakci|tornaci|tesviyeci)\b|kaynak ustasi", ("makine", "metal", "kaynak")),
+    (r"\btesisatci\b|tesisat ustasi", ("tesisat", "makine")),
+    (r"\bmarangoz\b", ("mobilya", "agac isleri")),
+    (r"\b(?:berber|kuafor)\b", ("kuaforluk", "sac bakimi")),
+    (r"\bterzi\b", ("giyim uretim", "moda tasarimi")),
 )
 
 
@@ -239,8 +259,15 @@ def title_programmes(title: str) -> tuple[str, ...]:
 
 _UNSKILLED = re.compile(
     r"temizlik|beden isci|\bgarson\b|\basci(?:\b| yardimci)|bulasik|hizmetli\b|duz isci"
-    r"|cay ocagi|\bbekci\b|hasta ve yasli|insaat isci|duvarci|kat hizmetleri|destek elemani"
+    r"|cay ocagi|\bcayci\b|kahvalti hazirlama|\bbekci\b|hasta ve yasli|insaat isci|duvarci"
+    r"|kat hizmetleri|destek elemani"
 )
+
+
+def studied_for(title: str, departments: list[str]) -> bool:
+    """Is the title the person's own trade: "Aşçı" after an Aşçılık programme?"""
+    text = fold(title)
+    return any(re.sub(r"(?:lik|luk)$", "", fold(d)) in text for d in departments if d)
 
 
 def unskilled(title: str) -> bool:

@@ -41,6 +41,7 @@ from .fitting import (
     names_department,
     other_level,
     reserved_out,
+    studied_for,
     title_asks_ales,
 )
 from .merge import JobView, job_view, merge_stored, resolve_id
@@ -665,7 +666,8 @@ def _misfit(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
     enlisted = enlisted_rank(title) and EducationLevel.lisans not in stated
     if not level_named and holds_degree and enlisted:
         return "level"
-    if not level_named and other_level(
+    own_trade = studied_for(position.title, _departments(profile, choice))
+    if not (level_named or own_trade) and other_level(
         position, judged.conditions, levels, has_text=has_text, written=written
     ):
         return "level"
