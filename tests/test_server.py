@@ -660,7 +660,9 @@ async def test_hostile_source_text_is_harmless_in_every_tool(ctx):
         await run("kamu_get_profile")
         for field in ("institution", "department", "district", "licence", "residence"):
             await run("kamu_list_filter_options", field=field)
-        found = await run("kamu_search_jobs")
+        await run("kamu_search_jobs")
+        # The row asks for a licence the person does not have: it is listed apart.
+        found = await run("kamu_search_jobs", section="missing_document")
         assert ident in json.dumps(found.structured_content)
         shown = await run("kamu_get_job", position_ids=[ident], include_all_text=True)
         version = shown.structured_content["jobs"][0]["positions"][0]["text_version"]
@@ -1467,7 +1469,8 @@ async def test_code_search_shows_meanings_and_ranks_full_fits_first(ctx):
     add_rows(ctx, "B", [("Programcı", "İzmir", ["4001", "7257"])])
     add_rows(ctx, "C", [("Memur", "İzmir", ["4001", "6506"])])
     async with Client(ctx.server) as client:
-        await call(client, "kamu_update_profile", changes=ME)
+        me = {**ME, "certificates": ["Bilgisayar işletmenliği sertifikası"]}
+        await call(client, "kamu_update_profile", changes=me)
         result = await call(client, "kamu_search_jobs", filters=[filt("code", "4001")])
     text = text_of(result)
     first, second = items(result)
@@ -1601,8 +1604,8 @@ async def test_every_goal_gets_its_total_and_a_place_on_the_first_page(ctx):
         await call(client, "kamu_save_goal", name="boş", add_filters=[filt("occupation", "pilot")])
         result = await call(client, "kamu_search_jobs")
     memur, temizlik, empty = result.structured_content["groups"]
-    assert len(temizlik["items"]) == 1 and len(memur["items"]) == 9
-    assert memur["summary"].startswith("12 ilan, gösterilen 9")
+    assert len(temizlik["items"]) == 1 and len(memur["items"]) == 4
+    assert memur["summary"].startswith("12 ilan, gösterilen 4")
     assert temizlik["summary"].startswith("1 ilan, gösterilen 1")
     assert empty["summary"] == "bu ölçütlere uyan ilan yok" and not empty["items"]
     assert "**boş**: bu ölçütlere uyan ilan yok" in text_of(result)
@@ -1679,7 +1682,8 @@ async def test_a_table_row_needing_another_score_ranks_below_and_says_so(ctx):
     me = {**ME, "kpss": [{"type": "P3", "score": 80}]}
     async with Client(ctx.server) as client:
         await call(client, "kamu_update_profile", changes=me)
-        result = await call(client, "kamu_search_jobs")
+        # Naming the work lists the lower table too.
+        result = await call(client, "kamu_search_jobs", filters=[filt("occupation", "memur")])
     first, second = items(result)
     assert first["title"].startswith("B ")
     notes = " ".join(second["notes"])
@@ -1868,15 +1872,18 @@ async def test_a_rejection_does_not_list_sentences_that_are_no_condition(ctx):
     assert "doğrulanmadı" not in text_of(saved).lower()
 
 
-async def test_rows_whose_department_is_in_no_list_come_last_and_are_counted(ctx):
+async def test_rows_whose_department_is_in_no_list_are_listed_apart(ctx):
     add_rows(ctx, "A", [("Programcı", "Ankara", ["4611"])])
     add_rows(ctx, "B", [("Memur", "Ankara", ["4001", "7257"])])
+    me = {**ME, "certificates": ["Bilgisayar işletmenliği sertifikası"]}
     async with Client(ctx.server) as client:
-        await call(client, "kamu_update_profile", changes=ME)
+        await call(client, "kamu_update_profile", changes=me)
         result = await call(client, "kamu_search_jobs")
-    first, second = items(result)
-    assert first["title"].startswith("B ") and second["title"].startswith("A ")
-    assert "1 kadroda bölümünüz kodun bölüm listesinde yok" in text_of(result)
+        apart = await call(client, "kamu_search_jobs", section="other_field")
+    (first,) = items(result)
+    assert first["title"].startswith("B ")
+    (other,) = items(apart)
+    assert other["title"].startswith("A ")
 
 
 def test_an_information_code_is_not_shown_as_a_condition_met():

@@ -149,7 +149,8 @@ def test_pages_have_no_repeats_or_gaps(store):
 
 def test_only_new_keeps_the_unshown_eleventh_job(store):
     save(store, *[make(f"k{n:02}") for n in range(11)])
-    first = search(store, [ALL], NOW)
+    ten = ALL.model_copy(update={"limit": 10})
+    first = search(store, [ten], NOW)
     assert len(keys(first)) == 10
     store.mark_seen([item.job.id for item in first.groups[0].items], NOW)
     again = search(store, [ALL], NOW, only_new=True)
@@ -629,7 +630,8 @@ def test_the_row_of_the_persons_department_and_level_leads(store, source):
     assert titles[0] == "Tekniker (Bilgisayar)"
     # Without an official text the lisans row is not_eligible today, and stays hidden.
     if source == SourceName.sbb:
-        assert titles[1:] == ["Programcı (lisans)", "Büro personeli"]
+        # The office row names another department only, so it is not listed.
+        assert titles[1:] == ["Programcı (lisans)"]
 
 
 def test_a_row_above_the_diploma_says_so_and_keeps_its_status(store):
@@ -757,9 +759,10 @@ def test_rows_that_list_the_department_come_before_any_programme_rows(store):
     )
     anyone = anyone.model_copy(update={"closes_at": _end(date(2026, 12, 28))})
     save(store, anyone, own)
+    # Fitting ads are ordered by status and then by deadline alone.
     assert keys(search(store, [_department_goal("Bilgisayar Programcılığı")], NOW)) == [
-        "bolum",
         "herkes",
+        "bolum",
     ]
 
 

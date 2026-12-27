@@ -123,7 +123,7 @@ def test_goal_and_filter_defaults() -> None:
     goal = Goal(name="Temizlik")
     other = Goal(name="Temizlik")
     assert goal.id != other.id
-    assert (goal.active, goal.sort, goal.limit, goal.show_not_eligible) == (True, "best", 10, False)
+    assert (goal.active, goal.sort, goal.limit, goal.show_not_eligible) == (True, "best", 5, False)
     f = Filter(field="province", values=["Ankara"])
     assert (f.op, f.effect, f.active, f.include_unknown) == ("in", "must", True, False)
     assert Filter(field="made_up_later", values=["x"]).field == "made_up_later"

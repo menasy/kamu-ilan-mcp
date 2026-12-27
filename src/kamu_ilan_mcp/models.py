@@ -517,7 +517,7 @@ class Goal(BaseModel):
     education_indexes: list[int] | None = None  # positions in Profile.educations
     filters: list[Filter] = Field(default_factory=list)
     sort: SortOrder = "best"
-    limit: int = Field(default=10, ge=1)
+    limit: int = Field(default=5, ge=1)
     show_not_eligible: bool = False
 
     @model_validator(mode="after")
@@ -796,6 +796,8 @@ class SearchItem(BaseModel):
     # Reasons that only say a profile field is empty; reported once for the whole list.
     common_reasons: list[str] = Field(default_factory=list)
     rows: int = 0  # positions of the announcement that fit the search, all of them
+    # Something is still unread or unstated: to be checked before it counts as fitting.
+    undecided: bool = False
     full_rows: int = 0  # of those, rows whose codes the profile meets completely
 
 
@@ -831,6 +833,8 @@ class SearchResult(BaseModel):
     section: str = "main"
     offset: int = 0
     not_eligible_hidden: int = 0
+    # Ads not listed because they do not fit the profile, by the reason (fitting.REASONS).
+    dropped: dict[str, int] = Field(default_factory=dict)
     faculty_apart: int = 0  # ads left out: the faculty is not listed, equivalents accepted
     faculties: list[str] = Field(default_factory=list)  # the saved ones
     faculty_apart_rows: int = 0  # rows left out of the ads that are listed

@@ -363,11 +363,11 @@ async def search_text(client, **arguments):
 
 async def test_search_sets_an_unlisted_faculty_apart_and_says_why(ctx):
     ctx.add("fakulte", EQUIVALENT)
-    ctx.add("lise", "1. Lise mezunu olmak.")
+    ctx.add("lisans", "1. Lisans mezunu olmak.")
     ctx.store.save_profile(Profile(educations=[diploma("Uygulamalı Bilimler")]))
     async with Client(ctx.server) as client:
         text = await search_text(client)
-        assert "fakulte Belediyesi" not in text and "lise Belediyesi" in text
+        assert "fakulte Belediyesi" not in text and "lisans Belediyesi" in text
         assert (
             "1 ilanda fakülteniz (Uygulamalı Bilimler Fakültesi) sayılmıyor" in text
             and "Denkliğiniz varsa kuruma sorun" in text

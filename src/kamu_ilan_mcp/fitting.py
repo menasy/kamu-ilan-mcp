@@ -1,0 +1,317 @@
+"""Which positions a search may list for a saved profile.
+
+This judges listing only, never a status: a position left out here is not called
+"not eligible". What a person must hold (a licence, a certificate, experience, an
+exam score) counts as missing unless the profile records it.
+"""
+
+import re
+from dataclasses import dataclass
+from functools import lru_cache
+
+from .conditions import sentences_of
+from .models import Condition, ConditionKind, EducationLevel, Job, Position, Profile
+from .text import fold, programme_key
+
+# Why a position is not listed; the order is the order they are tried and counted in.
+REASONS = ("document", "field", "level", "refused")
+
+
+@dataclass(frozen=True)
+class Need:
+    kind: str  # licence, certificate, weapon, experience, language, ales
+    text: str = ""  # the folded sentence or title that asks for it
+    classes: frozenset[str] = frozenset()  # licence classes, any one of them
+    minimum: float | None = None  # years or a score
+
+
+# A paper that is asked for, not merely handed in.
+_REQUIRES = re.compile(
+    r"sahip|sahibi|sarti?\b|sarttir|zorunlu|gerekmektedir|gerekir|gerekli\b|aranir|aranacak"
+    r"|aranmaktadir|belgele(?:mek|ndirmek|yen|ndiren|mesi|ndirmesi)|belgelendir"
+    r"|olmak\b|olmasi\b|olmalari\b|olmali\b|bulunmasi\b|bulunmak\b|almis\b|almak\b"
+    r"|sahipolmak|olan(?:lar)? basvur"
+)
+# A preference written inside a requirement softens only what it names.
+_ASIDE = re.compile(r"\(\s*tercihen[^)]*\)|,\s*tercihen [^,.;]*(?=[.;]?$)")
+_PREFERENCE = re.compile(r"tercih|\bvarsa\b|\(varsa\)|\bvar ise\b|avantaj|oncelik|istenmis")
+_NOT_ASKED = re.compile(r"aranmaz|aranmayacak|aranmamaktadir|sart degil|zorunlu degil|muaf")
+# Exam day, scoring and health: nothing an applicant has to hold beforehand.
+_PROCEDURE = re.compile(
+    r"nufus cuzdan|pasaport|sinava gir|sinava gel|sinav yeri|sozlu (?:yarisma )?sinav(?:in)?da"
+    r"|sinav kurulu|puan[a-z]*\b.*esit|%|dikkate alin|saglik sertifika|kimlik belge"
+)
+# Papers handed in with an application or on appointment ...
+_HANDED_IN = re.compile(
+    r"fotokopi|\bashi\b|\basli\b|onayli (?:ornek|suret)|\bornegi\b|sisteme (?:yukle|ekle)"
+    r"|yuklenecek|eklenecek|teslim edil|ibraz edil|istenecek|e-devlet|otomatik|duzenlenecek"
+)
+# ... unless the sentence itself says that the applicant must have it.
+_MUST_HAVE = re.compile(r"sahip ?ol|sahibi ol|en az")
+_DEGREE = re.compile(r"mezun|bolumunden|programindan|\bdiploma\b")
+_LICENCE = re.compile(r"ehliyet|surucu ?belge")
+_LICENCE_CLASS = re.compile(r"\(?\b(a1|a2|b1|be|c1e|c1|ce|d1e|d1|de|[a-g]|m)\b\)?(?=[^.;]*sinifi)")
+_SQUASHED_CLASS = re.compile(r"\(([a-gm]\d?e?)\)sinifi")
+_WEAPON = re.compile(r"silah (?:ruhsati|tasima (?:ruhsati|izin|belgesi))")
+_CERTIFICATE = re.compile(
+    r"sertifika(?!\s?programi sinav)|guvenlik[a-z ]{0,40}kimlik kart"
+    r"|yeterlilik belge|ustalik belge|kalfalik belge"
+    r"|yetki belge|yetkinlik belge|operator(?:luk)? belge|\bsrc\b|\bmyk\b|pilot lisans"
+    r"|gemi ?adami (?:cuzdan|belge)|hijyen belge|meslek(?:i)? belge"
+)
+_EXPERIENCE = re.compile(r"tecrube|deneyim")
+_LANGUAGE = re.compile(
+    r"\byds\b|yds['’]|yokdil|yabanci dil (?:bilgisi )?(?:seviye|sinav|puan)|toefl"
+)
+_ALES = re.compile(r"\bales\b|ales['’]")
+_SCORE = re.compile(r"en az (?:\(?[a-e]\)? (?:duzey|seviye)|(\d{2,3}(?:[.,]\d+)?))")
+_WORDS = {"bir": 1, "iki": 2, "uc": 3, "dort": 4, "bes": 5, "alti": 6, "yedi": 7, "sekiz": 8}
+_YEARS = re.compile(rf"(\d{{1,2}}|{'|'.join(_WORDS)}|on)\)? ?(?:\([a-z]+\) )?yil")
+
+
+def _years(text: str) -> float | None:
+    found = _YEARS.search(text)
+    if not found:
+        return None
+    word = found[1]
+    return float(word) if word.isdigit() else float(_WORDS.get(word, 10))
+
+
+def _score(text: str) -> float | None:
+    found = _SCORE.search(text)
+    return float(found[1].replace(",", ".")) if found and found[1] else None
+
+
+@lru_cache(maxsize=16384)
+def demands(sentence: str) -> tuple[Need, ...] | list[Need]:
+    """What the sentence says an applicant must already hold."""
+    return _demands(fold(sentence)) or []
+
+
+def _demands(text: str) -> list[Need]:
+    text = _ASIDE.sub("", text)
+    if _PREFERENCE.search(text) or _NOT_ASKED.search(text) or _PROCEDURE.search(text):
+        return []
+    if _HANDED_IN.search(text) and not _MUST_HAVE.search(text):
+        return []
+    # "A degree, or a certificate": the person may meet the degree.
+    if re.search(r"\b(?:veya|ya da)\b", text) and _DEGREE.search(text):
+        return []
+    found: list[Need] = []
+    requires = bool(_REQUIRES.search(text))
+    if _LICENCE.search(text) and requires:
+        classes = {m.upper() for m in _LICENCE_CLASS.findall(text) + _SQUASHED_CLASS.findall(text)}
+        found.append(Need("licence", text, frozenset(classes)))
+    if _WEAPON.search(text) and requires:
+        found.append(Need("weapon", text))
+    if _CERTIFICATE.search(text) and requires:
+        found.append(Need("certificate", text))
+    if _EXPERIENCE.search(text) and requires:
+        found.append(Need("experience", text, minimum=_years(text)))
+    if _LANGUAGE.search(text) and requires:
+        found.append(Need("language", text, minimum=_score(text)))
+    if _ALES.search(text) and requires:
+        found.append(Need("ales", text, minimum=_score(text)))
+    return found
+
+
+_FILLER = frozenset(
+    {"belge", "belgesi", "sertifika", "sertifikasi", "kimlik", "karti", "lisans", "egitim"}
+    | {"egitimi", "sahibi", "olmak", "kurs", "kursu", "onayli", "mesleki", "yeterlilik"}
+)
+
+
+def _named_in(certificate: str, text: str) -> bool:
+    words = [w for w in re.findall(r"[a-z0-9+]{3,}", fold(certificate)) if w not in _FILLER]
+    squashed = text.replace(" ", "")
+    return any(w[:6] in squashed for w in words)
+
+
+def holds(need: Need, profile: Profile) -> bool:
+    if need.kind == "licence":
+        have = {c.upper() for c in profile.driving_licences}
+        return bool(have & need.classes) if need.classes else bool(have)
+    if need.kind == "experience":
+        years = sum(e.years for e in profile.experience)
+        return bool(profile.experience) and years >= (need.minimum or 0)
+    if need.kind == "language":
+        scores = [x.score for x in profile.languages if x.score is not None]
+        return bool(scores) and max(scores) >= (need.minimum or 0)
+    if need.kind == "ales":
+        return any(x.score >= (need.minimum or 0) for x in profile.ales)
+    if need.kind == "weapon":
+        return any("silah" in fold(c) and "silahsiz" not in fold(c) for c in profile.certificates)
+    return any(_named_in(c, need.text) for c in profile.certificates)
+
+
+# --- titles ------------------------------------------------------------------
+
+_DRIVER = re.compile(r"\b(?:sofor|surucu)(?!\s?(?:kurs|belge|egitim))")
+_TITLE_DOCUMENTS = (
+    (
+        re.compile(r"(?:ekskavator|dozer|greyder|is makine|vinc|loder|forklift|kepce|silindir)"),
+        "operator is makinesi ekskavator dozer greyder vinc loder forklift kepce silindir",
+    ),
+    (re.compile(r"(?<!is )(?<!bilgi )(?<!siber )guvenlik (?:gorevli|personel)"), "guvenlik"),
+    (re.compile(r"koruma ve guvenlik"), "guvenlik"),
+    (re.compile(r"gemi adami|gemici|\bkaptan\b|carkci"), "gemi adami gemici kaptan carkci"),
+)
+
+
+@lru_cache(maxsize=4096)
+def title_needs(title: str) -> list[Need]:
+    """Work that the law does not let anyone do without a document."""
+    text = fold(title)
+    found = [Need("licence", text)] if _DRIVER.search(text) else []
+    found += [Need("certificate", words) for pattern, words in _TITLE_DOCUMENTS
+              if pattern.search(text)]  # fmt: skip
+    return found[:2] if len(found) > 1 and found[0].kind == "licence" else found[:1]
+
+
+_ENGINEERING = [
+    "insaat",
+    "makine",
+    "elektrik",
+    "elektronik",
+    "gida",
+    "ziraat",
+    "cevre",
+    "harita",
+    "kimya",
+    "endustri",
+    "jeoloji",
+    "orman",
+    "bilgisayar",
+    "yazilim",
+    "metalurji",
+    "maden",
+    "tekstil",
+    "jeofizik",
+]
+# A title that is itself a regulated profession, and the programmes that lead to it.
+_PROFESSIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    *((rf"\b{x} muhendis", (f"{x} muhendisligi",)) for x in _ENGINEERING),
+    (r"\bpsikolog\b", ("psikoloji",)),
+    (r"\bhemsire\b(?! yardimci)", ("hemsirelik",)),
+    (r"\bebe\b(?! yardimci)", ("ebelik",)),
+    (r"\bavukat\b", ("hukuk",)),
+    (r"\b(?:tabip|doktor)\b(?! ogretim)", ("tip",)),
+    (r"\bdis (?:tabibi|hekimi)\b", ("dis hekimligi",)),
+    (r"\beczaci\b", ("eczacilik",)),
+    (r"\bveteriner\b", ("veteriner",)),
+    (r"\bdiyetisyen\b", ("beslenme ve diyetetik",)),
+    (r"\bfizyoterapist\b", ("fizyoterapi",)),
+    (r"\bsosyal calismaci\b", ("sosyal hizmet",)),
+    (r"(?<!sistem )(?<!ic )(?<!peyzaj )\bmimar\b", ("mimarlik",)),
+    (r"\bic mimar\b", ("ic mimarlik",)),
+    (r"\bpeyzaj mimari?\b", ("peyzaj mimarligi",)),
+    (r"\bsehir plancisi\b", ("sehir ve bolge planlama",)),
+    (r"\b(?:imam|muezzin|vaiz)\b|kur.?an kursu ogreticisi", ("ilahiyat",)),
+)
+
+
+@lru_cache(maxsize=4096)
+def title_programmes(title: str) -> tuple[str, ...]:
+    text = fold(title)
+    found = [p for pattern, programmes in _PROFESSIONS if re.search(pattern, text)
+             for p in programmes]  # fmt: skip
+    return tuple(dict.fromkeys(found))
+
+
+_UNSKILLED = re.compile(
+    r"temizlik|beden isci|\bgarson\b|\basci(?:\b| yardimci)|bulasik|hizmetli\b|duz isci"
+    r"|cay ocagi|\bbekci\b|hasta ve yasli"
+)
+
+
+def unskilled(title: str) -> bool:
+    """Work open below any degree, for rows that state no level."""
+    return bool(_UNSKILLED.search(fold(title)))
+
+
+# --- a position ----------------------------------------------------------------
+
+
+@lru_cache(maxsize=4096)
+def _clause_needs(texts: tuple[str, ...]) -> tuple[Need, ...]:
+    found: list[Need] = []
+    preference = False
+    for text in texts:
+        folded = fold(text)
+        if len(folded) <= 100 and folded.rstrip().endswith(":"):
+            preference = bool(_PREFERENCE.search(folded))
+        if preference:
+            continue
+        for sentence in sentences_of(text):
+            found += demands(sentence)
+    return tuple(found)
+
+
+def _structured_needs(position: Position) -> list[Need]:
+    details = position.structured
+    found = []
+    if details.licences:
+        classes = frozenset(c.upper() for c in details.licences if c != "*")
+        found.append(Need("licence", classes=classes))
+    if details.experience_required or details.experience_years:
+        found.append(Need("experience", minimum=details.experience_years))
+    if details.language_min is not None:
+        found.append(Need("language", minimum=details.language_min))
+    if details.ales is not None and details.ales.required:
+        found.append(Need("ales", minimum=details.ales.min_score))
+    return found
+
+
+def missing_document(job: Job, position: Position, profile: Profile) -> bool:
+    """Does the position require something the profile does not record?"""
+    clauses = list(position.clauses)
+    if len(job.positions) <= 1:
+        clauses += job.clauses
+    needs = [
+        *_structured_needs(position),
+        *title_needs(position.title),
+        *_clause_needs(tuple(c.text for c in clauses)),
+    ]
+    # A title's document may be named by another sentence in the profile's own words.
+    return any(not holds(need, profile) for need in needs)
+
+
+def asked_levels(position: Position, conditions: list[Condition]) -> set[EducationLevel]:
+    """The diploma levels a position is for; empty when it states none."""
+    stated = {position.structured.education} if position.structured.education else set()
+    stated |= {
+        level for c in conditions if c.kind == ConditionKind.education for level in c.value.levels
+    }
+    return stated
+
+
+def below_diploma(
+    position: Position, conditions: list[Condition], diplomas: list[str], *, has_text: bool
+) -> bool:
+    """Is the position for a level under the person's highest diploma?"""
+    order = [level.value for level in EducationLevel]
+    if not diplomas:
+        return False
+    highest = max(map(order.index, diplomas))
+    asked = asked_levels(position, conditions)
+    if asked:
+        return max(order.index(level.value) for level in asked) < highest
+    named = any(c.kind == ConditionKind.department for c in conditions)
+    if has_text or named or position.structured.departments:
+        return False
+    return unskilled(position.title) and highest > order.index(EducationLevel.lise.value)
+
+
+def names_department(position: Position, departments: list[str]) -> bool | None:
+    """Whether the row's departments (or its profession) take one of the person's.
+
+    None when neither names a department, or the person has recorded none.
+    """
+    listed = list(position.structured.departments) or list(title_programmes(position.title))
+    if not listed or not departments:
+        return None
+    return any(
+        fold(own) in fold(other) or programme_key(own) == programme_key(other)
+        for own in departments
+        for other in listed
+    )

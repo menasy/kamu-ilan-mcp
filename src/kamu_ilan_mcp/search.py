@@ -32,6 +32,7 @@ from .filters import (
     takes_any_programme,
     unknown_programme,
 )
+from .fitting import below_diploma, missing_document, names_department
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
     ISTANBUL,
@@ -68,7 +69,18 @@ from .sanitize import safe_id, safe_link, short
 from .store import Store
 from .text import fold, programme_key
 
-Section = Literal["main", "nationwide", "unknown_place", "open_to_all", "unknown_deadline"]
+# The last four list what the profile keeps out of the others, by reason.
+Section = Literal[
+    "main",
+    "nationwide",
+    "unknown_place",
+    "open_to_all",
+    "unknown_deadline",
+    "missing_document",
+    "other_field",
+    "lower_level",
+    "not_eligible",
+]
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +88,13 @@ MAX_LIMIT = 30
 AD_HOC_NAME = "Bu arama"
 _STATUS_RANK = {Status.eligible: 0, Status.maybe: 1, None: 1, Status.not_eligible: 2}
 _FAR = datetime(9999, 1, 1, tzinfo=ISTANBUL)
+UNDECIDED_SHOWN = 5
+DROPPED_SECTIONS = {
+    "document": "missing_document",
+    "field": "other_field",
+    "level": "lower_level",
+    "refused": "not_eligible",
+}
 
 
 # --- the stored jobs ---------------------------------------------------------
@@ -359,6 +378,9 @@ class _Judged:
     other_score: str | None = None
     unlisted: bool = False  # the department is in no list of the row's codes
     apart: bool = False  # the faculty is not listed, equivalents are accepted
+    needs_document: bool = False  # asks for something the profile does not record
+    unread: bool = False  # sentences no one has read yet
+    stated: bool = False  # the department is established, by the row or by a review
 
     @property
     def full(self) -> bool:
@@ -450,10 +472,22 @@ def _judge(
                 )
                 conditions = extract(job.view.job, position)
                 fit = position_fit(job.view.job, position, profile, now, indexes)
+                review = load_review(store, job.view.job, position, profile, indexes)
                 unlisted = bool(position.codes) and unlisted_department(
-                    check(conditions, profile, now, indexes),
-                    load_review(store, job.view.job, position, profile, indexes),
+                    check(conditions, profile, now, indexes), review
                 )
+                needs_document = unread = stated = False
+                if profile != Profile():
+                    needs_document = missing_document(job.view.job, position, profile)
+                    text = job.view.job
+                    unread = review is None and (
+                        text.source not in (SourceName.kamu_ik, SourceName.osym)
+                        and text.text_status == "ok"
+                        and bool(text.clauses or position.clauses)
+                    )
+                    stated = review is not None or _takes_department(
+                        text, position, conditions, profile, indexes
+                    )
             except Exception as error:  # one bad announcement must not end the search
                 log.warning("bir ilan okunamadı (%s)", type(error).__name__)
                 broken.add(job.merged.id)
@@ -475,8 +509,65 @@ def _judge(
                 other_score=_other_score(job.view.job, conditions, profile),
                 unlisted=unlisted,
                 apart=faculty_apart(check(conditions, profile, now, indexes)),
+                needs_document=needs_document,
+                unread=unread,
+                stated=stated,
             )
     return found, broken
+
+
+def _departments(profile: Profile, indexes: Sequence[int] | None) -> list[str]:
+    return [
+        e.department
+        for n, e in enumerate(profile.educations)
+        if e.department and (indexes is None or n in indexes)
+    ]
+
+
+def _takes_department(
+    job: Job,
+    position: Position,
+    conditions: list[Condition],
+    profile: Profile,
+    indexes: list[int] | None,
+) -> bool:
+    """Does the row clearly take the person's department, or any department?"""
+    if names_department(position, _departments(profile, indexes)):
+        return True
+    levels = {e.level for n, e in enumerate(profile.educations) if indexes is None or n in indexes}
+    return _open_to_all(job, position, conditions, levels)
+
+
+def _named_work(goal: Goal) -> tuple[bool, bool]:
+    """Does the search name the work, so that a lower level or another field is wanted?"""
+    named = {f.field for f in goal.filters if f.active and f.effect == "must"}
+    work = bool(named & {"occupation", "text"})
+    return work or "education" in named, work or "department" in named
+
+
+def _keeps_out(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
+    """Why a search does not list the position for this profile, or None."""
+    if profile == Profile():
+        return None
+    level_named, field_named = _named_work(goal)
+    position = judged.candidate.position
+    choice = _choice(goal, profile)
+    if judged.needs_document:
+        return "document"
+    other = names_department(position, _departments(profile, choice)) is False
+    if not field_named and (judged.unlisted or (other and not judged.stated)):
+        return "field"
+    levels = _levels(profile, None if choice is None else list(choice))
+    has_text = bool(judged.candidate.job.clauses or position.clauses)
+    if not level_named and below_diploma(position, judged.conditions, levels, has_text=has_text):
+        return "level"
+    return None
+
+
+def _undecided(goal: Goal, judged: _Judged, profile: Profile) -> bool:
+    if profile == Profile() or judged.candidate.status != Status.maybe:
+        return False
+    return judged.unread or not (judged.stated or _named_work(goal)[1])
 
 
 def _ad_departments(job: OpenJob) -> list[str]:
@@ -788,13 +879,22 @@ def _any_programme(judged: _Judged, goal: Goal) -> bool:
     return bool(wanted) and only_any_programme(job, position, wanted)
 
 
-def _sort_key(entry: _Entry, order: str, profile: Profile) -> tuple[Any, ...]:
+def _sort_key(entry: _Entry, order: str, profile: Profile, waiting: bool) -> tuple[Any, ...]:
     closes = closing_moment(entry.job.view.job) or _FAR
+    if profile != Profile() and order == "best":
+        # Fitting first, then those with an open point; inside each by deadline.
+        order = "deadline"
+        rank = min(entry.rank(p) for p in entry.positions)
+        hits = -max(entry.positions.values())
+        partial = not any(entry.best[p][0].full for p in entry.positions)
+        # A table filled with a score the person does not have is a second open point.
+        other = all(entry.best[p][0].other_score for p in entry.positions)
+        return (waiting, rank, other, hits, closes, partial, entry.job.merged.id)
     if order == "newest":
         published = entry.job.view.job.published
-        return (-(published.toordinal() if published else 0), entry.job.merged.id)
+        return (waiting, -(published.toordinal() if published else 0), entry.job.merged.id)
     if order == "deadline":
-        return (closes, entry.job.merged.id)
+        return (waiting, closes, entry.job.merged.id)
     rank = min(entry.rank(p) for p in entry.positions)
     partial = not any(entry.best[p][0].full for p in entry.positions)
     other = all(entry.best[p][0].other_score for p in entry.positions)
@@ -960,6 +1060,9 @@ def search(
         name: {} for name in ("main", "nationwide", "unknown_place", "open_to_all")
     }
     buckets["unknown_deadline"] = {}
+    for name in DROPPED_SECTIONS.values():
+        buckets[name] = {}
+    kept_out: dict[str, set[str]] = {}  # ad -> why its positions are not listed
     hidden: set[str] = set()
     apart_rows: dict[str, set[str]] = {}  # rows left out: the faculty is not listed
     other_levels: list[str] = []
@@ -969,6 +1072,18 @@ def search(
     def put(bucket: str, goal: Goal, candidate: Candidate, hits: int) -> None:
         item = by_choice[_choice(goal, profile)][0][candidate.position.id]
         verdicts.setdefault(candidate.position.id, set()).add(item.candidate.status)
+        reason = _keeps_out(goal, item, profile)
+        if reason is None and _hidden(goal, item) and item.candidate.status == Status.not_eligible:
+            reason = "refused" if profile != Profile() else None
+        if reason:
+            kept_out.setdefault(item.job.merged.id, set()).add(reason)
+            if reason == "refused":
+                hidden.add(item.job.merged.id)
+            if section == DROPPED_SECTIONS[reason]:
+                buckets[section].setdefault(item.job.merged.id, _Entry(item.job)).add(
+                    candidate.position.id, hits, goal, item
+                )
+            return
         if _hidden(goal, item):
             if item.candidate.status == Status.not_eligible:
                 hidden.add(item.job.merged.id)
@@ -1031,7 +1146,13 @@ def search(
         buckets[name] = {k: v for k, v in buckets[name].items() if k not in main}
 
     order = active[0].sort
-    entries = sorted(buckets[section].values(), key=lambda e: _sort_key(e, order, profile))
+
+    def is_waiting(entry: _Entry) -> bool:
+        return all(_undecided(goal, item, profile) for item, goal in entry.best.values())
+
+    entries = sorted(
+        buckets[section].values(), key=lambda e: _sort_key(e, order, profile, is_waiting(e))
+    )
     seen = resolved(store, store.seen_ids())
     if only_new:
         # The list shrinks as jobs are marked seen, so an offset would jump over unseen ones.
@@ -1049,14 +1170,15 @@ def search(
         ordered = _take_turns(ordered, active)
 
     def position_order(entry: _Entry) -> list[str]:
-        def key(p: str) -> tuple[bool, bool, int, bool, tuple[bool, bool, bool], bool, int, str]:
+        def key(p: str) -> tuple[Any, ...]:
             item, goal = entry.best[p]
             fit = _fit(item, goal, profile)
             rank = entry.rank(p)
             closed = rank == _STATUS_RANK[Status.not_eligible]
             anyone = _any_programme(item, goal)
             hits = -entry.positions[p]
-            return (closed, anyone, rank, item.unlisted, fit, not item.full, hits, p)
+            waiting = _undecided(goal, item, profile)
+            return (closed, waiting, anyone, rank, item.unlisted, fit, not item.full, hits, p)
 
         return sorted(entry.positions, key=key)
 
@@ -1070,7 +1192,12 @@ def search(
 
     wanted = sum(any(g in e.goals for e, _ in ordered) for g in active)
     size = min(limit or max(active[0].limit, wanted), MAX_LIMIT)
-    page = listing[offset : offset + size]
+    # Fitting ads first; the unchecked ones are a short group of their own.
+    sure = [x for x in listing if not is_waiting(x[0])]
+    unsure = [x for x in listing if is_waiting(x[0])]
+    page = sure[offset : offset + size]
+    if offset == 0:
+        page += unsure[: min(size, UNDECIDED_SHOWN)]
     groups: dict[str, SearchGroup] = {
         g.id: SearchGroup(goal_id=g.id or None, goal_name=g.name) for g in active
     }
@@ -1111,6 +1238,7 @@ def search(
                 ],
                 goal_names=[g.name for g in entry.goals],
                 is_new=not entry.job.ids & seen,
+                undecided=is_waiting(entry),
                 tracking=state_of(entry.job),
                 notes=[
                     *(
@@ -1182,7 +1310,14 @@ def search(
             "Sonuç eksik olabilir; birkaç dakika sonra tekrar arayın."
         )
     coded = [e.best[p][0] for e, _ in ordered for p in e.positions if e.best[p][0].fit]
-    end = offset + len(page)
+    end = offset + len(sure[offset : offset + size])
+    listed_ads = {key for name, bucket in buckets.items() for key in bucket
+                  if name not in DROPPED_SECTIONS.values()}  # fmt: skip
+    dropped = Counter(
+        next(r for r in DROPPED_SECTIONS if r in reasons)
+        for key, reasons in kept_out.items()
+        if key not in listed_ads
+    )
     notes = [note for g in groups.values() for i in g.items for note in i.notes]
     if any("KPSS şartı yazmıyor" in note for note in notes):
         unusable.append(
@@ -1195,8 +1330,9 @@ def search(
             (g for g in groups.values() if g.items or every_goal), key=lambda g: not g.items
         ),
         total=len(listing),
-        has_more=end < len(listing),
-        next_offset=end if end < len(listing) and not only_new else None,
+        has_more=end < len(sure) or len(unsure) > UNDECIDED_SHOWN,
+        next_offset=end if end < len(sure) and not only_new else None,
+        dropped={r: dropped[r] for r in DROPPED_SECTIONS if dropped[r]},
         unknown_place_count=apart("unknown_place"),
         nationwide_count=apart("nationwide"),
         unknown_deadline_count=apart("unknown_deadline"),
