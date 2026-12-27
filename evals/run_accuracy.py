@@ -14,7 +14,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +34,7 @@ from kamu_ilan_mcp.models import (
     Position,
     Profile,
     Review,
+    SearchItem,
     SourceName,
     Status,
     Verdict,
@@ -307,6 +308,17 @@ def evaluate(
     return runs
 
 
+def every_listed(store: Store, now: datetime) -> Iterator[SearchItem]:
+    """All a search would ever list, page after page: a page shows only five unchecked ads."""
+    while True:
+        found = search(store, [], now, limit=30, only_new=True)
+        page = [item for group in found.groups for item in group.items]
+        if not page:
+            return
+        yield from page
+        store.mark_seen([item.job.id for item in page], now)
+
+
 def expired_shown(jobs: list[Job], profile: Profile, now: datetime) -> tuple[int, int, int]:
     """Search a fresh store: (jobs listed, listed although expired, expired in the samples)."""
     with tempfile.TemporaryDirectory() as folder:
@@ -316,16 +328,10 @@ def expired_shown(jobs: list[Job], profile: Profile, now: datetime) -> tuple[int
                 own = [j for j in jobs if j.source == source]
                 store.upsert_jobs(source, own, True, now)
             store.save_profile(profile)
-            listed = expired = offset = 0
-            while True:
-                found = search(store, [], now, offset=offset, limit=30)
-                for group in found.groups:
-                    for item in group.items:
-                        listed += 1
-                        expired += is_expired(item.job.primary, now)
-                if not found.has_more or found.next_offset is None:
-                    break
-                offset = found.next_offset
+            listed = expired = 0
+            for item in every_listed(store, now):
+                listed += 1
+                expired += is_expired(item.job.primary, now)
         finally:
             store.close()
     return listed, expired, sum(is_expired(j, now) for j in jobs)
@@ -337,25 +343,22 @@ def shown_though_apart(
     """Per faculty profile: ads a merged search should set apart, and those it lists."""
     expected = json.loads((EVALS / "faculty_apart.json").read_text(encoding="utf-8"))
     every = sorted({key for name in profiles for key in expected[name]})
-    with tempfile.TemporaryDirectory() as folder:
-        store = Store(Path(folder) / "kamu.sqlite3")
-        for source in sorted({job.source for job in jobs}):
-            store.upsert_jobs(source, [j for j in jobs if j.source == source], False, now)
-        found = {}
-        for name, profile in profiles.items():
-            store.save_profile(profile)
-            listed: set[str] = set()
-            offset: int | None = 0
-            while offset is not None:
-                result = search(store, [], now, limit=30, offset=offset)
-                listed |= {
+    found = {}
+    for name, profile in profiles.items():
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "kamu.sqlite3")
+            try:
+                for source in sorted({job.source for job in jobs}):
+                    store.upsert_jobs(source, [j for j in jobs if j.source == source], False, now)
+                store.save_profile(profile)
+                listed = {
                     source.source_key
-                    for group in result.groups
-                    for item in group.items
+                    for item in every_listed(store, now)
                     for source in item.job.sources
                 }
-                offset = result.next_offset
-            found[name] = (len(expected[name]), [k for k in every if k in listed])
+            finally:
+                store.close()
+        found[name] = (len(expected[name]), [k for k in every if k in listed])
     return found
 
 
