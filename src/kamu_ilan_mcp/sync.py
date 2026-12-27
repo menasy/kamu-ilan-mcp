@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from .merge import merge_stored
 from .models import (
     ISTANBUL,
+    ApplicationMethod,
     Job,
     SourceHealth,
     SourceName,
@@ -40,6 +41,8 @@ _RENEW_SECONDS = 20.0
 _CRASHED = "Kaynak okunurken beklenmeyen bir hata oldu."
 _EMPTY_LIST = "Kaynak boş liste döndürdü; sayfa yapısı değişmiş olabilir. Eski ilanlar korundu."
 _NO_ROUND = "açık ÖSYM tercih dönemi yok"
+# Other sources announce a placement: only what is known is said.
+_NO_GUIDE = "ÖSYM kılavuzu okunamadı veya kayıtlı tercih dönemi yok"
 _COOLING = "Site isteği reddetti; bir süre sonra yeniden denenecek."
 _SHRUNK = (
     "Kaynak beklenenden çok kısa bir liste döndürdü; sayfa yapısı değişmiş olabilir. "
@@ -362,7 +365,14 @@ class SyncService:
         """ÖSYM has something to list only while a preference round is open."""
         if name != SourceName.osym or not ok or self._store.has_open_jobs(name, now):
             return None
-        return _NO_ROUND
+        announced = any(
+            job.source != SourceName.osym
+            and ApplicationMethod.osym in job.application_methods
+            and job.closes_at is not None
+            and job.closes_at >= now
+            for job in self._store.list_jobs()
+        )
+        return _NO_GUIDE if announced else _NO_ROUND
 
     def status(self, now: datetime) -> list[SourceStatus]:
         health = {h.name: h for h in self._store.source_health()}

@@ -9,6 +9,7 @@ from kamu_ilan_mcp.fitting import missing_documents
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     AlesScore,
+    ApplicationMethod,
     Education,
     EducationLevel,
     Filter,
@@ -744,3 +745,38 @@ def test_a_cook_with_the_programme_keeps_a_cooks_ad(store):
     job = _job("a", "Destek Personeli (Aşçı)", "Devlet Arşivleri", departments=[])
     store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
     assert search(store, [], NOW).total == 1
+
+
+INSTITUTION = "Sağlık Bakanlığı - Hudut Sağlık Genel Müdürlüğü"
+
+
+def _placement(store, twin_levels):
+    ad = _job("p", "Hudut Sağlık ÖSYM Merkezi Yerleştirme Duyurusu", "Sağlık Bakanlığı")
+    ad = ad.model_copy(update={"application_methods": [ApplicationMethod.osym]})
+    ad.positions[0].structured = PositionDetails()
+    store.upsert_jobs(SourceName.kariyer_kapisi, [ad], False, NOW)
+    twins = [
+        _job(
+            f"t{n}", title, INSTITUTION, source=SourceName.kamu_ik, education=level, departments=[]
+        )
+        for n, (title, level) in enumerate(
+            zip(["Sağlık Memuru", "Tekniker"], twin_levels, strict=True)
+        )
+    ]
+    store.upsert_jobs(SourceName.kamu_ik, twins, False, NOW)
+
+
+def test_a_placement_whose_twins_are_all_below_a_degree_is_left_out(store):
+    _placement(store, [EducationLevel.lise, EducationLevel.onlisans])
+    result = search(store, [], NOW)
+    assert not [i for g in result.groups for i in g.items if "ÖSYM" in i.job.primary.title]
+
+
+def test_a_placement_of_unknown_level_is_listed_last(store):
+    _placement(store, [None, None])
+    other = _job("o", "Personel", "Z Kurumu", departments=[],
+                 closes=datetime(2027, 1, 20, 17, 0, tzinfo=ISTANBUL))  # fmt: skip
+    store.upsert_jobs(SourceName.kariyer_kapisi, [other], False, NOW)
+    result = search(store, [], NOW, limit=30)
+    titles = [i.job.primary.title for g in result.groups for i in g.items]
+    assert "ÖSYM" in titles[-1] and len(titles) > 1, titles

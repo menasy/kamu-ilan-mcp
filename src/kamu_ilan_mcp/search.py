@@ -47,6 +47,7 @@ from .fitting import (
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
     ISTANBUL,
+    ApplicationMethod,
     Candidate,
     Clause,
     CodeBook,
@@ -377,6 +378,15 @@ class _Entry:
         if held is None or _preference(judged, goal) < _preference(*held):
             self.best[position] = (judged, goal)
 
+    @property
+    def blind(self) -> bool:
+        """A placement announcement whose level nobody states."""
+        return all(
+            judged.placement_levels is not None
+            and not asked_levels(judged.candidate.position, judged.conditions)
+            for judged, _ in self.best.values()
+        )
+
     def rank(self, position: str) -> int:
         return _STATUS_RANK[self.best[position][0].candidate.status]
 
@@ -402,6 +412,8 @@ class _Judged:
     unread: bool = False  # sentences no one has read yet
     stated: bool = False  # the department is established, by the row or by a review
     ales_by_title: bool = False  # an academic post, and no ALES score
+    # An ÖSYM placement announcement with no level of its own, and its twins' levels.
+    placement_levels: frozenset[EducationLevel | None] | None = None
     closeness: int = 2  # how the ad speaks of the person's field, see ``_closeness``
 
     @property
@@ -473,6 +485,25 @@ def _choice(goal: Goal, profile: Profile) -> _Choice:
     return None if found is None else tuple(found)
 
 
+def is_placement(job: Job) -> bool:
+    """An announcement that only says posts are filled through an ÖSYM preference round."""
+    if job.source == SourceName.osym:
+        return False
+    return ApplicationMethod.osym in job.application_methods or "osym merkezi yerlestirme" in fold(
+        job.title
+    )
+
+
+def _placement_levels(
+    job: OpenJob, known: dict[str, OpenJob]
+) -> frozenset[EducationLevel | None] | None:
+    """For a placement announcement, the levels its twins from the other sources state."""
+    if not is_placement(job.view.job) or any(p.structured.education for p in job.view.positions):
+        return None
+    twins = [known[i] for i in job.merged.possible_duplicates if i in known]
+    return frozenset(p.structured.education for t in twins for p in t.view.positions)
+
+
 def _judge(
     store: Store, jobs: list[OpenJob], profile: Profile, now: datetime, choice: _Choice = None
 ) -> tuple[dict[str, _Judged], set[str]]:
@@ -480,6 +511,7 @@ def _judge(
     found = {}
     broken = set()
     indexes = None if choice is None else list(choice)
+    known = {j.merged.id: j for j in jobs}
     for job in jobs:
         for position in job.view.positions:
             if not safe_id(position.id):
@@ -537,6 +569,7 @@ def _judge(
                 apart=faculty_apart(check(conditions, profile, now, indexes)),
                 closeness=closeness,
                 ales_by_title=ales,
+                placement_levels=_placement_levels(job, known),
                 documents=documents,
                 unread=unread,
                 stated=stated,
@@ -646,6 +679,14 @@ def _near(found: Iterable[str]) -> dict[str, int]:
     return dict(counts.most_common(2))
 
 
+_BELOW_DEGREE = frozenset({EducationLevel.lise, EducationLevel.onlisans})
+
+
+def holds_degree_of(levels: Iterable[str]) -> bool:
+    degree = list(EducationLevel).index(EducationLevel.lisans)
+    return any(list(EducationLevel).index(EducationLevel(x)) >= degree for x in levels)
+
+
 def _misfit(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
     """The field or the level that does not fit."""
     level_named, field_named = _named_work(goal)
@@ -659,12 +700,15 @@ def _misfit(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
     job = judged.candidate.job
     clauses = position.clauses + general_clauses(job, position)
     written = level_field(c.text for c in clauses)
-    title = f"{job.title} {position.title}"
-    degree = list(EducationLevel).index(EducationLevel.lisans)
-    holds_degree = any(list(EducationLevel).index(EducationLevel(x)) >= degree for x in levels)
+    holds_degree = holds_degree_of(levels)
     stated = asked_levels(position, judged.conditions)
-    enlisted = enlisted_rank(title) and EducationLevel.lisans not in stated
-    if not level_named and holds_degree and enlisted:
+    # A placement announcement whose twins are all below a degree is not for its holder.
+    twins = judged.placement_levels
+    lower = twins is not None and bool(twins) and all(x in _BELOW_DEGREE for x in twins)
+    enlisted = (
+        enlisted_rank(f"{job.title} {position.title}") and EducationLevel.lisans not in stated
+    )
+    if not level_named and holds_degree and (enlisted or (lower and not stated)):
         return "level"
     own_trade = studied_for(position.title, _departments(profile, choice))
     if not (level_named or own_trade) and other_level(
@@ -1000,7 +1044,18 @@ def _sort_key(entry: _Entry, order: str, profile: Profile, waiting: bool) -> tup
         # A table filled with a score the person does not have is a second open point.
         other = all(entry.best[p][0].other_score for p in entry.positions)
         field_rank = min(entry.best[p][0].closeness for p in entry.positions)
-        return (waiting, rank, field_rank, other, hits, closes, partial, entry.job.merged.id)
+        # A placement whose level nobody states goes last, whatever else it has.
+        return (
+            waiting,
+            entry.blind,
+            rank,
+            field_rank,
+            other,
+            hits,
+            closes,
+            partial,
+            entry.job.merged.id,
+        )
     if order == "newest":
         published = entry.job.view.job.published
         return (waiting, -(published.toordinal() if published else 0), entry.job.merged.id)
@@ -1045,7 +1100,8 @@ def _cluster(entries: list[_Entry]) -> list[tuple[_Entry, str | None]]:
             waiting += [
                 by_id[other]
                 for other in current.job.merged.possible_duplicates
-                if other in by_id and other not in done
+                # Never pulled up: a blind placement keeps its place at the end.
+                if other in by_id and other not in done and not by_id[other].blind
             ]
     return ordered
 
