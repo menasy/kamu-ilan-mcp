@@ -8,7 +8,7 @@ import pytest
 from kamu_ilan_mcp.conditions import check, extract
 from kamu_ilan_mcp.eligibility import clauses_to_review
 from kamu_ilan_mcp.filters import FIELDS, filter_options, match_filter
-from kamu_ilan_mcp.fitting import level_field, missing_document
+from kamu_ilan_mcp.fitting import level_field, missing_documents
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     Filter,
@@ -95,7 +95,7 @@ def read_everything(text):
     clauses_to_review(job, position, check(extract(job, position), Profile(), NOW))
     for field in FIELDS:
         match_filter(Filter(field=field, values=["evet", "lise", "3"]), job, position)
-    missing_document(job, position, Profile())
+    missing_documents(job, position, Profile())
     level_field(c.text for c in [*clauses, *position.clauses])
     assert time.perf_counter() - started < 1.0
 

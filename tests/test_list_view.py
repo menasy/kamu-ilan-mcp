@@ -5,6 +5,7 @@ from datetime import date, datetime, time
 
 import pytest
 
+from kamu_ilan_mcp.fitting import missing_documents
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     Education,
@@ -335,3 +336,39 @@ def test_a_stated_status_brings_its_reserved_posts_back(store):
     store.save_profile(store.get_profile().model_copy(update={"disability": True}))
     keys = _keys(search(store, [], NOW, limit=30))
     assert {"engelli", "alan"} <= set(keys) and "hukumlu" not in keys and "teror" not in keys
+
+
+def test_the_closing_line_names_the_document_that_alone_keeps_ads_out(store):
+    mine = ["Yönetim Bilişim Sistemleri"]
+    jobs = [
+        _job("b1", "Memur", "B1", departments=mine, licences=["B"]),
+        _job("b2", "Memur", "B2", departments=mine, licences=["B"]),
+        _job("d1", "Uzman", "D1", departments=mine, experience_required=True),
+        _job("two", "Uzman", "T", departments=mine, licences=["B"], experience_required=True),
+        _job("alan", "Uzman", "A", departments=["İnşaat Mühendisliği"], licences=["B"]),
+        _job("k", "Uzman", "K", departments=mine, text="1. SRC belgesine sahip olmak."),
+    ]
+    store.upsert_jobs(SourceName.kariyer_kapisi, jobs, False, NOW)
+    text = _shown(store)
+    assert (
+        "Görmek istersen söyle. B ehliyetin varsa yaz: 2 ilan daha çıkar; "
+        "iş deneyimin varsa yaz: 1 ilan daha çıkar." in text
+    )
+    assert "sertifikan" not in text  # two at most
+    assert not _keys(search(store, [], NOW))
+
+
+def test_a_row_of_another_source_is_not_judged_by_the_whole_announcement():
+    whole = _job("tablo", "Memur", "Belediye", text="1. SRC belgesine sahip olmak.")
+    row = whole.positions[0].model_copy(update={"id": "kamu_ik:satir#16"})
+    assert not missing_documents(whole, row, Profile())
+    assert missing_documents(whole, whole.positions[0], Profile()) == {"istenen sertifikan"}
+
+
+def test_a_serving_title_is_not_reserved_by_a_guess_of_the_index(store):
+    mine = ["Yönetim Bilişim Sistemleri"]
+    job = _job("d", "Temizlik Görevlisi (Yaşlı, Engelli)", "SYDV", departments=mine,
+               quota_type="engelli")  # fmt: skip
+    job.source = SourceName.kamu_ik
+    store.upsert_jobs(SourceName.kamu_ik, [job], False, NOW)
+    assert _keys(search(store, [], NOW)) == ["d"]

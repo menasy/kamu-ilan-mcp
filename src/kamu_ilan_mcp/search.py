@@ -32,7 +32,14 @@ from .filters import (
     takes_any_programme,
     unknown_programme,
 )
-from .fitting import level_field, missing_document, names_department, other_level, reserved_out
+from .fitting import (
+    general_clauses,
+    level_field,
+    missing_documents,
+    names_department,
+    other_level,
+    reserved_out,
+)
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
     ISTANBUL,
@@ -379,7 +386,7 @@ class _Judged:
     other_score: str | None = None
     unlisted: bool = False  # the department is in no list of the row's codes
     apart: bool = False  # the faculty is not listed, equivalents are accepted
-    needs_document: bool = False  # asks for something the profile does not record
+    documents: frozenset[str] = frozenset()  # required, and not in the profile
     unread: bool = False  # sentences no one has read yet
     stated: bool = False  # the department is established, by the row or by a review
 
@@ -477,9 +484,10 @@ def _judge(
                 unlisted = bool(position.codes) and unlisted_department(
                     check(conditions, profile, now, indexes), review
                 )
-                needs_document = unread = stated = False
+                unread = stated = False
+                documents: frozenset[str] = frozenset()
                 if profile != Profile():
-                    needs_document = missing_document(job.view.job, position, profile)
+                    documents = missing_documents(job.view.job, position, profile)
                     text = job.view.job
                     unread = review is None and (
                         text.source not in (SourceName.kamu_ik, SourceName.osym)
@@ -510,7 +518,7 @@ def _judge(
                 other_score=_other_score(job.view.job, conditions, profile),
                 unlisted=unlisted,
                 apart=faculty_apart(check(conditions, profile, now, indexes)),
-                needs_document=needs_document,
+                documents=documents,
                 unread=unread,
                 stated=stated,
             )
@@ -550,20 +558,63 @@ def _keeps_out(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
     """Why a search does not list the position for this profile, or None."""
     if profile == Profile():
         return None
+    if reserved_out(judged.candidate.position, judged.conditions, profile):
+        return "quota"
+    if judged.documents:
+        return "document"
+    return _misfit(goal, judged, profile)
+
+
+# What a missing document would turn into a condition the profile does not meet.
+_DOCUMENT_KINDS = frozenset(
+    {
+        ConditionKind.licence,
+        ConditionKind.experience,
+        ConditionKind.language,
+        ConditionKind.ales,
+    }
+)
+
+
+def _only_document(goal: Goal, judged: _Judged, profile: Profile, now: datetime) -> str | None:
+    """The one document that alone keeps the position out, or None."""
+    if len(judged.documents) != 1 or judged.apart or judged.other_score:
+        return None
+    if _misfit(goal, judged, profile):
+        return None
+    found = judged.eligibility
+    if found and found.decided_by == "ai" and found.status == Status.not_eligible:
+        return None
+    rest = [c for c in judged.conditions if c.kind not in _DOCUMENT_KINDS]
+    choice = _choice(goal, profile)
+    checks = check(rest, profile, now, None if choice is None else list(choice))
+    if any(c.verdict == Verdict.not_met for c in checks):
+        return None
+    return next(iter(judged.documents))
+
+
+def _near(found: Iterable[str]) -> dict[str, int]:
+    """The two documents that bring back the most ads."""
+    counts = Counter(found)
+    # A licence of any class answers an ad that names none.
+    classed = [d for d, _ in counts.most_common() if d.endswith(" ehliyetin")]
+    if classed and "ehliyetin" in counts:
+        counts[classed[0]] += counts.pop("ehliyetin")
+    return dict(counts.most_common(2))
+
+
+def _misfit(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
+    """The field or the level that does not fit."""
     level_named, field_named = _named_work(goal)
     position = judged.candidate.position
     choice = _choice(goal, profile)
-    if reserved_out(position, judged.conditions, profile):
-        return "quota"
-    if judged.needs_document:
-        return "document"
     other = names_department(position, _departments(profile, choice)) is False
     if not field_named and (judged.unlisted or (other and not judged.stated)):
         return "field"
     levels = _levels(profile, None if choice is None else list(choice))
     has_text = bool(judged.candidate.job.clauses or position.clauses)
     job = judged.candidate.job
-    clauses = position.clauses + (job.clauses if len(job.positions) <= 1 else [])
+    clauses = position.clauses + general_clauses(job, position)
     written = level_field(c.text for c in clauses)
     if not level_named and other_level(
         position, judged.conditions, levels, has_text=has_text, written=written
@@ -1072,6 +1123,7 @@ def search(
         buckets[name] = {}
     kept_out: dict[str, set[str]] = {}  # ad -> why its positions are not listed
     hidden: set[str] = set()
+    near: dict[str, str] = {}  # ad -> the one document that would bring it back
     apart_rows: dict[str, set[str]] = {}  # rows left out: the faculty is not listed
     other_levels: list[str] = []
     # goal, field, positions left out, sections other than the main one they would be in
@@ -1083,6 +1135,8 @@ def search(
         reason = _keeps_out(goal, item, profile)
         if reason is None and _hidden(goal, item) and item.candidate.status == Status.not_eligible:
             reason = "refused" if profile != Profile() else None
+        if reason == "document" and (only := _only_document(goal, item, profile, now)):
+            near[item.job.merged.id] = only
         if reason:
             kept_out.setdefault(item.job.merged.id, set()).add(reason)
             if reason == "refused":
@@ -1350,6 +1404,7 @@ def search(
         has_more=end < len(listing),
         next_offset=end if end < len(listing) and not only_new else None,
         dropped={r: dropped[r] for r in DROPPED_SECTIONS if dropped[r]},
+        near=_near(v for k, v in near.items() if k not in listed_ads),
         to_read=to_read[:UNDECIDED_SHOWN],
         unknown_place_count=apart("unknown_place"),
         nationwide_count=apart("nationwide"),

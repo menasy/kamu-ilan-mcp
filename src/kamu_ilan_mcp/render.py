@@ -1009,7 +1009,13 @@ def _person_notes(result: SearchResult, shown: list[ItemOut]) -> list[str]:
     if result.faculty_apart:
         left.append(f"{result.faculty_apart} başka fakülte")
     if left:
-        lines.append(f"Gösterilmeyen: {', '.join(left)}. Görmek istersen söyle.")
+        said = f"Gösterilmeyen: {', '.join(left)}. Görmek istersen söyle."
+        if result.near:
+            found = (f"{d} varsa yaz: {n} ilan daha çıkar" for d, n in result.near.items())
+            text = "; ".join(found)
+            head = {"i": "İ"}.get(text[0], text[0].upper())
+            said += f" {head}{text[1:]}."
+        lines.append(said)
     hints = []
     broken = [s for s in result.sources if s.enabled and s.ok is False]
     if broken:

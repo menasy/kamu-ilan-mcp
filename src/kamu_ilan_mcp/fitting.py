@@ -11,7 +11,15 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from .conditions import sentences_of
-from .models import Condition, ConditionKind, EducationLevel, Job, Position, Profile
+from .models import (
+    Clause,
+    Condition,
+    ConditionKind,
+    EducationLevel,
+    Job,
+    Position,
+    Profile,
+)
 from .text import fold, programme_key
 
 # Why a position is not listed; the order is the order they are tried and counted in.
@@ -254,13 +262,20 @@ _RESERVED = (
 )
 
 
+_SERVING = re.compile(r"yasli[^)]{0,12}engelli|engelli[^)]{0,12}(?:yasli|bakim|vefa|hizmet)")
+
+
 def reserved_out(position: Position, conditions: list[Condition], profile: Profile) -> bool:
     """Is the post kept for people of a status the profile does not state?"""
     text = fold(position.title)
     kinds = {kind for kind, pattern in _RESERVED if pattern.search(text)}
-    if position.structured.quota_type:
+    # "(Yaşlı, Engelli)" names whom the work serves; the index's quota mark for it is a guess.
+    serving = bool(_SERVING.search(text))
+    if position.structured.quota_type and not serving:
         kinds.add(position.structured.quota_type)
     for condition in conditions:
+        if serving and condition.source == "structured":
+            continue
         if condition.kind == ConditionKind.quota_type:
             kinds.update(condition.value.options)
     stated = {
@@ -316,18 +331,44 @@ def _structured_needs(position: Position) -> list[Need]:
     return found
 
 
-def missing_document(job: Job, position: Position, profile: Profile) -> bool:
-    """Does the position require something the profile does not record?"""
-    clauses = list(position.clauses)
-    if len(job.positions) <= 1:
-        clauses += job.clauses
+def general_clauses(job: Job, position: Position) -> list[Clause]:
+    """The announcement's own sentences, where they speak of this position: not of one
+    row among several, nor of a row another source cut out of the announcement."""
+    if len(job.positions) > 1 or not position.id.startswith(f"{job.id}#"):
+        return []
+    return job.clauses
+
+
+_CLASSES = frozenset(
+    {"M", "A", "A1", "A2", "B", "B1", "BE", "C", "C1", "CE", "C1E"}
+    | {"D", "D1", "DE", "D1E", "E", "F", "G", "K"}
+)
+_DOCUMENT_WORDS = {
+    "weapon": "silah ruhsatın",
+    "certificate": "istenen sertifikan",
+    "experience": "iş deneyimin",
+    "language": "yabancı dil puanın",
+    "ales": "ALES puanın",
+}
+
+
+def missing_documents(job: Job, position: Position, profile: Profile) -> frozenset[str]:
+    """What the position requires and the profile does not record, in the person's words."""
+    clauses = list(position.clauses) + general_clauses(job, position)
     needs = [
         *_structured_needs(position),
         *title_needs(position.title),
         *_clause_needs(tuple(c.text for c in clauses)),
     ]
     # A title's document may be named by another sentence in the profile's own words.
-    return any(not holds(need, profile) for need in needs)
+    unheld = [need for need in needs if not holds(need, profile)]
+    classes = sorted(
+        {c for need in unheld if need.kind == "licence" for c in need.classes} & _CLASSES
+    )
+    found = {_DOCUMENT_WORDS[need.kind] for need in unheld if need.kind != "licence"}
+    if any(need.kind == "licence" for need in unheld):
+        found.add(f"{' veya '.join(classes)} ehliyetin" if classes else "ehliyetin")
+    return frozenset(found)
 
 
 def asked_levels(position: Position, conditions: list[Condition]) -> set[EducationLevel]:
