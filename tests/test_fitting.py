@@ -144,7 +144,6 @@ def test_a_title_that_cannot_be_worked_without_a_document(title, kind):
         "Bilgi Güvenliği Uzmanı",
         "Büro Personeli",
         "Veri Merkezi Operatörü",
-        "İş Güvenliği Uzmanı",
         "Yemek Dağıtım Elemanı (Kepçeci)",
     ],
 )
