@@ -397,6 +397,7 @@ class _Judged:
     documents: frozenset[str] = frozenset()  # required, and not in the profile
     unread: bool = False  # sentences no one has read yet
     stated: bool = False  # the department is established, by the row or by a review
+    closeness: int = 2  # how the ad speaks of the person's field, see ``_closeness``
 
     @property
     def full(self) -> bool:
@@ -493,6 +494,7 @@ def _judge(
                     check(conditions, profile, now, indexes), review
                 )
                 unread = stated = False
+                closeness = 2
                 documents: frozenset[str] = frozenset()
                 if profile != Profile():
                     documents = missing_documents(job.view.job, position, profile)
@@ -502,6 +504,7 @@ def _judge(
                         and text.text_status == "ok"
                         and bool(text.clauses or position.clauses)
                     )
+                    closeness = _closeness(text, position, conditions, profile, indexes)
                     stated = review is not None or _takes_department(
                         text, position, conditions, profile, indexes
                     )
@@ -526,6 +529,7 @@ def _judge(
                 other_score=_other_score(job.view.job, conditions, profile),
                 unlisted=unlisted,
                 apart=faculty_apart(check(conditions, profile, now, indexes)),
+                closeness=closeness,
                 documents=documents,
                 unread=unread,
                 stated=stated,
@@ -553,6 +557,25 @@ def _takes_department(
         return True
     levels = {e.level for n, e in enumerate(profile.educations) if indexes is None or n in indexes}
     return _open_to_all(job, position, conditions, levels)
+
+
+def _closeness(
+    job: Job,
+    position: Position,
+    conditions: list[Condition],
+    profile: Profile,
+    indexes: list[int] | None,
+) -> int:
+    """For the order of a list: 0 the ad names the person's field, 1 it takes any
+    department, 2 it is not known, 3 it has no condition that could be read."""
+    mine = _departments(profile, indexes)
+    spoken = [position.title, *(c.text for c in position.clauses + general_clauses(job, position))]
+    if names_department(position, mine) or any(fold(d) in fold(t) for d in mine for t in spoken):
+        return 0
+    levels = {e.level for n, e in enumerate(profile.educations) if indexes is None or n in indexes}
+    if _open_to_all(job, position, conditions, levels):
+        return 1
+    return 2 if conditions else 3
 
 
 def _named_work(goal: Goal) -> tuple[bool, bool]:
@@ -958,7 +981,8 @@ def _sort_key(entry: _Entry, order: str, profile: Profile, waiting: bool) -> tup
         partial = not any(entry.best[p][0].full for p in entry.positions)
         # A table filled with a score the person does not have is a second open point.
         other = all(entry.best[p][0].other_score for p in entry.positions)
-        return (waiting, rank, other, hits, closes, partial, entry.job.merged.id)
+        field_rank = min(entry.best[p][0].closeness for p in entry.positions)
+        return (waiting, rank, field_rank, other, hits, closes, partial, entry.job.merged.id)
     if order == "newest":
         published = entry.job.view.job.published
         return (waiting, -(published.toordinal() if published else 0), entry.job.merged.id)

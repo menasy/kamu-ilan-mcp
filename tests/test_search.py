@@ -759,10 +759,10 @@ def test_rows_that_list_the_department_come_before_any_programme_rows(store):
     )
     anyone = anyone.model_copy(update={"closes_at": _end(date(2026, 12, 28))})
     save(store, anyone, own)
-    # Fitting ads are ordered by status and then by deadline alone.
+    # Inside one status the ad that names the department leads, whatever its deadline.
     assert keys(search(store, [_department_goal("Bilgisayar Programcılığı")], NOW)) == [
-        "herkes",
         "bolum",
+        "herkes",
     ]
 
 

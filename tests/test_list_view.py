@@ -558,3 +558,32 @@ def test_an_ad_that_only_sounds_like_a_notice_stays(store, title):
     job = _job("n", title, "A Kurumu", departments=["Yönetim Bilişim Sistemleri"])
     store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
     assert search(store, [], NOW).total == 1
+
+
+def test_inside_a_status_the_named_field_comes_first_and_bare_ads_last(store):
+    ybs = "Yönetim Bilişim Sistemleri lisans programından mezun olmak."
+    anyone = "Herhangi bir lisans programından mezun olmak."
+    rows = [  # earliest deadline first, the reverse of the wanted order
+        ("bare", "Personel A", "", []),
+        ("unknown", "Personel B", "35 yaşını doldurmamış olmak.", []),
+        ("any", "Personel C", anyone, []),
+        ("named", "Personel D", ybs, []),
+        ("listed", "Personel E", "", ["Yönetim Bilişim Sistemleri"]),
+    ]
+    jobs = [
+        _job(
+            key,
+            title,
+            "A Kurumu",
+            text=text,
+            departments=departments,
+            closes=datetime(2027, 1, day, 17, 0, tzinfo=ISTANBUL),
+        )
+        for day, (key, title, text, departments) in enumerate(rows, 2)
+    ]
+    store.upsert_jobs(SourceName.kariyer_kapisi, jobs, False, NOW)
+    result = search(store, [], NOW, limit=30)
+    order = [i.job.primary.title[-1] for g in result.groups for i in g.items if not i.undecided]
+    every = [i.job.primary.title[-1] for g in result.groups for i in g.items]
+    assert every.index("D") < every.index("C") and every.index("E") < every.index("C")
+    assert every[-1] == "A", (every, order)
