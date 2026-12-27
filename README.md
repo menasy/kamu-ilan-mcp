@@ -7,6 +7,7 @@ ilanları bilgilerinizle karşılaştırsın, size uyanları nedenleriyle göste
 - İl, meslek, bölüm, KPSS, yaş ve ehliyet gibi ölçütleri istediğiniz gibi birleştirir, kaydeder.
 - ÖSYM nitelik kodlarını açıklar ve bu kodlarla arama yapar.
 - Başvurduğunuz ilanları takip eder.
+- Aynı bilgisayarda birden çok kişinin bilgilerini ayrı ayrı saklar.
 
 Ücretsizdir ve bilgisayarınızda çalışır. Üyelik gerekmez.
 
@@ -139,6 +140,28 @@ sorabilirsiniz:
 
 Program kendiliğinden bildirim göndermez; yenilikleri siz sorduğunuzda gösterir.
 
+### İlan listesi
+
+İlanlar tablo olarak gelir. İsterseniz "kart olarak göster" ya da "tek satır halinde yaz" deyin; hep öyle
+görmek için "bundan sonra kart olarak göster" yazın.
+
+Bilgilerinize uymayan ilanlar listeye girmez. Profilinizde yazmayan ehliyet, sertifika, deneyim veya dil
+puanı da yok sayılır; bunları şart koşan ilanlar gösterilmez. Listenin altında kaç ilanın neden
+gösterilmediği yazar, isterseniz onları da açabilirsiniz.
+
+### Birden çok kişi
+
+Aynı bilgisayarı kullanan herkesin profili, aramaları ve takip listesi ayrı tutulur:
+
+> Yusuf için kayıt aç.
+
+> Yusuf'a uygun ilanları göster.
+
+> Yusuf için artık İzmir'e de bak.
+
+Kimin için olduğunu yazmazsanız program kayıtlı kişileri sıralayıp sorar. Tek kişi kayıtlıysa sormaz.
+Kişiler arasında şifre yoktur; bilgisayarı kullanan herkes kayıtlı profilleri görebilir.
+
 ### Nitelik kodları
 
 ÖSYM, KPSS tercihlerinde kadroların şartlarını dört haneli kodlarla yazar. Kodların anlamını sorabilir,
@@ -178,7 +201,8 @@ ilanlar cevapta belirtilir.
 - Yeni sürümler GitHub'dan indirilir; bu sırada kişisel bilgileriniz gönderilmez.
 - Kullandığınız yapay zekâ uygulaması sohbeti ve programın cevaplarını görür.
 - T.C. kimlik numaranızı ve şifrelerinizi yazmayın; gerekmez.
-- Kayıtlarınızı silmek için "Bilgilerimi sil" yazın.
+- Kayıtlarınızı silmek için "Bilgilerimi sil" yazın. Birden çok kişi kayıtlıysa yalnız adını yazdığınız
+  kişinin kayıtları silinir.
 
 ## Geliştirme
 
