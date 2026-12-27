@@ -2206,3 +2206,15 @@ async def test_a_shape_is_kept_only_when_asked_to_be(ctx):
     assert "| # | İş |" in table and "**1. " in once and "| # | İş |" in again
     assert "Liste görünümü: tek satır" in kept
     assert after.startswith("1. [") or "\n1. [" in after.partition(ASSISTANT_ONLY)[0]
+
+
+async def test_one_ad_in_detail_has_a_line_for_each_condition(ctx):
+    job = ctx.add("a", "1. Lisans mezunu olmak.\n2. 35 yaşını doldurmamış olmak.")
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        said = text_of(await call(client, "kamu_get_job", position_ids=[job.positions[0].id]))
+    lines = said.partition(ASSISTANT_ONLY)[0].strip().splitlines()
+    assert lines[0].startswith("**") and " · " in lines[0]
+    assert "Durum: ❌ Uygun değil" in lines
+    assert any(x.startswith("❌ ") for x in lines) and any(x.startswith("❓ ") for x in lines)
+    assert lines[-2].startswith("Son gün: **") and lines[-1].startswith("[İlanı aç](https://")

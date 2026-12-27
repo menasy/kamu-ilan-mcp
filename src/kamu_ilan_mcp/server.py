@@ -26,7 +26,7 @@ from mcp.shared.exceptions import MCPError
 from mcp_types import CallToolResult, InputRequiredResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from .conditions import education_code
+from .conditions import check, education_code, extract
 from .eligibility import expand_groups, load_review, save_review, text_version_of
 from .explain import codes_fit, education_line, listed, meaning_of, position_fit, read_codes
 from .filters import (
@@ -91,7 +91,6 @@ from .render import (
     TRACK_LABELS,
     SearchOut,
     brought_lines,
-    card,
     compress_ids,
     conflict_notes,
     day_text,
@@ -99,6 +98,7 @@ from .render import (
     describe_goal,
     describe_profile,
     describe_profile_value,
+    detail,
     job_row,
     not_written,
     one_reason,
@@ -2055,19 +2055,28 @@ def create_server(
                     point = not_written(missing[0])
                 elif needed:
                     point = "şartlar henüz okunmadı"
-                cards.append(
-                    card(
-                        job_row(
-                            job,
-                            position.title,
-                            now,
-                            places=", ".join(short(x, 30) for x in places[:3]),
-                            count=position.count,
-                            status=closed or (STATUS_LABELS[found.status] if found else None),
-                            point=point,
-                        )
-                    )
+                told_here: list[tuple[Verdict, str]] = []
+                if profile != Profile():
+                    checks = check(extract(job, position), profile, now, indexes)
+                    review = load_review(store, job, position, profile, indexes)
+                    answers = review.answers if review else []
+                    # What a review answered is said in the review's words, once.
+                    answered = {a.clause_id for a in answers}
+                    told_here = [
+                        (c.verdict, c.reason)
+                        for c in checks
+                        if c.condition.clause_id not in answered
+                    ] + [(a.verdict, a.reason) for a in answers]
+                row = job_row(
+                    job,
+                    position.title,
+                    now,
+                    places=", ".join(short(x, 30) for x in places[:3]),
+                    count=position.count,
+                    status=closed or (STATUS_LABELS[found.status] if found else None),
+                    point=point,
                 )
+                cards.append(detail(row, told_here))
                 if not readable:
                     unusable = ("Resmî ilan metni okunamadı", "Şart cümleleri henüz")
                     reasons = [r for r in reasons if not r.startswith(unusable)] + [_NO_TEXT]

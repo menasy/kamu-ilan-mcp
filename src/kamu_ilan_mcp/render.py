@@ -32,6 +32,7 @@ from .models import (
     SourceStatus,
     Status,
     TrackState,
+    Verdict,
 )
 from .sanitize import safe_link, short, undelimited
 from .text import fold
@@ -1274,8 +1275,27 @@ def job_row(
     )
 
 
-def card(row: _Row) -> str:
-    return _card(row, None)
+_MARKS = {Verdict.met: "✅", Verdict.not_met: "❌", Verdict.unknown: "❓"}
+_MAX_CONDITIONS = 10
+
+
+def detail(row: _Row, conditions: Sequence[tuple[Verdict, str]]) -> str:
+    """One ad on its own: its state, a line for each condition, the last day, the link."""
+    lines = [f"**{_cell(row.name)}** · {_cell(row.institution)}"]
+    facts = [_cell(row.places), f"{row.people} kişi" if row.people else ""]
+    if any(facts):
+        lines.append(" · ".join(x for x in facts if x))
+    if state := _state(row, False):
+        lines.append(f"Durum: {state}")
+    found = dict.fromkeys(
+        f"{_MARKS[verdict]} {_cell(short(reason, 160))}"
+        for verdict, reason in conditions
+        if verdict in _MARKS and reason.strip()
+    )
+    lines += list(found)[:_MAX_CONDITIONS]
+    if left := len(found) - _MAX_CONDITIONS:
+        lines += [f"… {left} şart daha"] if left > 0 else []
+    return "\n".join([*lines, _last_day(row.closes), _linked(row.web, row.source)])
 
 
 def rows_text(view: str, rows: Sequence[_Row]) -> str:
