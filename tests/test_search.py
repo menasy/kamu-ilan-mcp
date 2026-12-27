@@ -636,7 +636,7 @@ def test_the_row_of_the_persons_department_and_level_leads(store, source):
 
 def test_a_row_above_the_diploma_says_so_and_keeps_its_status(store):
     store.save_profile(_technician())
-    save(store, _table_ad(_row(1, "Mühendis", "lisans", [])))
+    save(store, _table_ad(_row(1, "Uzman", "lisans", [])))
     item, text = _found(store, Goal(name="Hepsi"))
     assert "Kamu İK'ya göre lisans isteniyor" in text
     assert item.positions[0].eligibility.status == "maybe"

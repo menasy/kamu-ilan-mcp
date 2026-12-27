@@ -39,7 +39,7 @@ _NOT_ASKED = re.compile(r"aranmaz|aranmayacak|aranmamaktadir|sart degil|zorunlu 
 # Exam day, scoring and health: nothing an applicant has to hold beforehand.
 _PROCEDURE = re.compile(
     r"nufus cuzdan|pasaport|sinava gir|sinava gel|sinav yeri|sozlu (?:yarisma )?sinav(?:in)?da"
-    r"|sinav kurulu|puan[a-z]*\b.*esit|%|dikkate alin|saglik sertifika|kimlik belge"
+    r"|sinav kurulu|puan[a-z]*\b.*esit|%|dikkate alin|saglik sertifika|kimlik belge|basvuru sistemi"
 )
 # Papers handed in with an application or on appointment ...
 _HANDED_IN = re.compile(
@@ -149,9 +149,13 @@ def holds(need: Need, profile: Profile) -> bool:
 _DRIVER = re.compile(r"\b(?:sofor|surucu)(?!\s?(?:kurs|belge|egitim))")
 _TITLE_DOCUMENTS = (
     (
-        re.compile(r"(?:ekskavator|dozer|greyder|is makine|vinc|loder|forklift|kepce|silindir)"),
+        re.compile(
+            r"ekskavator|dozer|greyder|is makine|\bvinc\b|loder|forklift"
+            r"|kepce operator|silindir operator"
+        ),
         "operator is makinesi ekskavator dozer greyder vinc loder forklift kepce silindir",
     ),
+    (re.compile(r"antrenor|(?:yuzme|fitness|pilates|spor) egitmen"), "antrenor egitmen"),
     (re.compile(r"(?<!is )(?<!bilgi )(?<!siber )guvenlik (?:gorevli|personel)"), "guvenlik"),
     (re.compile(r"koruma ve guvenlik"), "guvenlik"),
     (re.compile(r"gemi adami|gemici|\bkaptan\b|carkci"), "gemi adami gemici kaptan carkci"),
@@ -195,7 +199,7 @@ _PROFESSIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (r"\bhemsire\b(?! yardimci)", ("hemsirelik",)),
     (r"\bebe\b(?! yardimci)", ("ebelik",)),
     (r"\bavukat\b", ("hukuk",)),
-    (r"\b(?:tabip|doktor)\b(?! ogretim)", ("tip",)),
+    (r"\b(?:tabip|doktor)\b(?! ogretim)|isyeri hekimi", ("tip",)),
     (r"\bdis (?:tabibi|hekimi)\b", ("dis hekimligi",)),
     (r"\beczaci\b", ("eczacilik",)),
     (r"\bveteriner\b", ("veteriner",)),
@@ -215,18 +219,31 @@ def title_programmes(title: str) -> tuple[str, ...]:
     text = fold(title)
     found = [p for pattern, programmes in _PROFESSIONS if re.search(pattern, text)
              for p in programmes]  # fmt: skip
+    # "Mühendis" alone asks an engineering degree, of any field.
+    if not found and re.search(r"\bmuhendis\b", text) and "fakulte" not in text:
+        found = [f"{x} muhendisligi" for x in _ENGINEERING]
     return tuple(dict.fromkeys(found))
 
 
 _UNSKILLED = re.compile(
     r"temizlik|beden isci|\bgarson\b|\basci(?:\b| yardimci)|bulasik|hizmetli\b|duz isci"
-    r"|cay ocagi|\bbekci\b|hasta ve yasli"
+    r"|cay ocagi|\bbekci\b|hasta ve yasli|insaat isci|duvarci|kat hizmetleri|destek elemani"
 )
 
 
 def unskilled(title: str) -> bool:
     """Work open below any degree, for rows that state no level."""
     return bool(_UNSKILLED.search(fold(title)))
+
+
+_FACULTY_POST = re.compile(r"\bogretim uye|\bogr\.? ?uye|\bdocent\b|\bprofesor\b")
+_ASSISTS = re.compile(r"sekreter|gorevli|personel|memur|isci|disinda")
+
+
+def faculty_post(title: str) -> bool:
+    """A post the law gives only to holders of a doctorate or a specialty."""
+    text = fold(title)
+    return bool(_FACULTY_POST.search(text)) and not _ASSISTS.search(text)
 
 
 # --- a position ----------------------------------------------------------------
@@ -285,15 +302,34 @@ def asked_levels(position: Position, conditions: list[Condition]) -> set[Educati
     return stated
 
 
-def below_diploma(
+_TITLE_LEVEL = {
+    "ilkogretim": EducationLevel.ortaokul,
+    "ortaogretim": EducationLevel.lise,
+    "onlisans": EducationLevel.onlisans,
+    "on lisans": EducationLevel.onlisans,
+}
+
+
+def _title_levels(title: str) -> set[EducationLevel]:
+    """A level written into the title itself: "DESTEK PERSONELİ (ORTAÖĞRETİM)"."""
+    text = fold(title)
+    found = {level for word, level in _TITLE_LEVEL.items() if word in text}
+    if found and re.search(r"(?<!on )(?<!on)\blisans\b", text):
+        found.add(EducationLevel.lisans)
+    return found
+
+
+def other_level(
     position: Position, conditions: list[Condition], diplomas: list[str], *, has_text: bool
 ) -> bool:
-    """Is the position for a level under the person's highest diploma?"""
+    """Is the position for a level under the highest diploma, or a doctorate post above it?"""
     order = [level.value for level in EducationLevel]
     if not diplomas:
         return False
     highest = max(map(order.index, diplomas))
-    asked = asked_levels(position, conditions)
+    if faculty_post(position.title):
+        return highest < order.index(EducationLevel.doktora.value)
+    asked = asked_levels(position, conditions) or _title_levels(position.title)
     if asked:
         return max(order.index(level.value) for level in asked) < highest
     named = any(c.kind == ConditionKind.department for c in conditions)

@@ -32,7 +32,7 @@ from .filters import (
     takes_any_programme,
     unknown_programme,
 )
-from .fitting import below_diploma, missing_document, names_department
+from .fitting import missing_document, names_department, other_level
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
     ISTANBUL,
@@ -559,7 +559,7 @@ def _keeps_out(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
         return "field"
     levels = _levels(profile, None if choice is None else list(choice))
     has_text = bool(judged.candidate.job.clauses or position.clauses)
-    if not level_named and below_diploma(position, judged.conditions, levels, has_text=has_text):
+    if not level_named and other_level(position, judged.conditions, levels, has_text=has_text):
         return "level"
     return None
 

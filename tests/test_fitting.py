@@ -6,12 +6,14 @@ import pytest
 
 from kamu_ilan_mcp.fitting import (
     demands,
+    faculty_post,
     holds,
+    other_level,
     title_needs,
     title_programmes,
     unskilled,
 )
-from kamu_ilan_mcp.models import AlesScore, Experience, Language, Profile
+from kamu_ilan_mcp.models import AlesScore, Experience, Language, Position, Profile
 
 NOBODY = Profile()
 
@@ -127,6 +129,8 @@ def test_a_recorded_document_is_held():
         ("Makine Bakım Onarımcısı (Ekskavatör Operatörü)", "certificate"),
         ("Koruma ve Güvenlik Görevlisi (Silahlı) - Kadın", "certificate"),
         ("Usta Gemici", "certificate"),
+        ("Yüzme Eğitmeni", "certificate"),
+        ("Kepçe Operatörü", "certificate"),
         ("GEMİ ADAMI", "certificate"),
     ],
 )
@@ -136,7 +140,13 @@ def test_a_title_that_cannot_be_worked_without_a_document(title, kind):
 
 @pytest.mark.parametrize(
     "title",
-    ["Bilgi Güvenliği Uzmanı", "Büro Personeli", "Veri Merkezi Operatörü", "İş Güvenliği Uzmanı"],
+    [
+        "Bilgi Güvenliği Uzmanı",
+        "Büro Personeli",
+        "Veri Merkezi Operatörü",
+        "İş Güvenliği Uzmanı",
+        "Yemek Dağıtım Elemanı (Kepçeci)",
+    ],
 )
 def test_a_title_that_names_no_document(title):
     assert title_needs(title) == []
@@ -152,6 +162,8 @@ def test_a_title_that_names_no_document(title):
         ("Hemşire", "hemsirelik"),
         ("AVUKAT", "hukuk"),
         ("Mimar (2)", "mimarlik"),
+        ("M-1 KODLU MÜHENDİS (LİSANS-ERKEK/KADIN)", "makine muhendisligi"),
+        ("Kısmi Süreli İşyeri Hekimi", "tip"),
     ],
 )
 def test_a_profession_asks_its_department(title, programme):
@@ -175,7 +187,16 @@ def test_other_titles_ask_no_department(title):
 
 @pytest.mark.parametrize(
     "title",
-    ["Temizlik Elemanı", "BEDEN İŞÇİSİ (GENEL)", "Destek Personeli (Aşçı)", "GARSON"],
+    [
+        "Temizlik Elemanı",
+        "BEDEN İŞÇİSİ (GENEL)",
+        "Destek Personeli (Aşçı)",
+        "GARSON",
+        "İnşaat İşçisi",
+        "Taş Duvarcı - İnşaat",
+        "Kat Hizmetleri Elemanı",
+        "Klinik Destek Elemanı (Hastane)",
+    ],
 )
 def test_unskilled_work(title):
     assert unskilled(title)
@@ -184,3 +205,27 @@ def test_unskilled_work(title):
 @pytest.mark.parametrize("title", ["Büro Personeli", "Memur", "Aşçılık Öğretim Görevlisi"])
 def test_not_unskilled_work(title):
     assert not unskilled(title)
+
+
+@pytest.mark.parametrize(
+    "title", ["Profesör", "Doçent", "Doktor Öğretim Üyesi", "6 ÖĞRETİM ÜYESİ ALACAK"]
+)
+def test_a_faculty_post_asks_a_doctorate(title):
+    assert faculty_post(title)
+
+
+@pytest.mark.parametrize(
+    "title", ["Araştırma Görevlisi", "Öğretim Görevlisi", "Profesör Sekreteri"]
+)
+def test_not_a_faculty_post(title):
+    assert not faculty_post(title)
+
+
+def test_a_level_written_into_the_title():
+    def below(title, level):
+        position = Position(id="x", title=title)
+        return other_level(position, [], [level], has_text=True)
+
+    assert below("DP-1 KODLU DESTEK PERSONELİ (ORTAÖĞRETİM-ERKEK)", "lisans")
+    assert not below("Destek Personeli (Lisans / Ön Lisans)", "lisans")
+    assert not below("Büro Personeli", "lisans")
