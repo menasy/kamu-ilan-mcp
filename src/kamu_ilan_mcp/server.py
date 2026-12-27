@@ -1788,6 +1788,10 @@ def create_server(
                     out.needs_review.append(position.id)
                     if goal_id:
                         out.review_goal_ids[position.id] = goal_id
+            for ident, goal_id in result.to_read[: 5 - len(out.needs_review)]:
+                out.needs_review.append(ident)
+                if goal_id:
+                    out.review_goal_ids[ident] = goal_id
         text = render_search(out)
         if out.needs_review:
             listed = [

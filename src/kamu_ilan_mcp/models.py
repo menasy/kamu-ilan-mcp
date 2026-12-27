@@ -836,6 +836,8 @@ class SearchResult(BaseModel):
     not_eligible_hidden: int = 0
     # Ads not listed because they do not fit the profile, by the reason (fitting.REASONS).
     dropped: dict[str, int] = Field(default_factory=dict)
+    # Undecided positions past the first page whose sentences can still be read: id, goal.
+    to_read: list[tuple[str, str | None]] = Field(default_factory=list)
     faculty_apart: int = 0  # ads left out: the faculty is not listed, equivalents accepted
     faculties: list[str] = Field(default_factory=list)  # the saved ones
     faculty_apart_rows: int = 0  # rows left out of the ads that are listed

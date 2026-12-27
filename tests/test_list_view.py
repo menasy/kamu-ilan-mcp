@@ -236,3 +236,13 @@ def test_rows_that_differ_only_in_brackets_share_one_short_name(store):
     store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
     text = render_search(search_output(search(store, [], NOW), NOW))
     assert "**1. Komiser Yardımcısı** · Emniyet" in text.partition(ASSISTANT_ONLY)[0]
+
+
+def test_ads_still_to_be_read_are_named_even_beyond_the_page(store):
+    soon = datetime.combine(date(2027, 1, 2), time(17, 0), ISTANBUL)
+    bare = [_job(f"k{n}", "Personel", f"{n} Kurumu", closes=soon) for n in range(5)]
+    later = _job("oku", "Personel", "Z Kurumu", text="1. Takım çalışmasına yatkın olmak.")
+    store.upsert_jobs(SourceName.kariyer_kapisi, [*bare, later], False, NOW)
+    result = search(store, [], NOW)
+    assert "oku" not in _keys(result)
+    assert [ident for ident, _ in result.to_read] == [later.positions[0].id]

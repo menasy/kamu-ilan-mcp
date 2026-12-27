@@ -1203,6 +1203,13 @@ def search(
     page = sure[offset : offset + size]
     if offset == 0:
         page += unsure[: min(size, UNDECIDED_SHOWN)]
+    to_read = []
+    if offset == 0:
+        for entry, _, positions in unsure[min(size, UNDECIDED_SHOWN) :]:
+            item, goal = entry.best[positions[0]]
+            if item.unread:
+                chosen = goal.id if _choice(goal, profile) is not None else None
+                to_read.append((positions[0], chosen))
     groups: dict[str, SearchGroup] = {
         g.id: SearchGroup(goal_id=g.id or None, goal_name=g.name) for g in active
     }
@@ -1339,6 +1346,7 @@ def search(
         has_more=end < len(sure) or len(unsure) > UNDECIDED_SHOWN,
         next_offset=end if end < len(sure) and not only_new else None,
         dropped={r: dropped[r] for r in DROPPED_SECTIONS if dropped[r]},
+        to_read=to_read[:UNDECIDED_SHOWN],
         unknown_place_count=apart("unknown_place"),
         nationwide_count=apart("nationwide"),
         unknown_deadline_count=apart("unknown_deadline"),
