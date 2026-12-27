@@ -52,7 +52,9 @@ _HANDED_IN = re.compile(
 _MUST_HAVE = re.compile(r"sahip ?ol|sahibi ol|en az")
 _DEGREE = re.compile(r"mezun|bolumunden|programindan|\bdiploma\b")
 _LICENCE = re.compile(r"ehliyet|surucu ?belge")
-_LICENCE_CLASS = re.compile(r"\(?\b(a1|a2|b1|be|c1e|c1|ce|d1e|d1|de|[a-g]|m)\b\)?(?=[^.;]{0,60}sinifi)")
+_LICENCE_CLASS = re.compile(
+    r"\(?\b(a1|a2|b1|be|c1e|c1|ce|d1e|d1|de|[a-g]|m)\b\)?(?=[^.;]{0,60}sinifi)"
+)
 _SQUASHED_CLASS = re.compile(r"\(([a-gm]\d?e?)\)sinifi")
 _WEAPON = re.compile(r"silah (?:ruhsati|tasima (?:ruhsati|izin|belgesi))")
 _CERTIFICATE = re.compile(
