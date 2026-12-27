@@ -406,24 +406,36 @@ class Store:
         with self._write() as db:
             db.execute("UPDATE people SET view=? WHERE id=?", (view, self._who()))
 
-    def check_new_person(self, written: str) -> str:
-        """The name to keep, or why nobody can be added under it now."""
+    def check_new_person(self, written: str, first: str | None = None) -> str:
+        """The name to keep, or why nobody can be added under it now.
+
+        ``first`` names the one person still unnamed, in the same step.
+        """
         name = person_name(written)
         people = self.people()
         self._refuse_twin(name, None)
-        if any(p.name is None for p in people) and not self._only_and_empty(people):
+        unnamed = any(p.name is None for p in people)
+        if first is not None:
+            if len(people) != 1 or not unnamed:
+                raise ValueError("İlk kişinin adı zaten var; rename_to vermeyin.")
+            if fold(person_name(first)) == fold(name):
+                raise ValueError(f"İki kişiye aynı ad verilemez: {name}.")
+        elif unnamed and not self.only_and_empty(people):
             raise ValueError(
-                "Önce kayıtlı ilk kişiye bir ad verin: kayıtların kime ait olduğunu sorun, "
-                "sonra person vermeden kamu_update_profile rename_to ile adlandırın."
+                "Kayıtlı ilk kişinin adı yok: kayıtların kime ait olduğunu sorun, sonra "
+                "kamu_update_profile çağrısında yeni kişiyle birlikte onun adını rename_to "
+                "ile verin."
             )
         return name
 
-    def add_person(self, written: str) -> Person:
+    def add_person(self, written: str, first: str | None = None) -> Person:
         """A new person; the first name goes to the unnamed one who has nothing yet."""
         with self._write() as db:
-            name = self.check_new_person(written)
+            name = self.check_new_person(written, first)
             people = self.people()
-            if self._only_and_empty(people):
+            if first is not None:
+                self._set_name(db, people[0].id, person_name(first))
+            elif self.only_and_empty(people):
                 self._set_name(db, people[0].id, name)
                 return Person(people[0].id, name)
             added = db.execute(
@@ -441,7 +453,7 @@ class Store:
                 raise PersonGoneError
         return name
 
-    def _only_and_empty(self, people: list[Person]) -> bool:
+    def only_and_empty(self, people: list[Person]) -> bool:
         if len(people) != 1 or people[0].name is not None:
             return False
         return not any(self.for_person(people[0].id).user_data_counts().values())

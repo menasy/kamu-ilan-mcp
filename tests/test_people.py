@@ -303,7 +303,7 @@ async def test_the_first_user_names_themself_and_adds_a_second(ctx):
             new_person=True,
             changes={"residence_province": "İzmir"},
         )
-        assert "Önce kayıtlı ilk kişiye bir ad verin" in refused
+        assert "Kayıtlı ilk kişinin adı yok" in refused
         named = await call(client, "kamu_update_profile", rename_to="Yusuf")
         assert "Ad: Yusuf" in text_of(named)
         added = await call(
@@ -418,3 +418,40 @@ async def test_the_instructions_say_how_to_pass_a_name(ctx):
     assert "rename_to" in instructions and "this very request" in instructions
     assert "secret" not in instructions and "private" not in instructions
     assert len(instructions) < 2500
+
+
+async def test_a_first_save_with_a_name_names_the_first_person(ctx):
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", person="Mehmet", changes={"gender": "male"})
+    assert [p.name for p in ctx.store.people()] == ["Mehmet"]
+
+
+async def test_a_second_person_is_added_with_the_first_ones_name_in_one_call(ctx):
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"gender": "male"})
+        asked = await error(
+            client, "kamu_update_profile", person="Yusuf", new_person=True, changes={}
+        )
+        same = await error(
+            client,
+            "kamu_update_profile",
+            person="Yusuf",
+            new_person=True,
+            rename_to="yusuf",
+            changes={},
+        )
+        assert [p.name for p in ctx.store.people()] == [None]
+        said = text_of(
+            await call(
+                client,
+                "kamu_update_profile",
+                person="Yusuf",
+                new_person=True,
+                rename_to="Mehmet",
+                changes={"gender": "female"},
+            )
+        )
+    assert "rename_to" in asked and "yusuf" in same.lower()
+    assert [p.name for p in ctx.store.people()] == ["Mehmet", "Yusuf"]
+    assert "Mehmet" in said and "Yusuf" in said
+    assert ctx.store.for_person(ctx.store.people()[0].id).get_profile().gender == "male"

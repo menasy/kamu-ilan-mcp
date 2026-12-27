@@ -2235,9 +2235,7 @@ async def _say_not_met(ctx, client, job, reason):
     ident = job.positions[0].id
     shown = await call(client, "kamu_get_job", position_ids=[ident])
     position = shown.structured_content["jobs"][0]["positions"][0]
-    answers = [
-        {"verdict": "not_met", "clause_ids": [position["answer_ids"]], "reason": reason}
-    ]
+    answers = [{"verdict": "not_met", "clause_ids": [position["answer_ids"]], "reason": reason}]
     saved = await call(
         client,
         "kamu_save_review",
