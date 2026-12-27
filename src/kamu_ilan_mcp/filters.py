@@ -773,7 +773,13 @@ def _source(view: _View, f: Filter) -> Match:
 
 def _text(view: _View, f: Filter) -> Match:
     job, position = view.job, view.position
-    parts = (job.title, position.title, job.text, position.text, *view.code_texts)
+    # The announcement's own words speak for a position only when it is the one position:
+    # a sentence about another row must not bring this one. Leaving out stays wide.
+    own = f.effect == "exclude" or (
+        len(job.positions) <= 1 and position.id.startswith(f"{job.id}#")
+    )
+    general = (job.title, job.text) if own else ()
+    parts = (position.title, position.text, *general, *view.code_texts)
     haystack = fold(" ".join(parts))
     if any(fold(v) in haystack for v in f.values):
         return "match"

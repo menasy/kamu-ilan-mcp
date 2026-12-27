@@ -372,3 +372,18 @@ def test_a_serving_title_is_not_reserved_by_a_guess_of_the_index(store):
     job.source = SourceName.kamu_ik
     store.upsert_jobs(SourceName.kamu_ik, [job], False, NOW)
     assert _keys(search(store, [], NOW)) == ["d"]
+
+
+def test_a_word_search_does_not_bring_every_row_of_an_ad_that_mentions_it(store):
+    general = "Temizlik görevini yapmasına engel hastalığı bulunmamak."
+    mine = ["Yönetim Bilişim Sistemleri"]
+    office = _job("buro", "Büro Personeli", "A", departments=mine, text=general)
+    rows = [office.positions[0], office.positions[0].model_copy(
+        update={"id": position_id(office.id, 2), "title": "Arşiv Uzmanı"})]  # fmt: skip
+    office = office.model_copy(update={"positions": rows})
+    clean = _job("temiz", "Temizlik İşçisi", "B")
+    store.upsert_jobs(SourceName.kariyer_kapisi, [office, clean], False, NOW)
+    word = [Filter(field="text", values=["temizlik"])]
+    assert _keys(search(store, [], NOW, temporary_filters=word)) == ["temiz"]
+    without = [Filter(field="text", values=["temizlik"], effect="exclude")]
+    assert _keys(search(store, [], NOW, temporary_filters=without)) == []
