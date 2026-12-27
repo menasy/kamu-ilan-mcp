@@ -371,6 +371,11 @@ def missing_documents(job: Job, position: Position, profile: Profile) -> frozens
     return frozenset(found)
 
 
+def lacks_document(text: str, profile: Profile) -> bool:
+    """Does the sentence require a document the profile does not record?"""
+    return any(not holds(need, profile) for need in _clause_needs((text,)))
+
+
 _ACADEMIC_STAFF = re.compile(
     r"\bogretim (?:elemani|uyesi|gorevlisi)|\barastirma gorevlisi|\b(?:ars|ogr)\. ?gor"
 )

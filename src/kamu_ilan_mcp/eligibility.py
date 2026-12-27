@@ -26,6 +26,7 @@ from .conditions import (
     is_heading,
     sentences_of,
 )
+from .fitting import lacks_document
 from .models import (
     Check,
     Clause,
@@ -454,6 +455,42 @@ def load_review(
     return Review(position_id=position.id, profile_hash=owner, text_version=version, answers=parent)
 
 
+# Facts about the person, not papers: unwritten means unknown, never "no".
+_FACTS = {
+    "kpss": r"\bkpss\b",
+    "birth_date": r"\b(?:yas|yasi|yasinda|dogum)\b",
+    "gender": r"\bcinsiyet",
+    "military_status": r"\baskerlik",
+    "residence_province": r"\bikamet",
+}
+_PAPER = re.compile(r"belge|ehliyet|sertifika|deneyim|tecrube|\bales\b|yabanci dil|silah")
+
+
+def _as_unknown(
+    answer: ClauseReview, text: str, own: list[Check], profile: Profile
+) -> ClauseReview:
+    """A "not_met" that rests only on a fact the person has not written is "unknown"."""
+    if answer.verdict != Verdict.not_met or lacks_document(text, profile):
+        return answer
+    empty = {
+        name
+        for name in _FACTS
+        if getattr(profile, name) in (None, []) and not (name == "kpss" and profile.kpss_none)
+    }
+    said = fold(answer.reason)
+    of_server = {
+        name
+        for c in own
+        if c.verdict == Verdict.unknown and (name := _missing_field(c.condition, profile))
+    }
+    named = any(re.search(_FACTS[name], said) for name in empty)
+    # A sentence the server read whole asks nothing but that fact.
+    whole = bool(of_server & empty) and analyse(text).complete
+    if _PAPER.search(said) or not (named or whole):
+        return answer
+    return answer.model_copy(update={"verdict": Verdict.unknown})
+
+
 def save_review(
     store: Store,
     job: Job,
@@ -493,6 +530,16 @@ def save_review(
     if problems:
         raise ValueError(". ".join(problems) + ".")
 
+    texts = {c.id: c.text for c in job.clauses + position.clauses}
+    answers = [
+        _as_unknown(
+            a,
+            texts[a.clause_id],
+            [c for c in checks if c.condition.clause_id == a.clause_id],
+            profile,
+        )
+        for a in answers
+    ]
     review = Review(
         position_id=position.id,
         profile_hash=owner,

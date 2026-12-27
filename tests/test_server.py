@@ -2221,3 +2221,68 @@ async def test_one_ad_in_detail_has_a_line_for_each_condition(ctx):
     assert "Durum: ❌ Uygun değil" in lines
     assert any(x.startswith("❌ ") for x in lines) and any(x.startswith("❓ ") for x in lines)
     assert lines[-2].startswith("Son gün: **") and lines[-1].startswith("[İlanı aç](https://")
+
+
+UNWRITTEN = [
+    ("KPSS P93 puan türünden en az 60 puan almış olmak.", "KPSS puanı yazılı değil.", {}),
+    ("35 yaşını doldurmamış olmak.", "Doğum tarihi yazılı değil.", {}),
+    ("Erkek adaylar için askerlik görevini yapmış olmak.", "Askerlik durumu yok.", {}),
+]
+
+
+async def _say_not_met(ctx, client, job, reason):
+    """Answer every open sentence "not_met", as an assistant might."""
+    ident = job.positions[0].id
+    shown = await call(client, "kamu_get_job", position_ids=[ident])
+    position = shown.structured_content["jobs"][0]["positions"][0]
+    answers = [
+        {"verdict": "not_met", "clause_ids": [position["answer_ids"]], "reason": reason}
+    ]
+    saved = await call(
+        client,
+        "kamu_save_review",
+        position_id=ident,
+        text_version=position["text_version"],
+        answers=answers,
+    )
+    return text_of(shown), saved.structured_content
+
+
+@pytest.mark.parametrize(("sentence", "reason", "extra"), UNWRITTEN)
+async def test_an_unwritten_fact_is_never_saved_as_not_met(ctx, sentence, reason, extra):
+    job = ctx.add("a", f"1. {sentence}")
+    async with Client(ctx.server) as client:
+        studied = {"educations": [{"level": "onlisans"}], **extra}
+        await call(client, "kamu_update_profile", changes=studied)
+        shown, saved = await _say_not_met(ctx, client, job, reason)
+        listed = text_of(await call(client, "kamu_search_jobs"))
+    assert "KPSS puanı, doğum tarihi" in shown
+    assert saved["status"] == "Uygun olabilir"
+    assert job.title in listed.partition(ASSISTANT_ONLY)[0]
+
+
+@pytest.mark.parametrize(
+    ("sentence", "reason", "extra"),
+    [
+        ("B sınıfı sürücü belgesine sahip olmak.", "Ehliyet yazılı değil.", {}),
+        (UNWRITTEN[0][0], "KPSS puanı yok.", {"kpss": []}),
+        (
+            "B sınıfı sürücü belgesine sahip ve 35 yaşını doldurmamış olmak.",
+            "Ehliyet yok.",
+            {},
+        ),
+    ],
+)
+async def test_a_missing_document_or_a_stated_lack_stays_not_met(ctx, sentence, reason, extra):
+    job = ctx.add("a", f"1. {sentence}")
+    async with Client(ctx.server) as client:
+        studied = {"educations": [{"level": "onlisans"}], **extra}
+        await call(client, "kamu_update_profile", changes=studied)
+        ident = job.positions[0].id
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        position = shown.structured_content["jobs"][0]["positions"][0]
+        if position["answer_ids"]:
+            _, saved = await _say_not_met(ctx, client, job, reason)
+            assert saved["status"] == "Uygun değil"
+        else:
+            assert position["status"] == "Uygun değil"
