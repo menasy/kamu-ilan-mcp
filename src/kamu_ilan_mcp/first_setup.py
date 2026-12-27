@@ -466,64 +466,81 @@ class _Answers:
         return written
 
 
+@dataclass
+class SetupTarget:
+    """Whose setup it is, and how to save for them."""
+
+    current: Callable[[], Store | None]  # None: a new person with nothing saved yet
+    save_profile: SaveProfile
+    save_goal: SaveGoal
+    name: str | None = None  # said when several share the computer
+    how: str = ""  # said with the chat questions
+
+
+def _saved_for(store: Store | None) -> tuple[Profile, list[Goal]]:
+    return (store.get_profile(), store.list_goals()) if store else (Profile(), [])
+
+
 class FirstSetup:
     """One per server, which over stdio is one session."""
 
     def __init__(
         self,
-        store: Store,
+        store: Store,  # shared data only; whose records comes with each call
         *,
-        save_profile: SaveProfile,
-        save_goal: SaveGoal,
         province: Callable[[str], str],
         check_text: Callable[[str], str],
         ready: Callable[[Context], Awaitable[None]],
         form_wait: float = FORM_WAIT_SECONDS,
     ) -> None:
         self._store = store
-        self._save_profile = save_profile
-        self._save_goal = save_goal
         self._province = province
         self._check_text = check_text
         self._ready = ready  # waits for the first announcements
         self._form_wait = form_wait
         self._closed: bool = False
 
-    async def __call__(self, ctx: Context) -> CallToolResult | InputRequiredResult:
+    async def __call__(
+        self, ctx: Context, who: SetupTarget
+    ) -> CallToolResult | InputRequiredResult:
         # A form that was declined or left open is not shown again; the list still is.
         if self._closed or not _shows_forms(ctx):
-            return await self._list()
+            return await self._list(who)
         round_trip = (ctx.protocol_version or "") >= _ROUND_TRIP
         answer = (ctx.input_responses or {}).get(_KEY) if round_trip else None
         if answer is None:
-            schema = _schema(await asyncio.to_thread(self._store.get_profile))
+            profile, _ = await asyncio.to_thread(lambda: _saved_for(who.current()))
+            schema = _schema(profile)
+            message = f"Kişi: {who.name}. {_MESSAGE}" if who.name else _MESSAGE
             if round_trip:
-                params = ElicitRequestFormParams(message=_MESSAGE, requested_schema=schema)
+                params = ElicitRequestFormParams(message=message, requested_schema=schema)
                 return InputRequiredResult(input_requests={_KEY: ElicitRequest(params=params)})
-            answer = await self._ask(ctx, schema)
+            answer = await self._ask(ctx, message, schema)
         if not isinstance(answer, ElicitResult) or answer.action == "cancel":
             self._closed = True
-            return await self._list("Form yanıtlanmadı.")
+            return await self._list(who, "Form yanıtlanmadı.")
         if answer.action == "decline":
             self._closed = True
             return _declined()
         content = dict(answer.content or {})
         if content.get("job"):  # whether the job exists is read from the announcements
             await self._ready(ctx)
-        return await asyncio.to_thread(self._save, content)
+        return await asyncio.to_thread(self._save, who, content)
 
-    async def _list(self, lead: str = "") -> CallToolResult:
-        saved = await asyncio.to_thread(
-            lambda: _saved_answers(self._store.get_profile(), self._store.list_goals())
-        )
-        return _chat(lead, saved)
+    async def _list(self, who: SetupTarget, lead: str = "") -> CallToolResult:
+        def saved() -> list[str]:
+            store = who.current()
+            return _saved_answers(*_saved_for(store)) if store else []
 
-    async def _ask(self, ctx: Context, schema: dict[str, Any]) -> ElicitResult | None:
+        lead = " ".join(x for x in (lead, who.how) if x)
+        return _chat(lead, await asyncio.to_thread(saved))
+
+    async def _ask(self, ctx: Context, message: str, schema: dict[str, Any]) -> ElicitResult | None:
         """The revisions up to 2025-11-25: the server sends its own request and waits."""
         try:
             with anyio.fail_after(self._form_wait):
                 asked: ElicitResult = await ctx.session.elicit_form(
-                    message=_MESSAGE,
+                    message=message,
                     requested_schema=schema,
                     related_request_id=ctx.request_context.request_id,
                 )
@@ -532,8 +549,9 @@ class FirstSetup:
             log.warning("kurulum formu yanıtlanmadı (%s)", type(error).__name__)
             return None
 
-    def _save(self, content: dict[str, Any]) -> CallToolResult:
-        answers = _Answers(content, self._store.get_profile(), self._save_profile, self._check_text)
+    def _save(self, who: SetupTarget, content: dict[str, Any]) -> CallToolResult:
+        profile, _ = _saved_for(who.current())
+        answers = _Answers(content, profile, who.save_profile, self._check_text)
         department = answers.education()
         answers.kpss()
         answers.birth_date()
@@ -545,7 +563,7 @@ class FirstSetup:
             for part in re.split(r"[,;\n]", answers.text("job"))
             if part.strip() and (job := answers.checked("Aradığınız iş", part.strip()))
         ]
-        goal = self._goal(answers, jobs, department, provinces)
+        goal = self._goal(who, answers, jobs, department, provinces)
         self._suggest(answers, department)
         return self._answer(answers, goal, answers.words())
 
@@ -561,10 +579,15 @@ class FirstSetup:
         return list(dict.fromkeys(found))
 
     def _goal(
-        self, answers: _Answers, jobs: list[str], department: str, provinces: list[str]
+        self,
+        who: SetupTarget,
+        answers: _Answers,
+        jobs: list[str],
+        department: str,
+        provinces: list[str],
     ) -> str:
         """A goal only for someone who has none yet."""
-        if self._store.list_goals():
+        if _saved_for(who.current())[1]:
             if jobs or provinces:
                 answers.notes.append(
                     "Kayıtlı bir iş hedefiniz olduğu için yeni hedef açmadım; formdaki il veya işi "
@@ -582,7 +605,7 @@ class FirstSetup:
             return ""
         name = short(jobs[0] if jobs else department or "İlan araması", 80)
         try:
-            return self._save_goal(name, filters)
+            return who.save_goal(name, filters)
         except ToolError as error:
             answers.rejected.append(f"İş hedefi: {error}")
             return ""
