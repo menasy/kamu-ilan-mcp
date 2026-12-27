@@ -2178,3 +2178,17 @@ async def test_a_self_test_start_reads_no_source(tmp_path, monkeypatch):
     monkeypatch.setattr(server_module, "serve", serve)
     await server_module._run(self_test=True)
     assert seen == [[]]
+
+
+async def test_nothing_for_the_program_is_shown_for_a_job_or_the_tracked_list(ctx):
+    job = ctx.add("a", "1. Lise mezunu olmak.")
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        detail = text_of(await call(client, "kamu_get_job", position_ids=[ident]))
+        await call(client, "kamu_track_job", job_id=ident, state="saved")
+        tracked = text_of(await call(client, "kamu_list_tracked"))
+    for text in (detail, tracked):
+        shown = text.partition(ASSISTANT_ONLY)[0]
+        assert "[İlanı aç](https://" in shown
+        assert ident not in shown and "sunucu" not in shown.lower() and "id:" not in shown

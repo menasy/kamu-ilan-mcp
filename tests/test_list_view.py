@@ -9,6 +9,7 @@ from kamu_ilan_mcp.models import (
     ISTANBUL,
     Education,
     EducationLevel,
+    Filter,
     Job,
     PlaceSet,
     Position,
@@ -143,3 +144,73 @@ def test_nothing_for_the_program_reaches_the_person(store):
 )
 def test_names_are_written_in_turkish_casing(written, shown):
     assert cased(written) == shown
+
+
+def _keys(result):
+    return [i.job.primary.source_key for g in result.groups for i in g.items]
+
+
+def _cleaning_and_driving(store):
+    jobs = [
+        _job("temizlik", "Temizlik Görevlisi", "A", education=EducationLevel.lise),
+        _job(
+            "surucu",
+            "Büro Personeli",
+            "B",
+            text="1. En az (B) sınıfı sürücü belgesine sahip olmak.\n"
+            "2. Bilgisayar işletmenliği sertifikasına sahip olmak.",
+        ),
+        _job(
+            "tercih",
+            "Memur",
+            "C",
+            text="1. Sürücü belgesine sahip olmak tercih sebebidir.\n"
+            "2. Sağlık raporu ve adli sicil belgesi teslim edilecektir.\n"
+            "3. İktisat bölümü mezunu olmak veya muhasebe sertifikasına sahip olmak.",
+        ),
+    ]
+    store.upsert_jobs(SourceName.kariyer_kapisi, jobs, False, NOW)
+
+
+def test_preferred_alternative_and_collected_papers_leave_nobody_out(store):
+    _cleaning_and_driving(store)
+    assert _keys(search(store, [], NOW)) == ["tercih"]
+
+
+def test_the_work_a_search_names_is_listed_whatever_its_level(store):
+    _cleaning_and_driving(store)
+    named = [Filter(field="occupation", values=["temizlik"])]
+    assert _keys(search(store, [], NOW, temporary_filters=named)) == ["temizlik"]
+
+
+def test_a_recorded_licence_and_certificate_bring_the_ads_back(store):
+    _cleaning_and_driving(store)
+    profile = store.get_profile()
+    store.save_profile(
+        profile.model_copy(
+            update={"driving_licences": ["B"], "certificates": ["Bilgisayar işletmenliği"]}
+        )
+    )
+    assert "surucu" in _keys(search(store, [], NOW))
+
+
+def test_unchecked_ads_are_five_at_most_and_counts_cover_the_rest(store):
+    unsaid = [_job(f"k{n}", "Personel", f"{n} Kurumu") for n in range(8)]
+    other = [_job("d", "Personel", "D", licences=["B"])]
+    store.upsert_jobs(SourceName.kariyer_kapisi, unsaid + other, False, NOW)
+    result = search(store, [], NOW)
+    items = [i for g in result.groups for i in g.items]
+    assert len(items) == 5 and all(i.undecided for i in items) and result.has_more
+    assert result.total + sum(result.dropped.values()) == 9
+    assert result.dropped == {"document": 1}
+
+
+def test_more_than_five_fitting_ads_come_in_pages_of_five(store):
+    mine = ["Yönetim Bilişim Sistemleri"]
+    jobs = [_job(f"k{n}", "Uzman", f"{n} Kurumu", departments=mine) for n in range(7)]
+    for job in jobs:
+        job.source = SourceName.kamu_ik
+    store.upsert_jobs(SourceName.kamu_ik, jobs, False, NOW)
+    first = search(store, [], NOW)
+    assert len(_keys(first)) == 5 and first.next_offset == 5
+    assert len(_keys(search(store, [], NOW, offset=5))) == 2
