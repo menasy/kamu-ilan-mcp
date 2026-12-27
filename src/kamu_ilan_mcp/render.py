@@ -600,7 +600,8 @@ def _stripped(job: Job, row_title: str) -> str:
 
 _SMALL_WORDS = {"ve", "ile", "veya", "de", "da"}
 _KEPT_WORDS = {"TÜBİTAK", "BİLGEM", "TRT", "PTT", "SGK", "TCDD", "BDDK", "EPDK", "AFAD", "KPSS"}
-_KEPT_WORDS |= {"SPK", "İKA", "IT", "ARFF", "AR-GE", "A.Ş.", "MİT", "TİKA", "TOKİ", "DSİ", "İŞKUR", "IOT"}
+_KEPT_WORDS |= {"SPK", "İKA"}
+_KEPT_WORDS |= {"IT", "ARFF", "AR-GE", "A.Ş.", "MİT", "TİKA", "TOKİ", "DSİ", "İŞKUR", "IOT"}
 # Codes a title carries for the institution: "(BP02)", "(3513.06)", "(2)".
 _TITLE_CODE = re.compile(
     r"\s*\((?:\d[\d.]*|[A-ZÇĞİÖŞÜ]+-?[A-ZÇĞİÖŞÜ]*\d+|[A-ZÇĞİÖŞÜ]+-[A-ZÇĞİÖŞÜ]+\d*)\)"
