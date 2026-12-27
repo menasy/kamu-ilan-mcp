@@ -1778,7 +1778,7 @@ def create_server(
         profile = store.get_profile()
         if profile != Profile():
             for item in [i for g in result.groups for i in g.items]:
-                if len(out.needs_review) == 3:
+                if len(out.needs_review) == 5:
                     break
                 job = job_view(item.job, exclude=exclude).job
                 position = item.positions[0].position

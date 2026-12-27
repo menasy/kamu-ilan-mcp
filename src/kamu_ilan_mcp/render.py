@@ -753,6 +753,12 @@ def _code_notes(item: SearchItem, fit: CodeFit) -> list[str]:
     return notes
 
 
+def _common_title(item: SearchItem) -> str:
+    """The one name of rows that differ only in what stands in brackets."""
+    bare = {re.sub(r"\s*\([^)]*\)", "", r.position.title).strip(): 0 for r in item.positions}
+    return next(iter(bare)) if len(item.positions) > 1 and len(bare) == 1 else ""
+
+
 def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> ItemOut:
     best = item.positions[0]
     job = item.job.primary
@@ -796,7 +802,7 @@ def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> Item
         notes=notes,
         other_position_ids=[r.position.id for r in item.positions[1:5]],
         rows=len(item.positions),
-        name=_name(_stripped(job, title), 80),
+        name=_name(_stripped(job, _common_title(item) or title), 80),
         institution=_institution(job.institution),
         closes=_closes(job, now),
         web=_web(job),

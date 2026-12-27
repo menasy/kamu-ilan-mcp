@@ -214,3 +214,25 @@ def test_more_than_five_fitting_ads_come_in_pages_of_five(store):
     first = search(store, [], NOW)
     assert len(_keys(first)) == 5 and first.next_offset == 5
     assert len(_keys(search(store, [], NOW, offset=5))) == 2
+
+
+def test_a_level_written_as_a_field_of_the_ad_is_read(store):
+    text = "1. İlan No: 1 Pozisyon: Destek Mezuniyet: Ortaöğretim (Lise ve dengi) mezunu olmak."
+    store.upsert_jobs(
+        SourceName.kariyer_kapisi,
+        [_job("lise", "Destek Personeli", "A", text=text)],
+        False,
+        NOW,
+    )
+    result = search(store, [], NOW)
+    assert _keys(result) == [] and result.dropped == {"level": 1}
+
+
+def test_rows_that_differ_only_in_brackets_share_one_short_name(store):
+    titles = ["Komiser Yardımcısı (A Grubu)", "Komiser Yardımcısı (B Grubu)"]
+    job = _job("komiser", titles[0], "Emniyet Genel Müdürlüğü")
+    second = job.positions[0].model_copy(update={"id": position_id(job.id, 2), "title": titles[1]})
+    job = job.model_copy(update={"title": ", ".join(titles), "positions": [*job.positions, second]})
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    text = render_search(search_output(search(store, [], NOW), NOW))
+    assert "**1. Komiser Yardımcısı** · Emniyet" in text.partition(ASSISTANT_ONLY)[0]

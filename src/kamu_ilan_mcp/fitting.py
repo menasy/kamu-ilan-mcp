@@ -6,6 +6,7 @@ exam score) counts as missing unless the profile records it.
 """
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -319,8 +320,24 @@ def _title_levels(title: str) -> set[EducationLevel]:
     return found
 
 
+_LEVEL_FIELD = re.compile(
+    r"mezuniyet ?: ?(ilkogretim|ortaogretim|lise|on ?lisans)\b(?![^.;:]{0,60}?\b(?:veya|lisans))"
+)
+
+
+def level_field(texts: Iterable[str]) -> set[EducationLevel]:
+    """A level an ad states in its own field: "Mezuniyet: Ortaöğretim"."""
+    found = [m[1] for t in texts for m in _LEVEL_FIELD.finditer(fold(t))]
+    return {_TITLE_LEVEL.get(w.replace(" ", ""), EducationLevel.lise) for w in found}
+
+
 def other_level(
-    position: Position, conditions: list[Condition], diplomas: list[str], *, has_text: bool
+    position: Position,
+    conditions: list[Condition],
+    diplomas: list[str],
+    *,
+    has_text: bool,
+    written: set[EducationLevel] | None = None,
 ) -> bool:
     """Is the position for a level under the highest diploma, or a doctorate post above it?"""
     order = [level.value for level in EducationLevel]
@@ -329,7 +346,9 @@ def other_level(
     highest = max(map(order.index, diplomas))
     if faculty_post(position.title):
         return highest < order.index(EducationLevel.doktora.value)
-    asked = asked_levels(position, conditions) or _title_levels(position.title)
+    asked = (
+        asked_levels(position, conditions) or _title_levels(position.title) or (written or set())
+    )
     if asked:
         return max(order.index(level.value) for level in asked) < highest
     named = any(c.kind == ConditionKind.department for c in conditions)

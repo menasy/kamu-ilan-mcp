@@ -257,12 +257,12 @@ async def test_search_works_without_profile_or_goal(ctx):
 
 
 async def test_search_names_the_first_jobs_to_review(ctx):
-    for key in "abcd":
+    for key in "abcdef":
         ctx.add(key, "1. Lise mezunu olmak.\n2. Takım çalışmasına yatkın olmak.")
     async with Client(ctx.server) as client:
         await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
         result = await call(client, "kamu_search_jobs")
-    assert len(result.structured_content["needs_review"]) == 3
+    assert len(result.structured_content["needs_review"]) == 5
 
 
 async def test_first_search_on_an_empty_store_reports_progress(ctx):
@@ -1646,7 +1646,7 @@ async def test_an_or_group_is_shown_as_one(ctx):
 
 
 async def test_a_temporary_search_names_what_still_needs_review(ctx):
-    for key in "abcd":
+    for key in "abcdef":
         ctx.add(key, "1. Lise mezunu olmak.\n2. Takım çalışmasına yatkın olmak.")
     async with Client(ctx.server) as client:
         await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
