@@ -1,9 +1,11 @@
 """SQLite storage shared by every server process of one user.
 
 Jobs are public data; profile, goals, tracking, seen ids and reviews are user
-data. Nested models are stored as JSON; ids, source, dates and state have columns.
+data and belong to one person each (``Store.for_person``). Nested models are
+stored as JSON; ids, source, dates and state have columns.
 """
 
+import copy
 import logging
 import os
 import re
@@ -42,11 +44,13 @@ from .models import (
     refuse_national_id,
 )
 from .notices import keeps_open
+from .sanitize import clean
 from .text import fold
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+MAX_NAME = 40
 MISSES_BEFORE_MISSING = 2
 # A listing that holds less than half of the jobs still open is taken for a
 # broken one until it has lasted this long. Smaller sources are always believed.
@@ -91,9 +95,76 @@ _SCHEMA_2 = (
 _SCHEMA_3 = ("CREATE TABLE cooldowns (source TEXT PRIMARY KEY, until TEXT NOT NULL)",)
 # Public data like the jobs: what the codes of one round mean.
 _SCHEMA_4 = ("CREATE TABLE code_books (round TEXT PRIMARY KEY, data TEXT NOT NULL)",)
-_MIGRATIONS = (_SCHEMA, _SCHEMA_2, _SCHEMA_3, _SCHEMA_4)
 
-_USER_TABLES = ("profile", "goals", "tracking", "seen", "reviews")
+# Every user table gets its owner; what there was becomes one unnamed person. Old
+# column names stay, and the owner comes last: the launcher of 0.3.0 still compares
+# the tables by those names before it undoes a migration (run_server.restore).
+_OWNER = "REFERENCES people (id)"
+_PERSONAL = {
+    "profile": f"id INTEGER PRIMARY KEY {_OWNER}, data TEXT NOT NULL",
+    "goals": f"""id TEXT NOT NULL, data TEXT NOT NULL, person INTEGER NOT NULL {_OWNER},
+        PRIMARY KEY (person, id)""",
+    "tracking": f"""job_id TEXT NOT NULL, state TEXT NOT NULL, note TEXT NOT NULL,
+        updated_at TEXT NOT NULL, deadline TEXT, cancelled INTEGER NOT NULL,
+        person INTEGER NOT NULL {_OWNER}, PRIMARY KEY (person, job_id)""",
+    "seen": f"""job_id TEXT NOT NULL, seen_at TEXT NOT NULL,
+        person INTEGER NOT NULL {_OWNER}, PRIMARY KEY (person, job_id)""",
+    "reviews": f"""position_id TEXT NOT NULL, profile_hash TEXT NOT NULL,
+        text_version TEXT NOT NULL, data TEXT NOT NULL, person INTEGER NOT NULL {_OWNER},
+        PRIMARY KEY (person, position_id, profile_hash, text_version)""",
+}
+_SCHEMA_5 = (
+    # AUTOINCREMENT: the id of a deleted person is never given to another one.
+    """CREATE TABLE people (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, folded TEXT UNIQUE,
+        created_at TEXT NOT NULL)""",
+    "INSERT INTO people (created_at) VALUES (datetime('now'))",
+    *(
+        statement
+        for table, columns in _PERSONAL.items()
+        for statement in (
+            f"ALTER TABLE {table} RENAME TO old_{table}",
+            f"CREATE TABLE {table} ({columns})",
+            f"INSERT INTO {table} SELECT *{'' if table == 'profile' else ', 1'} "  # noqa: S608
+            f"FROM old_{table} ORDER BY rowid",
+            f"DROP TABLE old_{table}",
+        )
+    ),
+)
+_MIGRATIONS = (_SCHEMA, _SCHEMA_2, _SCHEMA_3, _SCHEMA_4, _SCHEMA_5)
+
+_USER_TABLES = tuple(_PERSONAL)
+
+
+def _owner_column(table: str) -> str:
+    return "id" if table == "profile" else "person"
+
+
+@dataclass(frozen=True)
+class Person:
+    id: int
+    name: str | None  # None: the records from before names
+
+
+class WhoseError(LookupError):
+    """Several people are kept and it was not said whose records are meant."""
+
+
+class PersonGoneError(LookupError):
+    """The person was deleted, here or by another process."""
+
+
+def person_name(written: str) -> str:
+    """The name as it is kept: one short line of plain words."""
+    name = " ".join(written.split(" ")).strip()
+    if not name:
+        raise ValueError("Ad boş olamaz.")
+    refuse_national_id(name)
+    if clean(name) != name or "\n" in name or not all(c.isalnum() or c in " .'’-" for c in name):
+        raise ValueError("Ad tek satır olmalı; yalnız harf, rakam, boşluk, nokta, ' ve - olabilir.")
+    if len(name) > MAX_NAME:
+        raise ValueError(f"Ad en fazla {MAX_NAME} karakter olabilir.")
+    return name
 
 
 @dataclass(frozen=True)
@@ -232,6 +303,9 @@ def _with_faculties(p: Profile) -> Profile:
 
 
 class Store:
+    person: int | None = None  # whose records; None: the only person there is
+    _root: "Store | None" = None  # for a person's view: the store that holds the connection
+
     def __init__(self, path: Path) -> None:
         _prepare_file(path)
         # Copies the bundle's updater makes of this database (see run_server.backup).
@@ -298,6 +372,82 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._close()
+
+    # --- people ---------------------------------------------------------------
+
+    def for_person(self, id: int) -> "Store":
+        """The same database, reading and writing only this person's records."""
+        view = copy.copy(self)
+        view.person = id
+        view._root = self  # the connection is closed with the store that opened it
+        return view
+
+    def people(self) -> list[Person]:
+        rows = self._rows("SELECT id, name FROM people ORDER BY id")
+        return [Person(int(str(i)), None if n is None else str(n)) for i, n in rows]
+
+    def _who(self) -> int:
+        """Whose records this call is about; never a guess among several."""
+        if self.person is None:
+            rows = self._rows("SELECT id FROM people LIMIT 2")
+            if len(rows) != 1:
+                raise WhoseError
+            return int(str(rows[0][0]))
+        if not self._rows("SELECT 1 FROM people WHERE id=?", self.person):
+            raise PersonGoneError
+        return self.person
+
+    def check_new_person(self, written: str) -> str:
+        """The name to keep, or why nobody can be added under it now."""
+        name = person_name(written)
+        people = self.people()
+        self._refuse_twin(name, None)
+        if any(p.name is None for p in people) and not self._only_and_empty(people):
+            raise ValueError(
+                "Önce kayıtlı ilk kişiye bir ad verin: kayıtların kime ait olduğunu sorun, "
+                "sonra person vermeden kamu_update_profile rename_to ile adlandırın."
+            )
+        return name
+
+    def add_person(self, written: str) -> Person:
+        """A new person; the first name goes to the unnamed one who has nothing yet."""
+        with self._write() as db:
+            name = self.check_new_person(written)
+            people = self.people()
+            if self._only_and_empty(people):
+                self._set_name(db, people[0].id, name)
+                return Person(people[0].id, name)
+            added = db.execute(
+                "INSERT INTO people (name, folded, created_at) VALUES (?, ?, datetime('now'))",
+                (name, fold(name)),
+            ).lastrowid
+            assert added is not None  # noqa: S101  (an INSERT always has one)
+            return Person(added, name)
+
+    def rename_person(self, id: int, written: str) -> str:
+        name = person_name(written)
+        with self._write() as db:
+            self._refuse_twin(name, id)
+            if not self._set_name(db, id, name):
+                raise PersonGoneError
+        return name
+
+    def _only_and_empty(self, people: list[Person]) -> bool:
+        if len(people) != 1 or people[0].name is not None:
+            return False
+        return not any(self.for_person(people[0].id).user_data_counts().values())
+
+    def _refuse_twin(self, name: str, own: int | None) -> None:
+        rows = self._rows("SELECT id, name FROM people WHERE folded=?", fold(name))
+        if rows and rows[0][0] != own:
+            raise ValueError(
+                f"“{rows[0][1]}” adında biri zaten kayıtlı. Ayırt edici bir ad verin "
+                f"(ör. “{name[: MAX_NAME - 3]} A.”)."
+            )
+
+    def _set_name(self, db: sqlite3.Connection, id: int, name: str) -> bool:
+        sql = "UPDATE people SET name=?, folded=? WHERE id=?"
+        return db.execute(sql, (name, fold(name), id)).rowcount > 0
 
     # --- jobs ---------------------------------------------------------------
 
@@ -552,13 +702,15 @@ class Store:
             db.execute("INSERT OR IGNORE INTO aliases VALUES (?, ?)", pair)
             db.execute("UPDATE OR IGNORE tracking SET job_id=? WHERE job_id=?", (new, old))
             db.execute(
-                "INSERT OR IGNORE INTO seen SELECT ?, seen_at FROM seen WHERE job_id=?", (new, old)
+                "INSERT OR IGNORE INTO seen SELECT ?, seen_at, person FROM seen WHERE job_id=?",
+                (new, old),
             )
             prefix = f"{old}#"
             reviews = db.execute(
-                "SELECT data FROM reviews WHERE substr(position_id, 1, ?)=?", (len(prefix), prefix)
+                "SELECT data, person FROM reviews WHERE substr(position_id, 1, ?)=?",
+                (len(prefix), prefix),
             ).fetchall()
-            for (data,) in reviews:
+            for data, person in reviews:
                 try:
                     review = Review.model_validate_json(data)
                 except ValueError:
@@ -566,12 +718,13 @@ class Store:
                 row_number = review.position_id.removeprefix(prefix)
                 moved = review.model_copy(update={"position_id": f"{new}#{row_number}"})
                 db.execute(
-                    "INSERT OR IGNORE INTO reviews VALUES (?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO reviews VALUES (?, ?, ?, ?, ?)",
                     (
                         moved.position_id,
                         moved.profile_hash,
                         moved.text_version,
                         moved.model_dump_json(),
+                        person,
                     ),
                 )
 
@@ -587,7 +740,7 @@ class Store:
     # --- profile and goals --------------------------------------------------
 
     def get_profile(self) -> Profile:
-        rows = self._rows("SELECT data FROM profile WHERE id=1")
+        rows = self._rows("SELECT data FROM profile WHERE id=?", self._who())
         if not rows:
             return Profile()
         return _with_faculties(Profile.model_validate_json(str(rows[0][0]), context=STORED))
@@ -598,7 +751,7 @@ class Store:
 
     def _put_profile(self, p: Profile) -> None:
         data = _faculties_as_facts(p).model_dump_json()
-        self._db.execute("INSERT OR REPLACE INTO profile VALUES (1, ?)", (data,))
+        self._db.execute("INSERT OR REPLACE INTO profile VALUES (?, ?)", (self._who(), data))
 
     def update_profile(self, change: Callable[[Profile], Profile]) -> tuple[Profile, Profile]:
         """Read, change and save in one transaction; returns (old, new).
@@ -614,7 +767,7 @@ class Store:
         return old, new
 
     def list_goals(self) -> list[Goal]:
-        rows = self._rows("SELECT data FROM goals ORDER BY rowid")
+        rows = self._rows("SELECT data FROM goals WHERE person=? ORDER BY rowid", self._who())
         return [Goal.model_validate_json(str(data), context=STORED) for (data,) in rows]
 
     def save_goal(self, g: Goal) -> None:
@@ -623,14 +776,16 @@ class Store:
 
     def _put_goal(self, g: Goal) -> None:
         self._db.execute(
-            "INSERT INTO goals VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data=excluded.data",
-            (g.id, g.model_dump_json()),
+            "INSERT INTO goals VALUES (?, ?, ?) "
+            "ON CONFLICT (person, id) DO UPDATE SET data=excluded.data",
+            (g.id, g.model_dump_json(), self._who()),
         )
 
     def update_goal(self, id: str, change: Callable[[Goal], Goal]) -> tuple[Goal, Goal]:
         """Like update_profile for one goal; KeyError when there is no such goal."""
         with self._write() as db:
-            row = db.execute("SELECT data FROM goals WHERE id=?", (id,)).fetchone()
+            sql = "SELECT data FROM goals WHERE person=? AND id=?"
+            row = db.execute(sql, (self._who(), id)).fetchone()
             if row is None:
                 raise KeyError(id)
             old = Goal.model_validate_json(row[0], context=STORED)
@@ -643,7 +798,8 @@ class Store:
 
     def delete_goal(self, id: str) -> bool:
         with self._write() as db:
-            return db.execute("DELETE FROM goals WHERE id=?", (id,)).rowcount > 0
+            sql = "DELETE FROM goals WHERE person=? AND id=?"
+            return db.execute(sql, (self._who(), id)).rowcount > 0
 
     # --- tracking, seen and reviews -----------------------------------------
 
@@ -663,8 +819,16 @@ class Store:
         )
         with self._write() as db:
             db.execute(
-                "INSERT OR REPLACE INTO tracking VALUES (?, ?, ?, ?, ?, ?)",
-                (job_id, state.value, note, now.isoformat(), _iso(job.closes_at), job.cancelled),
+                "INSERT OR REPLACE INTO tracking VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    state.value,
+                    note,
+                    now.isoformat(),
+                    _iso(job.closes_at),
+                    job.cancelled,
+                    self._who(),
+                ),
             )
         return tracked
 
@@ -672,14 +836,15 @@ class Store:
         """Replace the snapshot once a change has been reported to the user."""
         with self._write() as db:
             db.execute(
-                "UPDATE tracking SET deadline=?, cancelled=? WHERE job_id=?",
-                (_iso(deadline), cancelled, job_id),
+                "UPDATE tracking SET deadline=?, cancelled=? WHERE person=? AND job_id=?",
+                (_iso(deadline), cancelled, self._who(), job_id),
             )
 
     def list_tracking(self) -> list[TrackedJob]:
         rows = self._rows(
             "SELECT job_id, state, note, updated_at, deadline, cancelled "
-            "FROM tracking ORDER BY rowid"
+            "FROM tracking WHERE person=? ORDER BY rowid",
+            self._who(),
         )
         columns = ("job_id", "state", "note", "updated_at", "deadline", "cancelled")
         found = []
@@ -691,26 +856,34 @@ class Store:
                 log.warning("Bozuk bir takip kaydı atlandı.")
         return found
 
+    def followed_ids(self) -> set[str]:
+        """Every job anyone follows: merging is shared, so it keeps all of them."""
+        return {str(ident) for (ident,) in self._rows("SELECT job_id FROM tracking")}
+
     def mark_seen(self, ids: Iterable[str], now: datetime) -> None:
         with self._write() as db:
+            who = self._who()
             db.executemany(
-                "INSERT OR IGNORE INTO seen VALUES (?, ?)",
-                [(ident, now.isoformat()) for ident in ids],
+                "INSERT OR IGNORE INTO seen VALUES (?, ?, ?)",
+                [(ident, now.isoformat(), who) for ident in ids],
             )
 
     def seen_ids(self) -> set[str]:
-        return {str(ident) for (ident,) in self._rows("SELECT job_id FROM seen")}
+        rows = self._rows("SELECT job_id FROM seen WHERE person=?", self._who())
+        return {str(ident) for (ident,) in rows}
 
     def save_review(self, r: Review) -> None:
         with self._write() as db:
             db.execute(
-                "INSERT OR REPLACE INTO reviews VALUES (?, ?, ?, ?)",
-                (r.position_id, r.profile_hash, r.text_version, r.model_dump_json()),
+                "INSERT OR REPLACE INTO reviews VALUES (?, ?, ?, ?, ?)",
+                (r.position_id, r.profile_hash, r.text_version, r.model_dump_json(), self._who()),
             )
 
     def get_review(self, position_id: str, profile_hash: str, text_version: str) -> Review | None:
         rows = self._rows(
-            "SELECT data FROM reviews WHERE position_id=? AND profile_hash=? AND text_version=?",
+            "SELECT data FROM reviews "
+            "WHERE person=? AND position_id=? AND profile_hash=? AND text_version=?",
+            self._who(),
             position_id,
             profile_hash,
             text_version,
@@ -795,11 +968,12 @@ class Store:
     # --- user data ----------------------------------------------------------
 
     def user_data_counts(self) -> dict[str, int]:
-        counts = {}
         with self._lock:
+            who = self._who()
+            counts = {}
             for table in _USER_TABLES:
-                sql = f"SELECT COUNT(*) FROM {table}"  # noqa: S608
-                counts[table] = int(self._db.execute(sql).fetchone()[0])
+                sql = f"SELECT COUNT(*) FROM {table} WHERE {_owner_column(table)}=?"  # noqa: S608
+                counts[table] = int(self._db.execute(sql, (who,)).fetchone()[0])
         return counts
 
     # --- code books ---------------------------------------------------------
@@ -827,11 +1001,18 @@ class Store:
             return None
 
     def delete_user_data(self) -> Deleted:
-        """Delete everything about the user; public jobs and source state stay."""
+        """Delete one person with everything about them; the others stay as they are."""
         counts = Deleted()
         with self._write() as db:
+            who = self._who()
             for table in _USER_TABLES:
-                counts[table] = db.execute(f"DELETE FROM {table}").rowcount  # noqa: S608
+                sql = f"DELETE FROM {table} WHERE {_owner_column(table)}=?"  # noqa: S608
+                counts[table] = db.execute(sql, (who,)).rowcount
+            db.execute("DELETE FROM people WHERE id=?", (who,))
+            db.execute(
+                "INSERT INTO people (created_at) "
+                "SELECT datetime('now') WHERE NOT EXISTS (SELECT 1 FROM people)"
+            )
         shutil.rmtree(self._copies, ignore_errors=True)
         counts.complete = self._empty_log() and not self._copies.exists()
         return counts

@@ -13,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from kamu_ilan_mcp import server
+from kamu_ilan_mcp import store as store_module
 from kamu_ilan_mcp.models import (
     ISTANBUL,
     ClauseReview,
@@ -248,7 +249,7 @@ def test_loose_file_permissions_are_tightened_but_the_users_folder_is_left(path:
 def test_schema_is_versioned_and_newer_files_are_refused(path: Path) -> None:
     Store(path).close()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         db.execute("PRAGMA user_version=99")
     db.close()
@@ -257,15 +258,10 @@ def test_schema_is_versioned_and_newer_files_are_refused(path: Path) -> None:
 
 
 def test_a_version_one_database_is_migrated_with_its_data(path: Path) -> None:
-    Store(path).close()
+    path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as db:
-        # Back to the first schema.
-        db.execute("ALTER TABLE jobs DROP COLUMN tries")
-        db.execute("ALTER TABLE jobs DROP COLUMN tried_at")
-        db.execute("DROP TABLE code_books")
-        db.execute("DROP TABLE cooldowns")
-        db.execute("DROP TABLE shrinks")
-        db.execute("DROP TABLE enabled_sources")
+        for statement in store_module._SCHEMA:
+            db.execute(statement)
         db.execute(
             "INSERT INTO jobs (id, source, source_key, fingerprint, cancelled, fetched_at, data)"
             " VALUES ('kariyer_kapisi:1', 'kariyer_kapisi', '1', 'fp', 0, ?, ?)",
@@ -509,9 +505,9 @@ def test_saved_data_over_the_new_limits_still_loads(store: Store, path: Path) ->
     goal = Goal(id="g", name="a").model_dump_json().replace('"a"', f'"{long}"')
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO profile VALUES (1, ?)", (profile,))
-        db.execute("INSERT INTO goals VALUES ('g', ?)", (goal,))
+        db.execute("INSERT INTO goals VALUES ('g', ?, 1)", (goal,))
         db.execute(
-            "INSERT INTO tracking VALUES ('sbb:1', 'saved', ?, ?, NULL, 0)",
+            "INSERT INTO tracking VALUES ('sbb:1', 'saved', ?, ?, NULL, 0, 1)",
             (long, NOW.isoformat()),
         )
     db.close()

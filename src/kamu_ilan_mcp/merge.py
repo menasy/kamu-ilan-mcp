@@ -807,7 +807,7 @@ def merge_stored(store: Store, *, save: bool = True) -> list[MergedJob]:
         if target != ident and ident not in aliases:
             aliases[ident] = target
             waiting.append(target)
-    followed = {t.job_id for t in store.list_tracking()}
+    followed = store.followed_ids()
     tracked = followed | {resolve_chain(ident, aliases) for ident in followed}
     # A known cancellation is permanent: notices and followed jobs that left their
     # listing still take part. Nothing else that is missing does.
