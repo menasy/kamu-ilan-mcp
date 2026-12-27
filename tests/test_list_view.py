@@ -468,3 +468,32 @@ def test_a_saved_shape_is_one_persons_own(store):
 )
 def test_abbreviations_stay_in_capitals(written, shown):
     assert cased(written) == shown
+
+
+@pytest.mark.parametrize("level", [EducationLevel.yuksek_lisans, EducationLevel.doktora])
+def test_a_postgraduate_still_gets_the_lisans_ads(store, level):
+    studied = Education(level=level, department="Yönetim Bilişim Sistemleri")
+    store.save_profile(store.get_profile().model_copy(update={"educations": [studied]}))
+    jobs = [
+        _job("lisans", "Memur", "A Belediyesi", education=EducationLevel.lisans),
+        _job("lise", "Memur", "B Belediyesi", education=EducationLevel.lise),
+    ]
+    store.upsert_jobs(SourceName.kariyer_kapisi, jobs, False, NOW)
+    shown = _shown(store)
+    assert "A Belediyesi" in shown and "B Belediyesi" not in shown
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "En Az Dört Yıl Süreli Fakülte veya Yüksekokul Mezunlarından Personel",
+        "En az 4 yıllık fakülte mezunu personel",
+    ],
+)
+def test_a_four_year_faculty_in_a_title_is_a_lisans_ad(store, title):
+    studied = Education(level=EducationLevel.onlisans, department="Büro Yönetimi")
+    store.save_profile(store.get_profile().model_copy(update={"educations": [studied]}))
+    job = _job("d", title, "Milli Savunma Bakanlığı", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    result = search(store, [], NOW)
+    assert result.total == 0 and result.dropped == {"level": 1}

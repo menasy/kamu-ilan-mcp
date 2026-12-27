@@ -388,6 +388,12 @@ _TITLE_LEVEL = {
 }
 
 
+# "En az dört yıllık fakülte veya yüksekokul mezunu": a degree, stated in the title alone.
+_FOUR_YEAR = re.compile(
+    r"en az (?:dort|4) (?:yil|yillik)(?: sureli)? (?:\w+ )?(?:fakulte|yuksekokul)"
+)
+
+
 def _title_levels(title: str) -> set[EducationLevel]:
     """A level written into the title itself: "DESTEK PERSONELİ (ORTAÖĞRETİM)"."""
     text = fold(title)
@@ -416,13 +422,21 @@ def other_level(
     has_text: bool,
     written: set[EducationLevel] | None = None,
 ) -> bool:
-    """Is the position for a level under the highest diploma, or a doctorate post above it?"""
+    """Is the position for a level the person's diplomas do not reach down to, or above them?
+
+    A master's or doctorate holder also holds the lisans, so lisans ads stay theirs.
+    """
     order = [level.value for level in EducationLevel]
     if not diplomas:
         return False
     highest = max(map(order.index, diplomas))
     if faculty_post(position.title):
         return highest < order.index(EducationLevel.doktora.value)
+    degree = order.index(EducationLevel.lisans.value)
+    if highest < degree and not asked_levels(position, conditions):
+        if _FOUR_YEAR.search(fold(position.title)):
+            return True
+    highest = min(highest, degree)
     asked = (
         asked_levels(position, conditions) or _title_levels(position.title) or (written or set())
     )
