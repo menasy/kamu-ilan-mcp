@@ -374,18 +374,24 @@ def missing_documents(job: Job, position: Position, profile: Profile) -> frozens
 _ACADEMIC_STAFF = re.compile(
     r"\bogretim (?:elemani|uyesi|gorevlisi)|\barastirma gorevlisi|\b(?:ars|ogr)\. ?gor"
 )
+# A sentence that frees everyone from ALES; one about doctorate holders frees only them.
+_ALES_WAIVED = re.compile(r"\bales\b[^.]{0,60}?\b(?:aranmaz|aranmayacak|istenmez|istenmeyecek)\b")
+_SOME_ONLY = re.compile(r"doktora|doktor\b|uzmanlik|yeterlik|meslek yuksekokul")
 _ENLISTED = re.compile(r"\bsozlesmeli er\b|\berbas\b")
 
 
 def title_asks_ales(job: Job, position: Position, profile: Profile) -> bool:
-    """An academic staff post that says nothing readable about ALES still needs it,
-    except of a doctorate holder."""
+    """An academic staff post needs an ALES score unless it plainly says it does not,
+    or the person holds a doctorate."""
     if profile.ales or any(e.level == EducationLevel.doktora for e in profile.educations):
         return False
     if not _ACADEMIC_STAFF.search(fold(position.title)):
         return False
     clauses = list(position.clauses) + general_clauses(job, position)
-    return not any(re.search(r"\bales\b", fold(c.text)) for c in clauses)
+    return not any(
+        _ALES_WAIVED.search(text) and not _SOME_ONLY.search(text)
+        for text in (fold(c.text) for c in clauses)
+    )
 
 
 def enlisted_rank(title: str) -> bool:

@@ -667,3 +667,18 @@ def test_the_undecided_group_is_headed_by_what_it_asks_of_the_person(store):
     job = _job("u", "Personel", "A Kurumu", departments=[])
     store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
     assert _shown(store).startswith("Kontrol etmen gerekenler:")
+
+
+@pytest.mark.parametrize(
+    ("text", "listed"),
+    [
+        ("ALES PUAN BARAJI\n\nALES ve Yabancı Dil Sonuç Belgesi (Bilgisayar çıktısı)", 0),
+        ("Doktora mezunlarında ALES şartı aranmaz.", 0),
+        ("Bu kadro için ALES şartı aranmaz.", 1),
+    ],
+)
+def test_only_a_plain_waiver_frees_an_academic_post_from_ales(store, text, listed):
+    title = "6 Öğretim Elemanı Alacak"
+    job = _job("a", title, "Düzce Üniversitesi", departments=[], text=text)
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    assert search(store, [], NOW).total == listed
