@@ -1239,6 +1239,7 @@ def search(
                 goal_names=[g.name for g in entry.goals],
                 is_new=not entry.job.ids & seen,
                 undecided=is_waiting(entry),
+                unread=entry.best[positions[0]][0].unread,
                 tracking=state_of(entry.job),
                 notes=[
                     *(

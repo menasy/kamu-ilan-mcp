@@ -36,6 +36,7 @@ from kamu_ilan_mcp.models import (
     Status,
 )
 from kamu_ilan_mcp.render import (
+    ASSISTANT_ONLY,
     SOURCE_END,
     SOURCE_START,
     VALUE_LABELS,
@@ -272,11 +273,13 @@ def test_every_stored_code_has_a_turkish_label():
 def test_a_short_main_list_points_at_the_other_sections_first():
     empty = SearchResult(nationwide_count=1, unknown_deadline_count=2)
     text = render_search(search_output(empty, NOW))
-    head = text.split("\n\n")[0]
+    shown, _, details = text.partition(ASSISTANT_ONLY)
+    assert "Türkiye geneli 1 ilan var; Son günü okunamayan 2 ilan var. İstersen" in shown
+    head = details.strip().split("\n\n")[0]
     assert "Ana listede 0 ilan" in head and "mutlaka" in head
     assert "Türkiye geneli ilanlar: 1 (section=nationwide)" in head
     assert "Son günü okunamayan ilanlar: 2 (section=unknown_deadline)" in head
-    assert "açık ilan bulunamadı" not in text
+    assert "açık ilan bulunamadı" not in details
     assert text.count("section=nationwide") == 1
 
     plenty = _result(None, nationwide_count=1).model_copy(update={"total": 12})

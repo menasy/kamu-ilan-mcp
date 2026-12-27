@@ -545,6 +545,14 @@ class ItemOut(BaseModel):
     notes: list[str] = Field(default_factory=list)
     other_position_ids: list[str] = Field(default_factory=list)
     rows: int = 1  # positions grouped under this item
+    name: str = ""  # title and institution as a person reads them
+    institution: str = ""
+    closes: str = ""  # "**28 Aralık 17:00**"
+    web: str = ""  # the official address alone, when it may be linked
+    point: str = ""  # the one open point, in words for the applicant
+    source: SourceName | None = None
+    undecided: bool = False
+    unread: bool = False
 
 
 class GroupOut(BaseModel):
@@ -561,9 +569,15 @@ class SearchOut(BaseModel):
     total: int = 0
     next_offset: int | None = None
     footer: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)  # under the list, for the person
 
 
 def _title(job: Job, row_title: str) -> str:
+    return f"{short(job.institution, 70)} — {short(_stripped(job, row_title), 90)}"
+
+
+def _stripped(job: Job, row_title: str) -> str:
+    """The title without the institution's name."""
     institution = fold(job.institution)
     words = institution.split()
 
@@ -575,8 +589,107 @@ def _title(job: Job, row_title: str) -> str:
             rest = " ".join(split[len(words) :])
         return rest.strip(" -–") or title
 
-    row = strip(row_title)
-    return f"{short(job.institution, 70)} — {short(row, 90)}"
+    return strip(row_title)
+
+
+_SMALL_WORDS = {"ve", "ile", "veya", "de", "da"}
+_KEPT_WORDS = {"TÜBİTAK", "BİLGEM", "TRT", "PTT", "SGK", "TCDD", "BDDK", "EPDK", "AFAD", "KPSS"}
+_KEPT_WORDS |= {"IT", "ARFF", "AR-GE", "A.Ş.", "MİT", "TİKA", "TOKİ", "DSİ", "İŞKUR", "IOT"}
+# Codes a title carries for the institution: "(BP02)", "(3513.06)", "(2)".
+_TITLE_CODE = re.compile(
+    r"\s*\((?:\d[\d.]*|[A-ZÇĞİÖŞÜ]+-?[A-ZÇĞİÖŞÜ]*\d+|[A-ZÇĞİÖŞÜ]+-[A-ZÇĞİÖŞÜ]+\d*)\)"
+)
+_MARKDOWN = str.maketrans("", "", "[]*`<>|#!_")
+
+
+def _turkish_lower(text: str) -> str:
+    return text.replace("I", "ı").replace("İ", "i").lower()
+
+
+def _turkish_capital(word: str) -> str:
+    lowered = _turkish_lower(word)
+    for n, char in enumerate(lowered):
+        if char.isalpha():
+            upper_char = {"i": "İ", "ı": "I"}.get(char, char.upper())
+            return lowered[:n] + upper_char + lowered[n + 1 :]
+    return lowered
+
+
+def cased(text: str) -> str:
+    """A name written in capitals, in the usual Turkish casing."""
+    letters = [c for c in text if c.isalpha()]
+    if not letters or sum(c.isupper() for c in letters) < 0.8 * len(letters):
+        return text
+    words = []
+    for n, word in enumerate(text.split()):
+        if word.strip("(),") in _KEPT_WORDS:
+            words.append(word)
+        elif n and _turkish_lower(word) in _SMALL_WORDS:
+            words.append(_turkish_lower(word))
+        else:
+            parts = re.split(r"([-/(.])", word)
+            words.append("".join(_turkish_capital(p) for p in parts))
+    return " ".join(words)
+
+
+def _name(text: str, limit: int) -> str:
+    return short(cased(_TITLE_CODE.sub("", text)).translate(_MARKDOWN).strip(" -–"), limit)
+
+
+def _institution(text: str) -> str:
+    plain = re.sub(r"^(?:TÜRKİYE CUMHURİYETİ|T\.C\.) ", "", text.strip())
+    plain = re.sub(r" (?:REKTÖRLÜĞÜ|Rektörlüğü)$", "", plain)
+    return _name(plain, 60)
+
+
+def _closes(job: Job, now: datetime) -> str:
+    if job.closes_at is None:
+        return "Son gün belirtilmemiş"
+    closes = job.closes_at.astimezone(ISTANBUL)
+    today = closes.date() == now.astimezone(ISTANBUL).date()
+    day = "bugün" if today else day_text(closes, now)
+    hour = f" {closes:%H:%M}" if job.close_time_known else ""
+    return f"Son gün: **{day}{hour}**"
+
+
+_NOT_WRITTEN = {
+    "military_status": "askerlik durumunu yazmamışsın",
+    "kpss": "KPSS puanını yazmamışsın",
+    "birth_date": "doğum tarihini yazmamışsın",
+    "faculty": "fakülteni yazmamışsın",
+    "gender": "cinsiyetini yazmamışsın",
+    "residence_province": "ikamet ilini yazmamışsın",
+    "disability": "engel durumunu yazmamışsın",
+    "general_conditions_confirmed_on": "genel şartları henüz onaylamadın",
+    "educations": "öğrenim bilgini yazmamışsın",
+}
+
+
+def _open_point(item: SearchItem) -> str:
+    """The one thing still to check, said to the applicant."""
+    best = item.positions[0]
+    job = item.job.primary
+    found = best.eligibility
+    if found is None:
+        return ""
+    if any(r.startswith("Bu kadro silahlı") for r in found.reasons):
+        return "silahlı görev; belgen silahsız olabilir"
+    for field, words in _NOT_WRITTEN.items():
+        if field in found.missing_profile_fields:
+            return words
+    if any(n.startswith("Bu kadro için KPSS") for n in item.notes):
+        return "bu kadro başka bir KPSS puanı istiyor"
+    if above := next((n for n in item.notes if n.startswith("Kamu İK'ya göre")), ""):
+        return above
+    if job.source == SourceName.kamu_ik:
+        if item.undecided:
+            return "bölüm şartı yazmıyor, resmî ilandan bak"
+        return "şartları resmî ilandan kontrol et"
+    if job.text_status != "ok" or not (job.clauses or best.position.clauses):
+        return "ilan metni okunamadı, resmî ilandan bak"
+    if item.undecided:
+        return "bölüm şartı yazmıyor, resmî ilandan bak"
+    return "bir şartı resmî ilandan kontrol et"
 
 
 def _places(item: SearchItem) -> str:
@@ -683,7 +796,22 @@ def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> Item
         notes=notes,
         other_position_ids=[r.position.id for r in item.positions[1:5]],
         rows=len(item.positions),
+        name=_name(_stripped(job, title), 80),
+        institution=_institution(job.institution),
+        closes=_closes(job, now),
+        web=_web(job),
+        point=_open_point(item),
+        source=job.source,
+        undecided=item.undecided,
+        unread=item.unread,
     )
+
+
+def _web(job: Job) -> str:
+    link = safe_link(job.official_url) if job.official_url else ""
+    if not link.startswith("https://"):
+        return ""
+    return link.replace("(", "%28").replace(")", "%29")
 
 
 def _age_text(passed: timedelta) -> str | None:
@@ -848,6 +976,42 @@ def _footer(result: SearchResult, now: datetime, job_rows: bool) -> list[str]:
     return lines + source_lines(result.sources, now)
 
 
+_LEFT_OUT = {
+    "document": "belge/ehliyet",
+    "field": "başka bölüm",
+    "level": "öğrenim düzeyi",
+    "refused": "şartı uymayan",
+}
+
+
+def _person_notes(result: SearchResult, shown: list[ItemOut]) -> list[str]:
+    """Under the list: where to look, what was left out, and two hints at most."""
+    lines = []
+    if any(i.source == SourceName.kamu_ik and i.web for i in shown):
+        lines.append("Kamu İK resmî kaynak değil; başvurmadan önce resmî ilanı bul.")
+    if any(i.source == SourceName.sbb and i.web for i in shown):
+        lines.append("SBB bağlantısı listeye gider; ilan başlığını sitede arat.")
+    left = [f"{n} {_LEFT_OUT[r]}" for r, n in result.dropped.items()]
+    if result.faculty_apart:
+        left.append(f"{result.faculty_apart} başka fakülte")
+    if left:
+        lines.append(f"Gösterilmeyen: {', '.join(left)}. Görmek istersen söyle.")
+    hints = []
+    broken = [s for s in result.sources if s.enabled and s.ok is False]
+    if broken:
+        names = ", ".join(SOURCE_LABELS[s.name] for s in broken)
+        hints.append(f"{names} şu anda okunamadı; liste eksik olabilir.")
+    if result.tracked_change_count:
+        hints.append(f"Takip ettiğin ilanlarda {result.tracked_change_count} değişiklik var.")
+    more = result.total - sum(len(g.items) for g in result.groups) - result.offset
+    others = [f"{text.format(count)}" for count, text, _ in _other_sections(result)]
+    if more > 0:
+        others.insert(0, f"{more} ilan daha var")
+    if others:
+        hints.append(f"{'; '.join(others)}. İstersen gösteririm.")
+    return lines + hints[:2]
+
+
 def search_output(result: SearchResult, now: datetime, job_rows: bool = False) -> SearchOut:
     groups = []
     for group in result.groups:
@@ -877,6 +1041,7 @@ def search_output(result: SearchResult, now: datetime, job_rows: bool = False) -
         total=result.total,
         next_offset=result.next_offset,
         footer=_footer(result, now, job_rows),
+        notes=_person_notes(result, [i for g in groups for i in g.items]),
     )
 
 
@@ -917,7 +1082,111 @@ def _shared_warnings(out: SearchOut) -> dict[str, list[int]]:
     return {reason: numbers for reason, numbers in found.items() if len(numbers) > 1}
 
 
+ASSISTANT_ONLY = "--- YALNIZ ASİSTAN İÇİN (kullanıcıya gösterme, alıntılama) ---"
+
+
+def _linked(web: str, source: SourceName | None) -> str:
+    if not web:
+        return "bağlantı yok"
+    return f"[Kamu İK'da aç]({web})" if source == SourceName.kamu_ik else f"[İlanı aç]({web})"
+
+
+def _state(status: str | None, point: str) -> str:
+    if status == STATUS_LABELS[Status.maybe]:
+        return f"🟡 Kontrol et: {point}" if point else "🟡 Kontrol et"
+    if status == STATUS_LABELS[Status.eligible]:
+        return "✅ Uygun"
+    return "❌ Uygun değil" if status == STATUS_LABELS[Status.not_eligible] else ""
+
+
+def _lines(head: str, institution: str, facts: Sequence[str | None], last: Sequence[str]) -> str:
+    return "\n".join(
+        [
+            f"**{head}** · {institution}",
+            " · ".join(x for x in facts if x),
+            " · ".join(x for x in last if x),
+        ]
+    )
+
+
+def _entry(item: ItemOut, number: int) -> str:
+    people = f"{item.count} kişi" if item.count else None
+    if people and item.rows > 1:
+        people += " (kadro toplamı)"
+    return _lines(
+        f"{number}. {item.name}",
+        item.institution,
+        [item.places, people, item.closes],
+        [_state(item.status, item.point), _linked(item.web, item.source)],
+    )
+
+
+def card(
+    job: Job,
+    title: str,
+    now: datetime,
+    *,
+    places: str = "",
+    count: int | None = None,
+    status: str | None = None,
+    point: str = "",
+    extra: Sequence[str] = (),
+    closes: str = "",
+) -> str:
+    """One job or position outside a search, in the same shape."""
+    return _lines(
+        _name(_stripped(job, title), 80),
+        _institution(job.institution),
+        [places, f"{count} kişi" if count else None, closes or _closes(job, now)],
+        [_state(status, point), *extra, _linked(_web(job), job.source)],
+    )
+
+
+def render_list(out: SearchOut) -> str:
+    """What the person reads, in its one shape."""
+    blocks = [x for x in (out.temporary_filter, out.section) if x]
+    number = 0
+    seen: set[tuple[str, str, str]] = set()
+    several = sum(bool(g.items) for g in out.groups) > 1
+    # What still has to be read is not shown until it is.
+    waiting = 0
+    for group in out.groups:
+        entries: list[str] = []
+        unsure: list[str] = []
+        for item in group.items:
+            same = (fold(item.name), fold(item.institution), item.closes)
+            if same in seen:
+                continue
+            seen.add(same)
+            if item.undecided and item.unread:
+                waiting += 1
+                continue
+            number += 1
+            (unsure if item.undecided else entries).append(_entry(item, number))
+        if several and (entries or unsure):
+            blocks.append(f"### {group.goal}")
+        blocks += entries
+        if unsure:
+            blocks.append("Şartı ilandan belli olmayanlar:")
+            blocks += unsure
+    if not number:
+        if waiting:
+            blocks.append(f"Kesin uyan ilan henüz yok; {waiting} ilanın şartları okunacak.")
+        elif said := (out.message or "").split("DİKKAT:")[0].strip():
+            blocks.append(said)
+        else:
+            blocks.append("Bu ölçütlere uyan açık ilan bulunamadı.")
+    if out.notes:
+        blocks.append("\n".join(out.notes))
+    return "\n\n".join(x for x in blocks if x)
+
+
 def render_search(out: SearchOut) -> str:
+    """The list for the person, then what only the assistant needs."""
+    return f"{render_list(out)}\n\n{ASSISTANT_ONLY}\n{_details_block(out)}"
+
+
+def _details_block(out: SearchOut) -> str:
     shared = _shared_warnings(out)
     blocks = [x for x in (out.message, out.temporary_filter) if x]
     if out.section:

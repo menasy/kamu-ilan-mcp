@@ -798,6 +798,7 @@ class SearchItem(BaseModel):
     rows: int = 0  # positions of the announcement that fit the search, all of them
     # Something is still unread or unstated: to be checked before it counts as fitting.
     undecided: bool = False
+    unread: bool = False  # its sentences are still to be read
     full_rows: int = 0  # of those, rows whose codes the profile meets completely
 
 

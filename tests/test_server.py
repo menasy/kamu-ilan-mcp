@@ -35,6 +35,7 @@ from kamu_ilan_mcp.models import (
     job_id,
     position_id,
 )
+from kamu_ilan_mcp.render import ASSISTANT_ONLY
 from kamu_ilan_mcp.search import OpenJob
 from kamu_ilan_mcp.server import _job_notes, create_server, reason_lines
 from kamu_ilan_mcp.store import Store
@@ -1081,8 +1082,9 @@ async def test_search_points_at_a_nationwide_ad_when_the_main_list_is_empty(ctx)
         found = await call(client, "kamu_search_jobs", filters=filters)
         await call(client, "kamu_mark_seen", ids=[job.id])
         new = await call(client, "kamu_search_jobs", filters=filters, only_new=True)
-    head = text_of(found).split("\n\n")[0]
-    assert "Türkiye geneli ilanlar: 1 (section=nationwide)" in head
+    shown, _, details = text_of(found).partition(ASSISTANT_ONLY)
+    assert "Türkiye geneli 1 ilan var. İstersen gösteririm." in shown
+    assert "Türkiye geneli ilanlar: 1 (section=nationwide)" in details.strip().split("\n\n")[0]
     # What was already shown is not announced again as new.
     assert "section=nationwide" not in text_of(new)
 

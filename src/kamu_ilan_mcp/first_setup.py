@@ -75,7 +75,7 @@ _PERSONS: dict[str, tuple[str, str, str | None]] = {  # title, gender, military
 }
 _NOTES_LABEL = (
     "Eklemek istedikleriniz (ör. ehliyet, deneyim, yabancı dil, sertifika, nitelik kodu, "
-    "istemediğiniz işler)"
+    "istemediğiniz işler). Yazmadığınız belge, ehliyet ve deneyim sizde yok sayılır"
 )
 _FACT_TYPE, _FACT_SCORE = "KPSS puan türü", "KPSS puanı"
 _FACT_DEPARTMENT = "Mezun olunan bölüm"
