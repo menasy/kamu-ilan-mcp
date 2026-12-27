@@ -289,7 +289,7 @@ async def test_one_person_works_and_reads_as_before(ctx):
             await call(client, "kamu_list_tracked"),
         ]
     for result in results:
-        assert "Kişi" not in text_of(result)
+        assert "Kişi:" not in text_of(result)
         assert "person" not in result.structured_content
 
 

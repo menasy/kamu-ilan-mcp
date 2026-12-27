@@ -25,7 +25,7 @@ from kamu_ilan_mcp.models import (
     job_id,
     position_id,
 )
-from kamu_ilan_mcp.render import render_search, search_output
+from kamu_ilan_mcp.render import ASSISTANT_ONLY, render_search, search_output
 from kamu_ilan_mcp.search import _filter_warnings, evaluate, search, tracked_changes
 from kamu_ilan_mcp.store import Store
 from kamu_ilan_mcp.text import split_clauses
@@ -368,7 +368,7 @@ def test_a_missing_profile_field_of_many_jobs_is_reported_once(store):
     items = result.groups[0].items
     assert all(item.common_reasons == ["Doğum tarihiniz kayıtlı değil."] for item in items)
     out = render_search(search_output(result, NOW))
-    assert out.count("Doğum tarihi") == 1
+    assert out.partition(ASSISTANT_ONLY)[2].count("Doğum tarihi") == 1
     assert "Doğum tarihinizi eklerseniz 2 ilanda sonuç netleşir." in out
 
 

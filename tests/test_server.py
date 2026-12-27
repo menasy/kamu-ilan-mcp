@@ -2190,5 +2190,19 @@ async def test_nothing_for_the_program_is_shown_for_a_job_or_the_tracked_list(ct
         tracked = text_of(await call(client, "kamu_list_tracked"))
     for text in (detail, tracked):
         shown = text.partition(ASSISTANT_ONLY)[0]
-        assert "[İlanı aç](https://" in shown
+        assert "](https://" in shown
         assert ident not in shown and "sunucu" not in shown.lower() and "id:" not in shown
+
+
+async def test_a_shape_is_kept_only_when_asked_to_be(ctx):
+    ctx.add("a", "1. Lise mezunu olmak.")
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        table = text_of(await call(client, "kamu_search_jobs"))
+        once = text_of(await call(client, "kamu_search_jobs", view="cards"))
+        again = text_of(await call(client, "kamu_search_jobs"))
+        kept = text_of(await call(client, "kamu_update_profile", view="lines"))
+        after = text_of(await call(client, "kamu_search_jobs"))
+    assert "| # | İş |" in table and "**1. " in once and "| # | İş |" in again
+    assert "Liste görünümü: tek satır" in kept
+    assert after.startswith("1. [") or "\n1. [" in after.partition(ASSISTANT_ONLY)[0]

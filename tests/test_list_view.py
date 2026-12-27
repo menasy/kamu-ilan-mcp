@@ -94,10 +94,10 @@ def test_the_list_has_exactly_this_shape(store):
     kamu.official_url = "https://kamuik.com/x"
     store.upsert_jobs(SourceName.kamu_ik, [kamu], False, NOW)
     assert _shown(store) == (
-        "**1. Bilişim Personeli** · Doğa Koruma ve Milli Parklar\n"
-        "Ankara · 8 kişi · Son gün: **bugün 23:59**\n"
-        "🟡 Kontrol et: şartları resmî ilandan kontrol et · "
-        "[Kamu İK'da aç](https://kamuik.com/x)\n"
+        "| # | İş | Kurum | Yer | Kişi | Son gün | Durum |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| 1 | [Bilişim Personeli](https://kamuik.com/x) | Doğa Koruma ve Milli Parklar | "
+        "Ankara | 8 | bugün 23:59 | 🟡 Resmî ilandan kontrol et |\n"
         "\n"
         "Kamu İK resmî kaynak değil; başvurmadan önce resmî ilanı bul."
     )
@@ -236,7 +236,7 @@ def test_rows_that_differ_only_in_brackets_share_one_short_name(store):
     job = job.model_copy(update={"title": ", ".join(titles), "positions": [*job.positions, second]})
     store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
     text = render_search(search_output(search(store, [], NOW), NOW))
-    assert "**1. Komiser Yardımcısı** · Emniyet" in text.partition(ASSISTANT_ONLY)[0]
+    assert "| 1 | [Komiser Yardımcısı](" in text.partition(ASSISTANT_ONLY)[0]
 
 
 def test_ads_still_to_be_read_are_named_even_beyond_the_page(store):
@@ -387,3 +387,73 @@ def test_a_word_search_does_not_bring_every_row_of_an_ad_that_mentions_it(store)
     assert _keys(search(store, [], NOW, temporary_filters=word)) == ["temiz"]
     without = [Filter(field="text", values=["temizlik"], effect="exclude")]
     assert _keys(search(store, [], NOW, temporary_filters=without)) == []
+
+
+HEADER = "| # | İş | Kurum | Yer | Kişi | Son gün | Durum |\n|---|---|---|---|---|---|---|\n"
+NOTE = "Kamu İK resmî kaynak değil; başvurmadan önce resmî ilanı bul."
+
+
+def _one(store, **changes):
+    job = _job(
+        "b",
+        "Büro Personeli",
+        "Susuz Belediyesi",
+        source=SourceName.kamu_ik,
+        closes=datetime(2026, 12, 28, 13, 0, tzinfo=ISTANBUL),
+        count=2,
+        departments=["Yönetim Bilişim Sistemleri"],
+    )
+    job = job.model_copy(update={"official_url": "https://kamuik.com/x", **changes})
+    store.upsert_jobs(SourceName.kamu_ik, [job], False, NOW)
+
+
+def _view(store, view):
+    out = search_output(search(store, [], NOW), NOW).model_copy(update={"view": view})
+    return render_search(out).split(ASSISTANT_ONLY)[0].strip()
+
+
+def test_the_three_shapes_look_exactly_like_this(store):
+    _one(store)
+    assert _view(store, "table") == (
+        HEADER + "| 1 | [Büro Personeli](https://kamuik.com/x) | Susuz Belediyesi | Ankara | 2 "
+        "| bugün 13:00 | 🟡 Resmî ilandan kontrol et |\n\n" + NOTE
+    )
+    assert _view(store, "lines") == (
+        "1. [Büro Personeli](https://kamuik.com/x) — Susuz Belediyesi · Ankara · "
+        "son gün bugün 13:00 · 🟡 Resmî ilandan kontrol et\n\n" + NOTE
+    )
+    assert _view(store, "cards") == (
+        "**1. Büro Personeli** · Susuz Belediyesi\n"
+        "Ankara · 2 kişi · Son gün: **bugün 13:00**\n"
+        "🟡 Kontrol et: şartları resmî ilandan kontrol et · "
+        "[Kamu İK'da aç](https://kamuik.com/x)\n\n" + NOTE
+    )
+    assert search_output(search(store, [], NOW), NOW).view == "table"
+
+
+@pytest.mark.parametrize("view", ["table", "lines", "cards"])
+def test_an_ad_cannot_break_a_list_or_put_a_link_in_it(store, view):
+    hostile = "A | B\n| [tık](https://evil.example) <br>"
+    job = _job("h", hostile, hostile, departments=["Yönetim Bilişim Sistemleri"])
+    job = job.model_copy(
+        update={"official_url": "https://kariyerkapisi.gov.tr/x) [x](https://evil.example"}
+    )
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    shown = _view(store, view)
+    assert "[tık]" not in shown and "](https://evil" not in shown and "<br>" not in shown
+    assert "bağlantı yok" in shown or view != "cards"
+    assert "[x]" not in shown
+    if view == "table":
+        assert len(shown.splitlines()) == 3
+        assert all(line.count("|") == 8 for line in shown.splitlines())
+
+
+def test_a_saved_shape_is_one_persons_own(store):
+    store.rename_person(store.people()[0].id, "Yusuf")
+    first = store.people()[0]
+    second = store.add_person("Mehmet")
+    mine, other = store.for_person(first.id), store.for_person(second.id)
+    mine.set_list_view("cards")
+    assert (mine.list_view(), other.list_view()) == ("cards", None)
+    mine.delete_user_data()
+    assert other.list_view() is None

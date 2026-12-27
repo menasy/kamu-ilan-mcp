@@ -6,6 +6,7 @@ clause text only ever appears inside :func:`source_block`.
 
 import re
 from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from pydantic import BaseModel, Field
@@ -22,6 +23,7 @@ from .models import (
     Filter,
     Goal,
     Job,
+    ListView,
     MergedJob,
     Profile,
     SearchItem,
@@ -550,6 +552,7 @@ class ItemOut(BaseModel):
     closes: str = ""  # "**28 Aralık 17:00**"
     web: str = ""  # the official address alone, when it may be linked
     point: str = ""  # the one open point, in words for the applicant
+    brief: str = ""  # the same in about five words, for a table cell
     source: SourceName | None = None
     undecided: bool = False
     unread: bool = False
@@ -568,6 +571,7 @@ class SearchOut(BaseModel):
     groups: list[GroupOut] = Field(default_factory=list)
     total: int = 0
     offset: int = 0
+    view: ListView = "table"
     next_offset: int | None = None
     footer: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)  # under the list, for the person
@@ -644,13 +648,17 @@ def _institution(text: str) -> str:
 
 
 def _closes(job: Job, now: datetime) -> str:
+    """The last day and hour, "" when the ad's is not known."""
     if job.closes_at is None:
-        return "Son gün belirtilmemiş"
+        return ""
     closes = job.closes_at.astimezone(ISTANBUL)
     today = closes.date() == now.astimezone(ISTANBUL).date()
     day = "bugün" if today else day_text(closes, now)
-    hour = f" {closes:%H:%M}" if job.close_time_known else ""
-    return f"Son gün: **{day}{hour}**"
+    return f"{day} {closes:%H:%M}" if job.close_time_known else day
+
+
+def _last_day(closes: str) -> str:
+    return f"Son gün: **{closes}**" if closes else "Son gün belirtilmemiş"
 
 
 _NOT_WRITTEN = {
@@ -670,33 +678,47 @@ def not_written(field: str) -> str:
     return _NOT_WRITTEN.get(field, "profilinde bir bilgi eksik")
 
 
-def _open_point(item: SearchItem) -> str:
-    """The one thing still to check, said to the applicant."""
+_TO_WRITE = {
+    "military_status": "Askerlik durumunu yaz",
+    "kpss": "KPSS puanını yaz",
+    "birth_date": "Doğum tarihini yaz",
+    "faculty": "Fakülteni yaz",
+    "gender": "Cinsiyetini yaz",
+    "residence_province": "İkamet ilini yaz",
+    "disability": "Engel durumunu yaz",
+    "general_conditions_confirmed_on": "Genel şartları onayla",
+    "educations": "Öğrenim bilgini yaz",
+}
+
+
+def _open_point(item: SearchItem) -> tuple[str, str]:
+    """The one thing still to check: said to the applicant, and in a few words."""
     best = item.positions[0]
     job = item.job.primary
     found = best.eligibility
     if found is None:
-        return ""
+        return "", ""
     if any(r.startswith("Bu kadro silahlı") for r in found.reasons):
-        return "silahlı görev; belgen silahsız olabilir"
+        return "silahlı görev; belgen silahsız olabilir", "Silahlı görev, belgene bak"
     for field, words in _NOT_WRITTEN.items():
         if field in found.missing_profile_fields:
-            return words
+            return words, _TO_WRITE[field]
     if any(n.startswith("Bu kadro için KPSS") for n in item.notes):
-        return "bu kadro başka bir KPSS puanı istiyor"
+        return "bu kadro başka bir KPSS puanı istiyor", "Başka KPSS puanı istiyor"
     if above := next((n for n in item.notes if n.startswith("Kamu İK'ya göre")), ""):
-        return above
+        return above, "Öğrenim düzeyini kontrol et"
+    silent = "bölüm şartı yazmıyor, resmî ilandan bak", "Bölüm şartı yazmıyor"
     if item.unread:
-        return "şartları henüz okunmadı"
+        return "şartları henüz okunmadı", "Şartları henüz okunmadı"
     if job.source == SourceName.kamu_ik:
         if item.undecided:
-            return "bölüm şartı yazmıyor, resmî ilandan bak"
-        return "şartları resmî ilandan kontrol et"
+            return silent
+        return "şartları resmî ilandan kontrol et", "Resmî ilandan kontrol et"
     if job.text_status != "ok" or not (job.clauses or best.position.clauses):
-        return "ilan metni okunamadı, resmî ilandan bak"
+        return "ilan metni okunamadı, resmî ilandan bak", "İlan metni okunamadı"
     if item.undecided:
-        return "bölüm şartı yazmıyor, resmî ilandan bak"
-    return "bir şartı resmî ilandan kontrol et"
+        return silent
+    return "bir şartı resmî ilandan kontrol et", "Bir şartı kontrol et"
 
 
 def _places(item: SearchItem) -> str:
@@ -813,7 +835,8 @@ def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> Item
         institution=_institution(job.institution),
         closes=_closes(job, now),
         web=_web(job),
-        point=_open_point(item),
+        point=_open_point(item)[0],
+        brief=_open_point(item)[1],
         source=job.source,
         undecided=item.undecided,
         unread=item.unread,
@@ -824,7 +847,9 @@ def _web(job: Job) -> str:
     link = safe_link(job.official_url) if job.official_url else ""
     if not link.startswith("https://"):
         return ""
-    return link.replace("(", "%28").replace(")", "%29")
+    for char, escaped in (("(", "%28"), (")", "%29"), ("|", "%7C"), (" ", "%20")):
+        link = link.replace(char, escaped)
+    return link
 
 
 def _age_text(passed: timedelta) -> str | None:
@@ -1116,37 +1141,112 @@ def _linked(web: str, source: SourceName | None) -> str:
     return f"[Kamu İK'da aç]({web})" if source == SourceName.kamu_ik else f"[İlanı aç]({web})"
 
 
-def _state(status: str | None, point: str) -> str:
-    if status == STATUS_LABELS[Status.maybe]:
-        return f"🟡 Kontrol et: {point}" if point else "🟡 Kontrol et"
-    if status == STATUS_LABELS[Status.eligible]:
+@dataclass(frozen=True)
+class _Row:
+    """One ad or position, whatever shape shows it."""
+
+    name: str
+    institution: str
+    web: str
+    source: SourceName | None
+    places: str = ""
+    people: str = ""  # "8", or "8 (kadro toplamı)"
+    closes: str = ""
+    status: str | None = None
+    point: str = ""
+    brief: str = ""
+    extra: tuple[str, ...] = ()
+
+
+def _state(row: _Row, short_form: bool) -> str:
+    if row.status == STATUS_LABELS[Status.maybe]:
+        if short_form:
+            return f"🟡 {row.brief or 'Kontrol et'}"
+        return f"🟡 Kontrol et: {row.point}" if row.point else "🟡 Kontrol et"
+    if row.status == STATUS_LABELS[Status.eligible]:
         return "✅ Uygun"
-    return "❌ Uygun değil" if status == STATUS_LABELS[Status.not_eligible] else ""
+    if row.status == STATUS_LABELS[Status.not_eligible]:
+        return "❌ Uygun değil"
+    return row.status or ""  # "İPTAL" and the like
 
 
-def _lines(head: str, institution: str, facts: Sequence[str | None], last: Sequence[str]) -> str:
+def _cell(text: str) -> str:
+    """Text that cannot end a line or a cell, nor start a link."""
+    return " ".join(text.translate(_MARKDOWN).split())
+
+
+def _title_link(row: _Row) -> str:
+    return f"[{_cell(row.name)}]({row.web})" if row.web else _cell(row.name)
+
+
+def _card(row: _Row, number: int | None) -> str:
+    head = f"{number}. {row.name}" if number else row.name
+    facts = [row.places, f"{row.people} kişi" if row.people else "", _last_day(row.closes)]
+    last = [_state(row, False), *row.extra, _linked(row.web, row.source)]
     return "\n".join(
         [
-            f"**{head}** · {institution}",
+            f"**{_cell(head)}** · {_cell(row.institution)}",
             " · ".join(x for x in facts if x),
             " · ".join(x for x in last if x),
         ]
     )
 
 
-def _entry(item: ItemOut, number: int) -> str:
-    people = f"{item.count} kişi" if item.count else None
+def _line(row: _Row, number: int) -> str:
+    facts = [
+        _cell(row.institution),
+        _cell(row.places),
+        f"son gün {row.closes}" if row.closes else "son gün belirtilmemiş",
+        _cell(_state(row, True)),
+        *(_cell(x) for x in row.extra),
+    ]
+    return f"{number}. {_title_link(row)} — {' · '.join(x for x in facts if x)}"
+
+
+_TABLE_HEAD = "| # | İş | Kurum | Yer | Kişi | Son gün | Durum |\n|---|---|---|---|---|---|---|"
+
+
+def _table_row(row: _Row, number: int) -> str:
+    state = " · ".join(x for x in (_state(row, True), *row.extra) if x)
+    cells = [
+        str(number),
+        _title_link(row),
+        _cell(row.institution),
+        _cell(row.places) or "–",
+        _cell(row.people) or "–",
+        row.closes or "belirtilmemiş",
+        _cell(state) or "–",
+    ]
+    return f"| {' | '.join(cells)} |"
+
+
+def _rows(view: str, rows: Sequence[tuple[int, _Row]]) -> str:
+    if view == "cards":
+        return "\n\n".join(_card(row, n) for n, row in rows)
+    if view == "lines":
+        return "\n".join(_line(row, n) for n, row in rows)
+    return "\n".join([_TABLE_HEAD, *(_table_row(row, n) for n, row in rows)])
+
+
+def _listed_row(item: ItemOut) -> _Row:
+    people = str(item.count) if item.count else ""
     if people and item.rows > 1:
         people += " (kadro toplamı)"
-    return _lines(
-        f"{number}. {item.name}",
+    return _Row(
+        item.name,
         item.institution,
-        [item.places, people, item.closes],
-        [_state(item.status, item.point), _linked(item.web, item.source)],
+        item.web,
+        item.source,
+        item.places,
+        people,
+        item.closes,
+        item.status,
+        item.point,
+        item.brief,
     )
 
 
-def card(
+def job_row(
     job: Job,
     title: str,
     now: datetime,
@@ -1156,34 +1256,51 @@ def card(
     status: str | None = None,
     point: str = "",
     extra: Sequence[str] = (),
-    closes: str = "",
-) -> str:
-    """One job or position outside a search, in the same shape."""
-    return _lines(
+    closed: bool = False,
+) -> _Row:
+    """One job or position outside a search."""
+    return _Row(
         _name(_stripped(job, title), 80),
         _institution(job.institution),
-        [places, f"{count} kişi" if count else None, closes or _closes(job, now)],
-        [_state(status, point), *extra, _linked(_web(job), job.source)],
+        _web(job),
+        job.source,
+        places,
+        str(count) if count else "",
+        "" if closed else _closes(job, now),
+        status,
+        point,
+        point[:1].upper() + point[1:],
+        tuple(x for x in extra if x),
     )
 
 
+def card(row: _Row) -> str:
+    return _card(row, None)
+
+
+def rows_text(view: str, rows: Sequence[_Row]) -> str:
+    """Several of them, numbered, in the shape the person asked for."""
+    return _rows(view, list(enumerate(rows, 1)))
+
+
 def render_list(out: SearchOut) -> str:
-    """What the person reads, in its one shape."""
+    """What the person reads."""
     blocks = [x for x in (out.temporary_filter, out.section) if x]
     number = out.offset
     several = sum(bool(g.items) for g in out.groups) > 1
     for group in out.groups:
-        entries: list[str] = []
-        unsure: list[str] = []
+        entries: list[tuple[int, _Row]] = []
+        unsure: list[tuple[int, _Row]] = []
         for item in group.items:
             number += 1
-            (unsure if item.undecided else entries).append(_entry(item, number))
+            (unsure if item.undecided else entries).append((number, _listed_row(item)))
         if several and (entries or unsure):
             blocks.append(f"### {group.goal}")
-        blocks += entries
+        if entries:
+            blocks.append(_rows(out.view, entries))
         if unsure:
             blocks.append("Şartı ilandan belli olmayanlar:")
-            blocks += unsure
+            blocks.append(_rows(out.view, unsure))
     if number == out.offset:
         if said := (out.message or "").split("DİKKAT:")[0].strip():
             blocks.append(said)

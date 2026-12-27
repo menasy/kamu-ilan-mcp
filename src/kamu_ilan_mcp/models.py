@@ -817,6 +817,9 @@ class RestrictiveFilter(BaseModel):
     restores: int
 
 
+ListView = Literal["table", "cards", "lines"]  # how a list is shown; the first is the default
+
+
 class SearchResult(BaseModel):
     groups: list[SearchGroup] = Field(default_factory=list)
     total: int = 0

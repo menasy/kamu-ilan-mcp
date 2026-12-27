@@ -117,7 +117,7 @@ _SCHEMA_5 = (
     # AUTOINCREMENT: the id of a deleted person is never given to another one.
     """CREATE TABLE people (
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, folded TEXT UNIQUE,
-        created_at TEXT NOT NULL)""",
+        created_at TEXT NOT NULL, view TEXT)""",
     "INSERT INTO people (created_at) VALUES (datetime('now'))",
     *(
         statement
@@ -396,6 +396,15 @@ class Store:
         if not self._rows("SELECT 1 FROM people WHERE id=?", self.person):
             raise PersonGoneError
         return self.person
+
+    def list_view(self) -> str | None:
+        """How this person asked to see lists; None when they never said."""
+        found = self._rows("SELECT view FROM people WHERE id=?", self._who())[0][0]
+        return None if found is None else str(found)
+
+    def set_list_view(self, view: str) -> None:
+        with self._write() as db:
+            db.execute("UPDATE people SET view=? WHERE id=?", (view, self._who()))
 
     def check_new_person(self, written: str) -> str:
         """The name to keep, or why nobody can be added under it now."""
