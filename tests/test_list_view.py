@@ -297,3 +297,41 @@ def test_what_is_left_is_said_in_one_sentence(store):
     store.upsert_jobs(SourceName.sbb, [soon], False, NOW)
     text = _shown(store)
     assert "16 ilan daha var, ayrıca son günü okunamayan 1 ilan var. İstersen gösteririm." in text
+
+
+RESERVED = {
+    "engelli": "BEDEN İŞÇİSİ (TEMİZLİK)- ENGELLİ İŞÇİ",
+    "hukumlu": "Büro İşçisi (Eski Hükümlü)",
+    "teror": "Büro Personeli - Terör Mağduru",
+    "sehit": "Şehit ve Gazi Yakını Memur",
+}
+SERVING = {
+    "yasli": "Temizlik Görevlisi (Yaşlı, Engelli)",
+    "bakim": "Engelli Bakım Personeli",
+}
+
+
+def _quota_jobs(store):
+    mine = ["Yönetim Bilişim Sistemleri"]
+    jobs = [
+        _job(key, title, f"{key} Kurumu", departments=mine)
+        for key, title in (RESERVED | SERVING).items()
+    ]
+    jobs.append(_job("alan", "Uzman", "Alan Kurumu", departments=mine, quota_type="engelli"))
+    store.upsert_jobs(SourceName.kariyer_kapisi, jobs, False, NOW)
+
+
+def test_posts_reserved_for_a_status_the_profile_does_not_state_are_left_out(store):
+    _quota_jobs(store)
+    result = search(store, [], NOW, limit=30)
+    assert sorted(_keys(result)) == ["bakim", "yasli"]
+    assert result.dropped == {"quota": 5}
+    assert "5 özel kontenjan" in _shown(store)
+    assert len(_keys(search(store, [], NOW, section="not_eligible", limit=30))) == 5
+
+
+def test_a_stated_status_brings_its_reserved_posts_back(store):
+    _quota_jobs(store)
+    store.save_profile(store.get_profile().model_copy(update={"disability": True}))
+    keys = _keys(search(store, [], NOW, limit=30))
+    assert {"engelli", "alan"} <= set(keys) and "hukumlu" not in keys and "teror" not in keys

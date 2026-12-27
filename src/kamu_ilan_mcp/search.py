@@ -32,7 +32,7 @@ from .filters import (
     takes_any_programme,
     unknown_programme,
 )
-from .fitting import level_field, missing_document, names_department, other_level
+from .fitting import level_field, missing_document, names_department, other_level, reserved_out
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
     ISTANBUL,
@@ -93,6 +93,7 @@ DROPPED_SECTIONS = {
     "document": "missing_document",
     "field": "other_field",
     "level": "lower_level",
+    "quota": "not_eligible",
     "refused": "not_eligible",
 }
 
@@ -552,6 +553,8 @@ def _keeps_out(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
     level_named, field_named = _named_work(goal)
     position = judged.candidate.position
     choice = _choice(goal, profile)
+    if reserved_out(position, judged.conditions, profile):
+        return "quota"
     if judged.needs_document:
         return "document"
     other = names_department(position, _departments(profile, choice)) is False

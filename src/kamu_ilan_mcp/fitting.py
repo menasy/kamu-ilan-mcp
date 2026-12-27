@@ -15,7 +15,7 @@ from .models import Condition, ConditionKind, EducationLevel, Job, Position, Pro
 from .text import fold, programme_key
 
 # Why a position is not listed; the order is the order they are tried and counted in.
-REASONS = ("document", "field", "level", "refused")
+REASONS = ("document", "field", "level", "quota", "refused")
 
 
 @dataclass(frozen=True)
@@ -238,6 +238,39 @@ _UNSKILLED = re.compile(
 def unskilled(title: str) -> bool:
     """Work open below any degree, for rows that state no level."""
     return bool(_UNSKILLED.search(fold(title)))
+
+
+# A post kept for people of a status. A title that only serves them ("Engelli Bakım
+# Personeli", "(Yaşlı, Engelli)") is not one.
+_RESERVED = (
+    (
+        "engelli",
+        re.compile(
+            r"engelli (?:isci|personel|memur|kadro|alim|kontenjan)|\(\s*engelli\s*\)|- ?engelli$"
+        ),
+    ),
+    ("eski_hukumlu", re.compile(r"eski hukumlu")),
+    ("yakin", re.compile(r"teror magdur|sehit[a-z ]{0,20}yakin|gazi yakin|\btmy\b|3713")),
+)
+
+
+def reserved_out(position: Position, conditions: list[Condition], profile: Profile) -> bool:
+    """Is the post kept for people of a status the profile does not state?"""
+    text = fold(position.title)
+    kinds = {kind for kind, pattern in _RESERVED if pattern.search(text)}
+    if position.structured.quota_type:
+        kinds.add(position.structured.quota_type)
+    for condition in conditions:
+        if condition.kind == ConditionKind.quota_type:
+            kinds.update(condition.value.options)
+    stated = {
+        "engelli": profile.disability is True,
+        "eski_hukumlu": profile.former_convict is True,
+        "yakin": any(
+            re.search(r"sehit|gazi|teror", fold(f"{k} {v}")) for k, v in profile.facts.items()
+        ),
+    }
+    return bool(kinds) and not any(stated.get(kind) for kind in kinds)
 
 
 _FACULTY_POST = re.compile(r"\bogretim uye|\bogr\.? ?uye|\bdocent\b|\bprofesor\b")

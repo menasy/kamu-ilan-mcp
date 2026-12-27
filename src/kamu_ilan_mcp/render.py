@@ -993,6 +993,7 @@ _LEFT_OUT = {
     "document": "belge/ehliyet",
     "field": "başka bölüm",
     "level": "öğrenim düzeyi",
+    "quota": "özel kontenjan (engelli, eski hükümlü, şehit/gazi yakını)",
     "refused": "şartı uymayan",
 }
 
