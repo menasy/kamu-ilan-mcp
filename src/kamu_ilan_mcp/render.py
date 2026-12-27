@@ -1026,18 +1026,42 @@ _LEFT_OUT = {
 }
 
 
+_REASONS_NAMED = 3
+
+
+def _left_out_counts(result: SearchResult) -> list[tuple[int, str]]:
+    found = [(n, _LEFT_OUT[r]) for r, n in result.dropped.items()]
+    if result.faculty_apart:
+        found.append((result.faculty_apart, "başka fakülte"))
+    return found
+
+
+def _full_left_out(result: SearchResult) -> list[str]:
+    """Every reason, for the assistant, when the person is not told them all."""
+    left = _left_out_counts(result)
+    if not left or (not result.offset and len(left) <= _REASONS_NAMED):
+        return []
+    return [f"Gösterilmeyen (tümü): {', '.join(f'{n} {what}' for n, what in left)}."]
+
+
 def _person_notes(result: SearchResult, shown: list[ItemOut]) -> list[str]:
-    """Under the list: where to look, what was left out, and two hints at most."""
+    """Under the list: where to look, what was left out, and two hints at most.
+
+    A later page says only how many are left."""
+    if result.offset:
+        more = _more_line(result, shown)
+        return [more] if more else []
     lines = []
     if any(i.source == SourceName.kamu_ik and i.web for i in shown):
         lines.append("Kamu İK resmî kaynak değil; başvurmadan önce resmî ilanı bul.")
     if any(i.source == SourceName.sbb and i.web for i in shown):
         lines.append("SBB bağlantısı listeye gider; ilan başlığını sitede arat.")
-    left = [f"{n} {_LEFT_OUT[r]}" for r, n in result.dropped.items()]
-    if result.faculty_apart:
-        left.append(f"{result.faculty_apart} başka fakülte")
-    if left:
-        said = f"Gösterilmeyen: {', '.join(left)}. Görmek istersen söyle."
+    if left := _left_out_counts(result):
+        largest = sorted(left, key=lambda x: -x[0])[:_REASONS_NAMED]
+        named = [f"{n} {what}" for n, what in largest]
+        if rest := sum(n for n, _ in left) - sum(n for n, _ in largest):
+            named.append(f"diğer {rest}")
+        said = f"Gösterilmeyen: {', '.join(named)}. Görmek istersen söyle."
         if result.near:
             found = (f"{d} varsa yaz: {n} ilan daha çıkar" for d, n in result.near.items())
             text = "; ".join(found)
@@ -1051,15 +1075,21 @@ def _person_notes(result: SearchResult, shown: list[ItemOut]) -> list[str]:
         hints.append(f"{names} şu anda okunamadı; liste eksik olabilir.")
     if result.tracked_change_count:
         hints.append(f"Takip ettiğin ilanlarda {result.tracked_change_count} değişiklik var.")
+    if more := _more_line(result, shown):
+        hints.append(more)
+    return lines + hints[:2]
+
+
+def _more_line(result: SearchResult, shown: list[ItemOut]) -> str:
     more = result.total - sum(len(g.items) for g in result.groups) - result.offset
     others = [text.format(count) for count, text, _ in _other_sections(result)]
     if more > 0 and shown:
         others.insert(0, f"{more} ilan daha var")
-    if others:
-        tail = [t if t.startswith("Türkiye") else _turkish_lower(t[0]) + t[1:] for t in others[1:]]
-        said = others[0] + (f", ayrıca {', '.join(tail)}" if tail else "")
-        hints.append(f"{said}. İstersen gösteririm.")
-    return lines + hints[:2]
+    if not others:
+        return ""
+    tail = [t if t.startswith("Türkiye") else _turkish_lower(t[0]) + t[1:] for t in others[1:]]
+    said = others[0] + (f", ayrıca {', '.join(tail)}" if tail else "")
+    return f"{said}. İstersen gösteririm."
 
 
 def search_output(result: SearchResult, now: datetime, job_rows: bool = False) -> SearchOut:
@@ -1093,7 +1123,7 @@ def search_output(result: SearchResult, now: datetime, job_rows: bool = False) -
         total=result.total,
         offset=result.offset,
         next_offset=result.next_offset,
-        footer=_footer(result, now, job_rows),
+        footer=[*_footer(result, now, job_rows), *_full_left_out(result)],
         notes=_person_notes(result, [i for g in groups for i in g.items]),
     )
 
@@ -1321,7 +1351,7 @@ def render_list(out: SearchOut) -> str:
         if entries:
             blocks.append(_rows(out.view, entries))
         if unsure:
-            blocks.append("Şartı ilandan belli olmayanlar:")
+            blocks.append("Kontrol etmen gerekenler:")
             blocks.append(_rows(out.view, unsure))
     if number == out.offset:
         if said := (out.message or "").split("DİKKAT:")[0].strip():

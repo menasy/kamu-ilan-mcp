@@ -8,6 +8,7 @@ import pytest
 from kamu_ilan_mcp.fitting import missing_documents
 from kamu_ilan_mcp.models import (
     ISTANBUL,
+    AlesScore,
     Education,
     EducationLevel,
     Filter,
@@ -587,3 +588,82 @@ def test_inside_a_status_the_named_field_comes_first_and_bare_ads_last(store):
     every = [i.job.primary.title[-1] for g in result.groups for i in g.items]
     assert every.index("D") < every.index("C") and every.index("E") < every.index("C")
     assert every[-1] == "A", (every, order)
+
+
+ACADEMIC = [
+    "6 Öğretim Elemanı Alacak",
+    "3 Öğretim Üyesi Alacak",
+    "Araştırma Görevlisi",
+    "Öğretim Görevlisi",
+]
+
+
+@pytest.mark.parametrize("title", ACADEMIC)
+def test_academic_staff_posts_ask_ales_of_those_without_a_doctorate(store, title):
+    job = _job("a", title, "Düzce Üniversitesi", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    result = search(store, [], NOW)
+    if "Üyesi" in title:  # the doctorate is already asked of these
+        assert result.total == 0
+        return
+    assert result.total == 0 and result.dropped == {"document": 1}
+    named = [Filter(field="text", values=[title.split()[-1 if "Alacak" not in title else 1]])]
+    assert search(store, [], NOW, temporary_filters=named).total == 1
+    profile = store.get_profile()
+    store.save_profile(profile.model_copy(update={"ales": [AlesScore(score=70)]}))
+    assert search(store, [], NOW).total == 1
+    doctor = Education(level=EducationLevel.doktora, department="Yönetim Bilişim Sistemleri")
+    store.save_profile(profile.model_copy(update={"educations": [doctor]}))
+    assert search(store, [], NOW).total == 1
+
+
+@pytest.mark.parametrize(
+    "title", ["2026/3 Dönem Sözleşmeli Er Temini", "Uzman Erbaş Temini (2026/5)"]
+)
+def test_enlisted_ranks_are_listed_below_the_lisans_only(store, title):
+    job = _job("e", title, "Milli Savunma Bakanlığı", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    result = search(store, [], NOW)
+    assert result.total == 0 and result.dropped == {"level": 1}
+    named = [Filter(field="text", values=["temini"])]
+    assert search(store, [], NOW, temporary_filters=named).total == 1
+    for level in (EducationLevel.lise, EducationLevel.onlisans):
+        studied = Education(level=level, department="Büro Yönetimi")
+        store.save_profile(store.get_profile().model_copy(update={"educations": [studied]}))
+        assert search(store, [], NOW).total == 1, level
+
+
+def test_the_first_page_names_three_reasons_and_later_pages_none(store):
+    left = [
+        ("s", "Şoför", {"education": EducationLevel.lisans}),
+        ("s2", "Şoför", {"education": EducationLevel.lisans}),
+        ("s3", "Şoför", {"education": EducationLevel.lisans}),
+        ("l", "Memur", {"education": EducationLevel.lise}),
+        ("l2", "Memur", {"education": EducationLevel.lise}),
+        ("b", "Uzman", {"departments": ["Gıda Mühendisliği"]}),
+        ("b2", "Uzman", {"departments": ["Gıda Mühendisliği"]}),
+        ("n", "Memur Alımı Düzeltme İlanı", {}),
+    ]
+    listed = [
+        (f"k{n}", "Personel", {"departments": ["Yönetim Bilişim Sistemleri"]}) for n in range(8)
+    ]
+    jobs = [_job(key, title, f"{key} Kurumu", **more) for key, title, more in left + listed]
+    store.upsert_jobs(SourceName.kariyer_kapisi, jobs, False, NOW)
+    out = render_search(search_output(search(store, [], NOW), NOW))
+    person, _, assistant = out.partition(ASSISTANT_ONLY)
+    assert (
+        "Gösterilmeyen: 3 belge/ehliyet, 2 başka bölüm, 2 öğrenim düzeyi, diğer 1. "
+        "Görmek istersen söyle." in person
+    )
+    assert "1 düzeltme, sonuç veya iptal duyurusu" in assistant
+    later = render_search(search_output(search(store, [], NOW, offset=5), NOW))
+    under = later.partition(ASSISTANT_ONLY)[0].strip().split("\n\n")[1:]
+    assert not any("Gösterilmeyen" in x or "varsa yaz" in x or "SBB" in x for x in under)
+    last = render_search(search_output(search(store, [], NOW, offset=2), NOW))
+    assert "1 ilan daha var. İstersen gösteririm." in last.partition(ASSISTANT_ONLY)[0]
+
+
+def test_the_undecided_group_is_headed_by_what_it_asks_of_the_person(store):
+    job = _job("u", "Personel", "A Kurumu", departments=[])
+    store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
+    assert _shown(store).startswith("Kontrol etmen gerekenler:")

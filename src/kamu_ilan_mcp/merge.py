@@ -114,6 +114,12 @@ def _sub_unit(a: str, b: str) -> bool:
     return found is not None and shorter in found.groups()
 
 
+def _directorate_unit(a: Job, b: Job) -> bool:
+    """One name is a general directorate and the other a unit that begins with it."""
+    shorter, longer = sorted((fold(a.institution), fold(b.institution)), key=len)
+    return shorter.endswith(" genel mudurlugu") and longer.startswith(f"{shorter} ")
+
+
 def _short(abbreviation: str) -> str:
     return " tc " if abbreviation.startswith("t") else " as "
 
@@ -245,7 +251,7 @@ def _employers_fit(a: _Facts, b: _Facts) -> bool:
     if _same_employer(a, b):
         return True
     return (
-        _sub_unit(a.institution, b.institution)
+        (_sub_unit(a.institution, b.institution) or _directorate_unit(a.job, b.job))
         and _same_area(a, b)
         and a.count is not None
         and a.count == b.count
@@ -569,7 +575,9 @@ def _proven_apart(a: _Facts, b: _Facts) -> bool:
 
 
 def _related_names(a: _Facts, b: _Facts) -> bool:
-    return a.institution == b.institution or _sub_unit(a.institution, b.institution)
+    if a.institution == b.institution or _sub_unit(a.institution, b.institution):
+        return True
+    return _directorate_unit(a.job, b.job)
 
 
 def _mark_possible_duplicates(merged: list[MergedJob], groups: list[_Group]) -> None:

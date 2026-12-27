@@ -371,6 +371,28 @@ def missing_documents(job: Job, position: Position, profile: Profile) -> frozens
     return frozenset(found)
 
 
+_ACADEMIC_STAFF = re.compile(
+    r"\bogretim (?:elemani|uyesi|gorevlisi)|\barastirma gorevlisi|\b(?:ars|ogr)\. ?gor"
+)
+_ENLISTED = re.compile(r"\bsozlesmeli er\b|\berbas\b")
+
+
+def title_asks_ales(job: Job, position: Position, profile: Profile) -> bool:
+    """An academic staff post that says nothing readable about ALES still needs it,
+    except of a doctorate holder."""
+    if profile.ales or any(e.level == EducationLevel.doktora for e in profile.educations):
+        return False
+    if not _ACADEMIC_STAFF.search(fold(position.title)):
+        return False
+    clauses = list(position.clauses) + general_clauses(job, position)
+    return not any(re.search(r"\bales\b", fold(c.text)) for c in clauses)
+
+
+def enlisted_rank(title: str) -> bool:
+    """A private's or corporal's post, filled from those below a degree."""
+    return _ENLISTED.search(fold(title)) is not None
+
+
 def asked_levels(position: Position, conditions: list[Condition]) -> set[EducationLevel]:
     """The diploma levels a position is for; empty when it states none."""
     stated = {position.structured.education} if position.structured.education else set()

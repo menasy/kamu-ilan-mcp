@@ -33,12 +33,15 @@ from .filters import (
     unknown_programme,
 )
 from .fitting import (
+    asked_levels,
+    enlisted_rank,
     general_clauses,
     level_field,
     missing_documents,
     names_department,
     other_level,
     reserved_out,
+    title_asks_ales,
 )
 from .merge import JobView, job_view, merge_stored, resolve_id
 from .models import (
@@ -397,6 +400,7 @@ class _Judged:
     documents: frozenset[str] = frozenset()  # required, and not in the profile
     unread: bool = False  # sentences no one has read yet
     stated: bool = False  # the department is established, by the row or by a review
+    ales_by_title: bool = False  # an academic post, and no ALES score
     closeness: int = 2  # how the ad speaks of the person's field, see ``_closeness``
 
     @property
@@ -493,11 +497,12 @@ def _judge(
                 unlisted = bool(position.codes) and unlisted_department(
                     check(conditions, profile, now, indexes), review
                 )
-                unread = stated = False
+                unread = stated = ales = False
                 closeness = 2
                 documents: frozenset[str] = frozenset()
                 if profile != Profile():
                     documents = missing_documents(job.view.job, position, profile)
+                    ales = title_asks_ales(job.view.job, position, profile)
                     text = job.view.job
                     unread = review is None and (
                         text.source not in (SourceName.kamu_ik, SourceName.osym)
@@ -530,6 +535,7 @@ def _judge(
                 unlisted=unlisted,
                 apart=faculty_apart(check(conditions, profile, now, indexes)),
                 closeness=closeness,
+                ales_by_title=ales,
                 documents=documents,
                 unread=unread,
                 stated=stated,
@@ -593,7 +599,9 @@ def _keeps_out(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
         return None
     if reserved_out(judged.candidate.position, judged.conditions, profile):
         return "quota"
-    if judged.documents:
+    named = {f.field for f in goal.filters if f.active and f.effect == "must"}
+    # A search for the post by name wants it, whether or not it can be applied for yet.
+    if judged.documents or (judged.ales_by_title and not named & {"occupation", "text"}):
         return "document"
     return _misfit(goal, judged, profile)
 
@@ -611,7 +619,8 @@ _DOCUMENT_KINDS = frozenset(
 
 def _only_document(goal: Goal, judged: _Judged, profile: Profile, now: datetime) -> str | None:
     """The one document that alone keeps the position out, or None."""
-    if len(judged.documents) != 1 or judged.apart or judged.other_score:
+    documents = judged.documents | ({"ALES puanın"} if judged.ales_by_title else set())
+    if len(documents) != 1 or judged.apart or judged.other_score:
         return None
     if _misfit(goal, judged, profile):
         return None
@@ -623,7 +632,7 @@ def _only_document(goal: Goal, judged: _Judged, profile: Profile, now: datetime)
     checks = check(rest, profile, now, None if choice is None else list(choice))
     if any(c.verdict == Verdict.not_met for c in checks):
         return None
-    return next(iter(judged.documents))
+    return next(iter(documents))
 
 
 def _near(found: Iterable[str]) -> dict[str, int]:
@@ -649,6 +658,13 @@ def _misfit(goal: Goal, judged: _Judged, profile: Profile) -> str | None:
     job = judged.candidate.job
     clauses = position.clauses + general_clauses(job, position)
     written = level_field(c.text for c in clauses)
+    title = f"{job.title} {position.title}"
+    degree = list(EducationLevel).index(EducationLevel.lisans)
+    holds_degree = any(list(EducationLevel).index(EducationLevel(x)) >= degree for x in levels)
+    stated = asked_levels(position, judged.conditions)
+    enlisted = enlisted_rank(title) and EducationLevel.lisans not in stated
+    if not level_named and holds_degree and enlisted:
+        return "level"
     if not level_named and other_level(
         position, judged.conditions, levels, has_text=has_text, written=written
     ):

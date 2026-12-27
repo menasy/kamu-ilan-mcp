@@ -1125,3 +1125,32 @@ def test_two_rows_that_nothing_tells_apart_stay_unmatched() -> None:
     kik = detailed(KIK, "b", [_with_departments("Uzman", None)])
     view = job_view(MergedJob(id=kk.id, primary=kk, sources=[kk, kik], cancelled=False))
     assert [p.structured.departments for p in view.positions] == [[], []]
+
+
+# --- a unit of a general directorate -----------------------------------------
+
+DIRECTORATE = "EMNİYET GENEL MÜDÜRLÜĞÜ"
+ACADEMY = "Emniyet Genel Müdürlüğü Polis Akademisi Başkanlığı"
+
+
+def test_a_directorate_and_its_unit_merge_on_count_day_and_title() -> None:
+    assert together(
+        job(SourceName.sbb, "1", DIRECTORATE, "75 KOMİSER YARDIMCISI ALACAK", count=75),
+        job(SourceName.kamu_ik, "2", ACADEMY, "Komiser Yardımcısı", count=75),
+    )
+
+
+@pytest.mark.parametrize(
+    ("institution", "other", "title", "count", "day"),
+    [
+        (DIRECTORATE, ACADEMY, "Komiser Yardımcısı", 74, 31),
+        (DIRECTORATE, ACADEMY, "Komiser Yardımcısı", 75, 30),
+        (DIRECTORATE, ACADEMY, "Memur", 75, 31),
+        ("İstanbul Üniversitesi", "İstanbul Üniversitesi Cerrahpaşa", "Komiser Yardımcısı", 75, 31),
+    ],
+)
+def test_nothing_less_merges_a_unit(institution, other, title, count, day) -> None:
+    assert not together(
+        job(SourceName.sbb, "1", institution, "75 KOMİSER YARDIMCISI ALACAK", count=75),
+        job(SourceName.kamu_ik, "2", other, title, count=count, day=day),
+    )
