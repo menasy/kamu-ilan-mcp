@@ -40,7 +40,8 @@ _NOT_ASKED = re.compile(r"aranmaz|aranmayacak|aranmamaktadir|sart degil|zorunlu 
 # Exam day, scoring and health: nothing an applicant has to hold beforehand.
 _PROCEDURE = re.compile(
     r"nufus cuzdan|pasaport|sinava gir|sinava gel|sinav yeri|sozlu (?:yarisma )?sinav(?:in)?da"
-    r"|sinav kurulu|puan[a-z]*\b.*esit|%|dikkate alin|saglik sertifika|kimlik belge|basvuru sistemi"
+    r"|sinav kurulu|puan[a-z]*\b[^.]{0,80}esit|%|dikkate alin|saglik sertifika|kimlik belge"
+    r"|basvuru sistemi"
 )
 # Papers handed in with an application or on appointment ...
 _HANDED_IN = re.compile(
@@ -51,7 +52,7 @@ _HANDED_IN = re.compile(
 _MUST_HAVE = re.compile(r"sahip ?ol|sahibi ol|en az")
 _DEGREE = re.compile(r"mezun|bolumunden|programindan|\bdiploma\b")
 _LICENCE = re.compile(r"ehliyet|surucu ?belge")
-_LICENCE_CLASS = re.compile(r"\(?\b(a1|a2|b1|be|c1e|c1|ce|d1e|d1|de|[a-g]|m)\b\)?(?=[^.;]*sinifi)")
+_LICENCE_CLASS = re.compile(r"\(?\b(a1|a2|b1|be|c1e|c1|ce|d1e|d1|de|[a-g]|m)\b\)?(?=[^.;]{0,60}sinifi)")
 _SQUASHED_CLASS = re.compile(r"\(([a-gm]\d?e?)\)sinifi")
 _WEAPON = re.compile(r"silah (?:ruhsati|tasima (?:ruhsati|izin|belgesi))")
 _CERTIFICATE = re.compile(
