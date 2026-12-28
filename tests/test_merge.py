@@ -1154,3 +1154,12 @@ def test_nothing_less_merges_a_unit(institution, other, title, count, day) -> No
         job(SourceName.sbb, "1", institution, "75 KOMİSER YARDIMCISI ALACAK", count=75),
         job(SourceName.kamu_ik, "2", other, title, count=count, day=day),
     )
+
+
+def test_an_hour_of_the_old_day_does_not_follow_an_extension() -> None:
+    target = job(KK, "a", ICISLERI, "5 MÜHENDİS ALIMI", day=24, count=5)
+    old = at(24).replace(hour=17, minute=0)
+    kik = job(KIK, "b", ICISLERI, "Mühendis", count=5, closes=old, time_known=True)
+    [merged] = merge_jobs([target, kik, extension()])
+    assert merged.primary.closes_at == at(31)
+    assert merged.primary.hour_elsewhere is None

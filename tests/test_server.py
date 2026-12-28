@@ -2349,3 +2349,43 @@ async def test_adding_a_province_to_no_province_filter_is_told_to_the_assistant(
     person, _, assistant = found.partition(ASSISTANT_ONLY)
     assert "a Belediyesi" in person  # nothing is limited
     assert "“yalnız İzmir”" in assistant and "İzmir önce" in assistant
+
+
+async def test_a_saved_review_names_its_position_and_says_a_reason_once(ctx):
+    job = ctx.add("a", "1. Belge sahibi olmak.\n2. Sertifika sahibi olmak.")
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        shown = await call(client, "kamu_get_job", position_ids=[ident])
+        entry = shown.structured_content["jobs"][0]["positions"][0]
+        answers = [
+            {"verdict": "not_met", "clause_ids": [c], "reason": "Belge yok."} for c in ("c1", "c2")
+        ]
+        saved = await call(
+            client,
+            "kamu_save_review",
+            position_id=ident,
+            text_version=entry["text_version"],
+            answers=answers,
+        )
+    assert f"Temizlik görevlisi · {ident}" in text_of(saved)
+    assert text_of(saved).count("Belge yok") == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "why"),
+    [
+        ("expired", "süresi dolmuş"),
+        ("restarted", "yeniden başlatılmış"),
+        ("none", "onay kodu"),
+    ],
+)
+async def test_a_refused_delete_code_says_why(ctx, case, why):
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"residence_province": "Ankara"})
+        code = (await call(client, "kamu_delete_my_data")).structured_content["code"]
+        if case == "expired":
+            ctx.now = NOW + timedelta(minutes=11)
+        extra = {} if case == "none" else {"code": "abc123" if case == "restarted" else code}
+        said = await error(client, "kamu_delete_my_data", confirm=True, **extra)
+    assert why in said and "yeni kod" in said.lower() and "Hiçbir şey silinmedi" in said

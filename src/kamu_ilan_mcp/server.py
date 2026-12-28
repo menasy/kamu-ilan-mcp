@@ -106,7 +106,6 @@ from .render import (
     rows_text,
     search_output,
     source_block,
-    stated_hour,
     temporary_note,
     value_label,
     without_quote,
@@ -1313,9 +1312,11 @@ def create_server(
         budget = max(900, 12_000 // max(len(saved), 1))
         goals = [describe_goal(g, budget=budget, book=book) for g in saved]
         empty = profile == Profile()
+        people = store.people()
+        only = people[0].name if len(people) == 1 else None
         out = ProfileOut(
             empty=empty,
-            profile=describe_profile(profile, book),
+            profile=[*([f"Ad: {only}"] if only else []), *describe_profile(profile, book)],
             goals=goals,
             tracked_count=len(store.list_tracking()),
             general_conditions=[]
@@ -1427,7 +1428,8 @@ def create_server(
                 shown = who.shown
                 if changes is None and rename_to is None and view is None:
                     raise ToolError("changes, rename_to ya da view verin.")
-                if rename_to is not None:
+                # The stored name said again changes nothing.
+                if rename_to is not None and fold(rename_to.strip()) != fold(who.name or ""):
                     _apply_patch(who.store.get_profile(), patch, today())
                     assert who.store.person is not None  # noqa: S101
                     name = store.rename_person(who.store.person, rename_to)
@@ -1604,12 +1606,24 @@ def create_server(
         now = clock()
         if confirm:
             expires, owner = delete_codes.get(code, (None, None))
-            if expires is not None and owner == store.person:
+            why = None
+            if not code:
+                why = "Silmek için onay kodu gerekiyor."
+            elif expires is None:
+                why = (
+                    "Bu onay kodu tanınmıyor: yanlış, kullanılmış ya da program yeniden "
+                    "başlatılmış."
+                )
+            elif owner != store.person:
+                why = "Bu onay kodu başka bir kişinin kayıtları için alınmış."
+            else:
                 del delete_codes[code]
-            if expires is None or owner != store.person or now > expires:
+                if now > expires:
+                    why = "Onay kodunun süresi dolmuş."
+            if why:
                 raise ToolError(
-                    "Silmek için geçerli bir onay kodu gerekiyor. Önce confirm olmadan çağırın, "
-                    "kullanıcıya sorun, sonra dönen kodu verin. Hiçbir şey silinmedi."
+                    f"{why} Yeni kod gerekiyor: önce confirm olmadan çağırın, kullanıcıya "
+                    "sorun, sonra dönen kodu verin. Hiçbir şey silinmedi."
                 )
         counts = store.delete_user_data() if confirm else store.user_data_counts()
         labels = {
@@ -2120,7 +2134,6 @@ def create_server(
                     count=position.count,
                     status=closed or (STATUS_LABELS[found.status] if found else None),
                     point=point,
-                    hour=stated_hour(index[job.id].merged) if job.id in index else None,
                 )
                 cards.append(detail(row, told_here))
                 if not readable:
@@ -2289,14 +2302,16 @@ def create_server(
             load_review(store, job, position, profile, indexes),
             table_note(position, profile),
         )
-        reasons = _listed([r for r, _ in reason_lines(told, [])])
+        reasons = list(dict.fromkeys(_listed([r for r, _ in reason_lines(told, [])])))
         unknown: list[str] = []
         if found.status == Status.not_eligible:
             open_ones = still_unknown(store, job, position, profile, now, indexes)
-            unknown = _listed([r for r, _ in reason_lines(open_ones, [])])
+            said = _listed([r for r, _ in reason_lines(open_ones, [])])
+            unknown = [r for r in dict.fromkeys(said) if r not in reasons]
         by = "sunucu kontrolü" if found.decided_by == "server" else "yapay zekâ değerlendirmesi"
         status = STATUS_LABELS[found.status]
-        lines = [f"Sonuç: {status} ({by})", *[f"- {r}" for r in reasons]]
+        row = f"Kadro: {short(position.title, 80)} · {position.id}"
+        lines = [row, f"Sonuç: {status} ({by})", *[f"- {r}" for r in reasons]]
         if unknown:
             lines += ["Ayrıca bilinmeyenler:", *[f"- {r}" for r in unknown]]
         if missing := found.missing_profile_fields:
@@ -2442,7 +2457,6 @@ def create_server(
                 extra=[TRACK_LABELS[tracked.state], f"not: {short(said, 100)}" if said else ""],
                 status="İPTAL" if cancelled else None,
                 closed=cancelled,
-                hour=stated_hour(found.merged) if found else None,
             )
             entries.append(((closes is None or closes < now, closes or now), line, shown))
         entries.sort(key=lambda e: e[0])

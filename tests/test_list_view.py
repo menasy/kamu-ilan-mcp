@@ -549,7 +549,7 @@ def test_a_notice_is_not_an_ad(store, title):
     store.upsert_jobs(SourceName.kariyer_kapisi, [job], False, NOW)
     result = search(store, [], NOW)
     assert result.total == 0 and result.dropped == {"notice": 1}
-    assert "1 düzeltme, sonuç veya iptal duyurusu" in _shown(store)
+    assert "1 düzeltme, sonuç, iptal veya kurum içi duyurusu" in _shown(store)
     assert search(store, [], NOW, section="notices").total == 1
 
 
@@ -656,7 +656,7 @@ def test_the_first_page_names_three_reasons_and_later_pages_none(store):
         "Gösterilmeyen: 3 belge/ehliyet, 2 başka bölüm, 2 öğrenim düzeyi, diğer 1. "
         "Görmek istersen söyle." in person
     )
-    assert "1 düzeltme, sonuç veya iptal duyurusu" in assistant
+    assert "1 düzeltme, sonuç, iptal veya kurum içi duyurusu" in assistant
     later = render_search(search_output(search(store, [], NOW, offset=5), NOW))
     under = later.partition(ASSISTANT_ONLY)[0].strip().split("\n\n")[1:]
     assert not any("Gösterilmeyen" in x or "varsa yaz" in x or "SBB" in x for x in under)
@@ -793,3 +793,29 @@ def test_a_stated_hour_is_shown_when_the_sources_agree_on_the_day(store):
     store.upsert_jobs(SourceName.kariyer_kapisi, [official], False, NOW)
     store.upsert_jobs(SourceName.kamu_ik, [other], False, NOW)
     assert "| bugün 17:00 |" in _shown(store)
+
+
+def test_a_call_to_send_ones_own_staff_abroad_is_a_notice(store):
+    own = "Yetiştirilmek Amacıyla 2027 Yılında Yurt Dışına Gönderilecek SPK Personeli İlanı"
+    open_ad = "Yurt Dışı Teşkilatı Sözleşmeli Personel Alımı"
+    jobs = [_job("o", own, "Sermaye Piyasası Kurulu"), _job("y", open_ad, "Ticaret Bakanlığı")]
+    store.upsert_jobs(SourceName.kariyer_kapisi, jobs, False, NOW)
+    result = search(store, [], NOW)
+    titles = [i.job.primary.title for g in result.groups for i in g.items]
+    assert titles == [open_ad]
+    assert "1 düzeltme, sonuç, iptal veya kurum içi duyurusu" in _shown(store)
+
+
+def test_a_passed_hour_known_from_one_source_ends_the_ad(store):
+    day = date(2026, 12, 28)
+    official = _job("h", "Komiser Yardımcısı", "Emniyet Genel Müdürlüğü", departments=[],
+                    closes=datetime.combine(day, time(23, 59, 59), ISTANBUL), count=75)  # fmt: skip
+    official = official.model_copy(update={"close_time_known": False})
+    other = _job("k", "Komiser Yardımcısı", "Emniyet Genel Müdürlüğü", source=SourceName.kamu_ik,
+                 departments=[], count=75,
+                 closes=datetime.combine(day, time(17, 0), ISTANBUL))  # fmt: skip
+    store.upsert_jobs(SourceName.kariyer_kapisi, [official], False, NOW)
+    store.upsert_jobs(SourceName.kamu_ik, [other], False, NOW)
+    for hour, listed in ((16, 1), (18, 0)):
+        result = search(store, [], datetime(2026, 12, 28, hour, tzinfo=ISTANBUL))
+        assert sum(len(g.items) for g in result.groups) == listed, hour

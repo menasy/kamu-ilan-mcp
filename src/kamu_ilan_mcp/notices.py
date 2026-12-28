@@ -35,11 +35,14 @@ _ABOUT_AN_AD = re.compile(
     r"\bduzeltme (?:ilani|duyurusu|metni)\b|\bzeyilname"
     r"|\bsonuc(?:u|lari)? (?:ilani|duyurusu|aciklan|hakkinda)|\bsinav sonuc"
 )
+# An institution sending its own staff abroad: nobody outside can apply.
+_OWN_STAFF = re.compile(r"\byurt disina gonderilecek\b.*\bpersonel")
 
 
 def about_an_ad(title: str) -> bool:
-    """A correction or result notice."""
-    return _ABOUT_AN_AD.search(fold(title)) is not None
+    """A correction, result or own-staff notice."""
+    folded = fold(title)
+    return _ABOUT_AN_AD.search(folded) is not None or _OWN_STAFF.search(folded) is not None
 
 
 def keeps_open(title: str) -> bool:

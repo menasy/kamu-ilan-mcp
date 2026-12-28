@@ -413,6 +413,7 @@ class Store:
         """
         name = person_name(written)
         people = self.people()
+        first = self._new_first_name(first, people)
         self._refuse_twin(name, None)
         unnamed = any(p.name is None for p in people)
         if first is not None:
@@ -433,6 +434,7 @@ class Store:
         with self._write() as db:
             name = self.check_new_person(written, first)
             people = self.people()
+            first = self._new_first_name(first, people)
             if first is not None:
                 self._set_name(db, people[0].id, person_name(first))
             elif self.only_and_empty(people):
@@ -444,6 +446,12 @@ class Store:
             ).lastrowid
             assert added is not None  # noqa: S101  (an INSERT always has one)
             return Person(added, name)
+
+    @staticmethod
+    def _new_first_name(first: str | None, people: list[Person]) -> str | None:
+        """None when ``first`` only repeats the first person's stored name."""
+        kept = people[0].name if people else None
+        return None if first and kept and fold(first.strip()) == fold(kept) else first
 
     def rename_person(self, id: int, written: str) -> str:
         name = person_name(written)

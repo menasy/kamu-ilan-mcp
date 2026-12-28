@@ -455,3 +455,34 @@ async def test_a_second_person_is_added_with_the_first_ones_name_in_one_call(ctx
     assert [p.name for p in ctx.store.people()] == ["Mehmet", "Yusuf"]
     assert "Mehmet" in said and "Yusuf" in said
     assert ctx.store.for_person(ctx.store.people()[0].id).get_profile().gender == "male"
+
+
+async def test_the_one_named_person_is_shown_and_their_name_repeated_quietly(ctx):
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", person="Mehmet", changes={"gender": "male"})
+        shown = await call(client, "kamu_get_profile")
+        same = await call(client, "kamu_update_profile", rename_to="mehmet", changes={})
+        await call(
+            client,
+            "kamu_update_profile",
+            person="Yusuf",
+            new_person=True,
+            rename_to="Mehmet",
+            changes={},
+        )
+    assert "Ad: Mehmet" in text_of(shown)
+    assert "→" not in text_of(same)
+    assert [p.name for p in ctx.store.people()] == ["Mehmet", "Yusuf"]
+
+
+async def test_another_persons_delete_code_is_refused_as_theirs(pair):
+    async with Client(pair.server) as client:
+        counted = await call(client, "kamu_delete_my_data", person="Yusuf")
+        said = await error(
+            client,
+            "kamu_delete_my_data",
+            person="Mehmet",
+            confirm=True,
+            code=counted.structured_content["code"],
+        )
+    assert "başka bir kişi" in said and "Hiçbir şey silinmedi" in said

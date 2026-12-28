@@ -164,6 +164,8 @@ def closing_moment(job: Job) -> datetime | None:
     """The last moment to apply; the end of the day when no hour is stated."""
     if job.closes_at is None:
         return None
+    if job.hour_elsewhere is not None:
+        return job.hour_elsewhere.astimezone(ISTANBUL)
     local = job.closes_at.astimezone(ISTANBUL)
     if job.close_time_known:
         return local

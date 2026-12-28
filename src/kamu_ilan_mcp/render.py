@@ -247,15 +247,16 @@ def day_text(moment: datetime, now: datetime) -> str:
 def deadline_text(job: Job, now: datetime) -> str:
     if job.closes_at is None:
         return "Son gün belirtilmemiş"
-    closes = job.closes_at.astimezone(ISTANBUL)
+    closes = (job.hour_elsewhere or job.closes_at).astimezone(ISTANBUL)
+    timed = job.close_time_known or job.hour_elsewhere is not None
     days = (closes.date() - now.astimezone(ISTANBUL).date()).days
-    if days < 0 or (job.close_time_known and closes < now):
+    if days < 0 or (timed and closes < now):
         return f"Başvuru süresi doldu ({day_text(closes, now)})"
     if days == 0:
         parts = ["Bugün son gün"]
     else:
         parts = [f"Son gün {day_text(closes, now)} ({days} gün kaldı)"]
-    parts.append(f"saat {closes:%H:%M}" if job.close_time_known else "saati ilandan kontrol edin")
+    parts.append(f"saat {closes:%H:%M}" if timed else "saati ilandan kontrol edin")
     if job.opens_at is not None and job.opens_at > now:
         parts.append(f"Başvuru henüz başlamadı (başlangıç: {day_text(job.opens_at, now)})")
     return " · ".join(parts)
@@ -649,22 +650,15 @@ def _institution(text: str) -> str:
     return _name(plain, 60)
 
 
-def stated_hour(merged: MergedJob) -> datetime | None:
-    """The hour another source states for the same day, when the listing has none."""
-    stated = (c.other for c in merged.conflicts if c.field == "close_time")
-    found = [datetime.fromisoformat(x) for x in stated if x]
-    return min(found, default=None)
-
-
-def _closes(job: Job, now: datetime, hour: datetime | None = None) -> str:
+def _closes(job: Job, now: datetime) -> str:
     """The last day and hour, "" when the ad's is not known."""
     if job.closes_at is None:
         return ""
     closes = job.closes_at.astimezone(ISTANBUL)
     today = closes.date() == now.astimezone(ISTANBUL).date()
     day = "bugün" if today else day_text(closes, now)
-    if hour is not None:
-        return f"{day} {hour.astimezone(ISTANBUL):%H:%M}"
+    if job.hour_elsewhere is not None:
+        return f"{day} {job.hour_elsewhere.astimezone(ISTANBUL):%H:%M}"
     return f"{day} {closes:%H:%M}" if job.close_time_known else day
 
 
@@ -844,7 +838,7 @@ def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> Item
         rows=len(item.positions),
         name=_name(_stripped(job, _common_title(item) or title), 80),
         institution=_institution(job.institution),
-        closes=_closes(job, now, stated_hour(item.job)),
+        closes=_closes(job, now),
         web=_web(job),
         point=_open_point(item)[0],
         brief=_open_point(item)[1],
@@ -1026,7 +1020,7 @@ def _footer(result: SearchResult, now: datetime, job_rows: bool) -> list[str]:
 
 
 _LEFT_OUT = {
-    "notice": "düzeltme, sonuç veya iptal duyurusu",
+    "notice": "düzeltme, sonuç, iptal veya kurum içi duyurusu",
     "document": "belge/ehliyet",
     "field": "başka bölüm",
     "level": "öğrenim düzeyi",
@@ -1299,7 +1293,6 @@ def job_row(
     point: str = "",
     extra: Sequence[str] = (),
     closed: bool = False,
-    hour: datetime | None = None,
 ) -> _Row:
     """One job or position outside a search."""
     return _Row(
@@ -1309,7 +1302,7 @@ def job_row(
         job.source,
         places,
         str(count) if count else "",
-        "" if closed else _closes(job, now, hour),
+        "" if closed else _closes(job, now),
         status,
         point,
         point[:1].upper() + point[1:],

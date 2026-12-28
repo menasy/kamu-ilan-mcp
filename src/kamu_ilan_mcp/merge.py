@@ -20,7 +20,7 @@ import logging
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from functools import cache
 
 from pydantic import BaseModel, Field
@@ -701,6 +701,15 @@ def _build(group: _Group, ident: str) -> MergedJob:
                     "close_time_known": notice.close_time_known,
                 }
             )
+    stated = (c.other for c in conflicts if c.field == "close_time" and c.other)
+    # An extension moves the day; an hour stated for the old one does not follow.
+    hours = [
+        hour
+        for hour in map(datetime.fromisoformat, stated)
+        if primary.closes_at and hour.date() == primary.closes_at.astimezone(ISTANBUL).date()
+    ]
+    if hours:
+        primary = primary.model_copy(update={"hour_elsewhere": min(hours)})
     return MergedJob(
         id=ident,
         primary=primary,

@@ -201,6 +201,8 @@ class Job(BaseModel):
     opens_at: AwareDatetime | None = None
     closes_at: AwareDatetime | None = None
     close_time_known: bool = False
+    # Set on a merged view: the hour another source states for the same day.
+    hour_elsewhere: AwareDatetime | None = None
     official_url: str
     official_search_title: str | None = None
     text: str = ""
