@@ -649,13 +649,22 @@ def _institution(text: str) -> str:
     return _name(plain, 60)
 
 
-def _closes(job: Job, now: datetime) -> str:
+def stated_hour(merged: MergedJob) -> datetime | None:
+    """The hour another source states for the same day, when the listing has none."""
+    stated = (c.other for c in merged.conflicts if c.field == "close_time")
+    found = [datetime.fromisoformat(x) for x in stated if x]
+    return min(found, default=None)
+
+
+def _closes(job: Job, now: datetime, hour: datetime | None = None) -> str:
     """The last day and hour, "" when the ad's is not known."""
     if job.closes_at is None:
         return ""
     closes = job.closes_at.astimezone(ISTANBUL)
     today = closes.date() == now.astimezone(ISTANBUL).date()
     day = "bugün" if today else day_text(closes, now)
+    if hour is not None:
+        return f"{day} {hour.astimezone(ISTANBUL):%H:%M}"
     return f"{day} {closes:%H:%M}" if job.close_time_known else day
 
 
@@ -835,7 +844,7 @@ def item_output(item: SearchItem, now: datetime, job_rows: bool = False) -> Item
         rows=len(item.positions),
         name=_name(_stripped(job, _common_title(item) or title), 80),
         institution=_institution(job.institution),
-        closes=_closes(job, now),
+        closes=_closes(job, now, stated_hour(item.job)),
         web=_web(job),
         point=_open_point(item)[0],
         brief=_open_point(item)[1],
@@ -1290,6 +1299,7 @@ def job_row(
     point: str = "",
     extra: Sequence[str] = (),
     closed: bool = False,
+    hour: datetime | None = None,
 ) -> _Row:
     """One job or position outside a search."""
     return _Row(
@@ -1299,7 +1309,7 @@ def job_row(
         job.source,
         places,
         str(count) if count else "",
-        "" if closed else _closes(job, now),
+        "" if closed else _closes(job, now, hour),
         status,
         point,
         point[:1].upper() + point[1:],

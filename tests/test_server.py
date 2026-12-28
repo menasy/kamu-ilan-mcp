@@ -2314,3 +2314,38 @@ async def test_one_review_round_covers_every_row_of_an_announcement(ctx):
             )
         again = await call(client, "kamu_search_jobs")
     assert again.structured_content["needs_review"] == []
+
+
+async def test_a_later_page_of_a_job_brings_only_the_text(ctx):
+    text = "\n".join(f"{n}. Koşul {n} " + "uzun bir şart cümlesi " * 20 for n in range(1, 80))
+    job = ctx.add("a", text)
+    ident = job.positions[0].id
+    async with Client(ctx.server) as client:
+        await call(client, "kamu_update_profile", changes={"educations": [{"level": "lise"}]})
+        first = await call(client, "kamu_get_job", position_ids=[ident])
+        offset = first.structured_content["next_offset"]
+        later = text_of(await call(client, "kamu_get_job", position_ids=[ident], offset=offset))
+    assert offset and ASSISTANT_ONLY in text_of(first)
+    for said in (ASSISTANT_ONLY, "Durum:", "text_version", "Profilde olmayan belge"):
+        assert said not in later, said
+    assert "İLAN METNİ" in later and "a Belediyesi" in later
+
+
+@pytest.mark.parametrize("goal", [True, False])
+async def test_adding_a_province_to_no_province_filter_is_told_to_the_assistant(ctx, goal):
+    ctx.add("a")
+    async with Client(ctx.server) as client:
+        if goal:
+            filters = [filt("education", "lise")]
+            await call(client, "kamu_save_goal", name="Lise", add_filters=filters)
+        found = text_of(
+            await call(
+                client,
+                "kamu_search_jobs",
+                filters=[filt("province", "İzmir")],
+                add_to_saved=True,
+            )
+        )
+    person, _, assistant = found.partition(ASSISTANT_ONLY)
+    assert "a Belediyesi" in person  # nothing is limited
+    assert "“yalnız İzmir”" in assistant and "İzmir önce" in assistant

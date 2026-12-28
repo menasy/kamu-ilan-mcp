@@ -780,3 +780,16 @@ def test_a_placement_of_unknown_level_is_listed_last(store):
     result = search(store, [], NOW, limit=30)
     titles = [i.job.primary.title for g in result.groups for i in g.items]
     assert "ÖSYM" in titles[-1] and len(titles) > 1, titles
+
+
+def test_a_stated_hour_is_shown_when_the_sources_agree_on_the_day(store):
+    day = date(2026, 12, 28)
+    official = _job("h", "Komiser Yardımcısı", "Emniyet Genel Müdürlüğü", departments=[],
+                    closes=datetime.combine(day, time(23, 59, 59), ISTANBUL), count=75)  # fmt: skip
+    official = official.model_copy(update={"close_time_known": False})
+    other = _job("k", "Komiser Yardımcısı", "Emniyet Genel Müdürlüğü", source=SourceName.kamu_ik,
+                 departments=[], count=75,
+                 closes=datetime.combine(day, time(17, 0), ISTANBUL))  # fmt: skip
+    store.upsert_jobs(SourceName.kariyer_kapisi, [official], False, NOW)
+    store.upsert_jobs(SourceName.kamu_ik, [other], False, NOW)
+    assert "| bugün 17:00 |" in _shown(store)

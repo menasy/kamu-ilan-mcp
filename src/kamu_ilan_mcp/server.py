@@ -106,6 +106,7 @@ from .render import (
     rows_text,
     search_output,
     source_block,
+    stated_hour,
     temporary_note,
     value_label,
     without_quote,
@@ -1182,11 +1183,16 @@ def _indexes(goal_id: str | None, goals: Sequence[Goal]) -> list[int] | None:
     return next((g.education_indexes for g in goals if g.id == goal_id), None)
 
 
-def _render_jobs(out: JobsOut, cards: Sequence[str]) -> str:
-    """What the person may be shown first, then what the assistant works with."""
-    blocks = [*cards, ASSISTANT_ONLY] if cards else []
-    blocks += out.profile_notes
+def _render_jobs(out: JobsOut, cards: Sequence[str], first: bool) -> str:
+    """What the person may be shown first, then what the assistant works with. A
+    later page brings only the text: the rest was said on the first."""
+    blocks = [*cards, ASSISTANT_ONLY] if cards and first else []
+    blocks += out.profile_notes if first else []
     for job in out.jobs:
+        if not first:
+            if job.source_text:
+                blocks.append(f"{job.header.splitlines()[0]} (devam)\n{job.source_text}")
+            continue
         lines = [job.header, *job.notes]
         for p in job.positions:
             lines.append(f"Kadro {p.position_id} · {p.title} · {p.facts}")
@@ -1762,6 +1768,19 @@ def create_server(
                     "job_id'yi verin."
                 )
             job_id = asked.merged.id
+        # "İzmir'e de bak" where no goal limits the province widens nothing.
+        unlimited = add_to_saved and not any(
+            f.active and f.field == "province" and f.effect == "must"
+            for g in goals
+            if g.active
+            for f in g.filters
+        )
+        also = (
+            [f for f in temporary if f.field == "province" and f.effect == "must" and f.values]
+            if unlimited
+            else []
+        )
+        temporary = [f for f in temporary if f not in also]
         result = search(
             store,
             goals,
@@ -1795,6 +1814,14 @@ def create_server(
         out = SearchReply.model_validate(search_output(result, now, rows).model_dump())
         active = [g for g in goals if g.active]
         out.temporary_filter = temporary_note(active, temporary, add_to_saved)
+        if also:
+            wanted = ", ".join(short(x, 30) for f in also for x in f.values[:5])
+            out.footer.insert(
+                0,
+                f"İl sınırı yok, {wanted} zaten aranıyor: kullanıcıya bunu söyleyin ve "
+                f"“yalnız {wanted}” mi, “{wanted} önce” mi istediğini sorun. İli kendiniz "
+                "must filtresi yapmayın.",
+            )
         out.view = view or cast(ListView, store.list_view() or "table")
         if ignored:
             shown = ", ".join(f"“{x}”" for x in ignored[:10])
@@ -2093,6 +2120,7 @@ def create_server(
                     count=position.count,
                     status=closed or (STATUS_LABELS[found.status] if found else None),
                     point=point,
+                    hour=stated_hour(index[job.id].merged) if job.id in index else None,
                 )
                 cards.append(detail(row, told_here))
                 if not readable:
@@ -2182,11 +2210,11 @@ def create_server(
             next_offset=end if end < len(units) else None,
             total_clauses=len(units),
         )
-        return _result(_render_jobs(out, cards), out)
+        return _result(_render_jobs(out, cards, first=offset == 0), out)
 
     @server.tool(
         name="kamu_get_job",
-        description="Numbered condition sentences of 1-5 position ids from a search. "
+        description="Numbered condition sentences of 1-20 position ids from a search. "
         "answer_ids: what kamu_save_review still needs. Long text: repeat with "
         "offset=next_offset until none, then save. include_all_text adds sentences needing "
         "no answer. goal_id judges with that goal's diplomas.",
@@ -2414,6 +2442,7 @@ def create_server(
                 extra=[TRACK_LABELS[tracked.state], f"not: {short(said, 100)}" if said else ""],
                 status="İPTAL" if cancelled else None,
                 closed=cancelled,
+                hour=stated_hour(found.merged) if found else None,
             )
             entries.append(((closes is None or closes < now, closes or now), line, shown))
         entries.sort(key=lambda e: e[0])
