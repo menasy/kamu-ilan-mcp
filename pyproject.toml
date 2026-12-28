@@ -1,6 +1,6 @@
 [project]
 name = "kamu-ilan-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "Local MCP server for open Turkish public-sector job announcements"
 requires-python = ">=3.11"
 license = "MIT"
